@@ -134,11 +134,14 @@ const menuAPI = (function() {
     let isDragging = false, startY: number, startHeight: number;
     let categoryContainers: HTMLElement[] = [];
     let draggedElement: HTMLElement | null = null, draggedElementType: 'module' | 'category' | null = null, draggedElementCategory: string | null = null;
-    let maxMenuBarHeight = 0, hasAppliedDefaultHeight = false, targetFitHeight: number | null = null;
+    let activeDragModuleData: ModuleData | null = null;
+    let maxMenuBarHeight = 0, hasAppliedDefaultHeight = false, userHasResizedBar = false, targetFitHeight: number | null = null;
 
-    // Module drop mode: 'start' = drop at target note's start, 'end' = drop at target note's end
+    // Module drop mode split conceptually into direction (before vs after) × edge snap.
     const defaultModuleDropMode: DropMode = 'after';
     let moduleDropMode: DropMode = defaultModuleDropMode;
+    let lastBackwardMode: 'before' | 'land-on' = 'before';
+    let lastForwardMode: 'start' | 'after' = 'after';
     let backwardPitchAnchor: BackwardPitchAnchor = 'resolve';
 
     // === Manifest v2 support (Phase 6.1) ===
@@ -393,6 +396,7 @@ const menuAPI = (function() {
         });
         refreshSectionCounts();
         updateSectionFlow();
+        try { eventBus.emit('library:searchChanged', { query: currentSearchQuery }); } catch {}
         if (!searching && wasSearching && heightBeforeSearch != null) {
             // Never above the fit height or the max — this restores, it doesn't grow.
             const restored = Math.min(maxMenuBarHeight, getContentFitHeight(), heightBeforeSearch);
@@ -414,12 +418,15 @@ const menuAPI = (function() {
     // Arrow-to-bar (⇤ / ⇥): the bar is the target note's edge, the arrow is the module
     // being pushed against it.
     const ICON_LIBRARY = '<rect x="3" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><path d="m17 5 4 14"/>';
-    // 4-way placement glyphs relative to the target note bar/dot.
-    const ICON_DROP_BEFORE = '<path d="M19 4v16"/><path d="M4 12h11"/><path d="m11 8 4 4-4 4"/><path d="M4 8v8"/>';
-    const ICON_DROP_LANDON = '<circle cx="17.5" cy="12" r="3"/><path d="M3.5 12h9"/><path d="m9 8.5 3.5 3.5L9 15.5"/>';
-    const ICON_DROP_START = '<path d="M5 4v16"/><path d="M19 12H9"/><path d="m13 8-4 4 4 4"/>';
-    const ICON_DROP_END = '<path d="M5 4v16"/><circle cx="5" cy="12" r="2.2" fill="currentColor"/><path d="M10 12h10"/><path d="m16 8 4 4-4 4"/>';
-    const ICON_PITCH_LOCK = '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>';
+    // Clear left-to-right miniature timeline glyphs matching actual drop direction:
+    // the solid block is the inserted module; the vertical line/dot is the target note.
+    const ICON_DIR_BEFORE = '<path d="M19 5v14"/><path d="M5 12h10"/><path d="m11 8 4 4-4 4"/>';
+    const ICON_DIR_AFTER = '<path d="M5 5v14"/><path d="M9 12h10"/><path d="m15 8 4 4-4 4"/>';
+    const ICON_SNAP_BEFORE_EDGE = '<rect x="3" y="7" width="10" height="10" rx="2"/><path d="M18 4v16"/>';
+    const ICON_SNAP_BEFORE_LAND = '<rect x="3" y="7" width="11" height="10" rx="2"/><circle cx="17" cy="12" r="3.5" fill="currentColor" stroke="none"/>';
+    const ICON_SNAP_AFTER_START = '<path d="M6 4v16"/><rect x="9" y="7" width="12" height="10" rx="2"/>';
+    const ICON_SNAP_AFTER_END = '<circle cx="6" cy="12" r="3.5" fill="currentColor" stroke="none"/><rect x="12" y="7" width="9" height="10" rx="2"/>';
+    const ICON_PITCH_LOCK = '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>';
     const ICON_COMMIT = '<path d="M5 12.5 10 17.5 19 7"/>';
 
     function createToolButton(cls: string, label: string, iconPaths: string) {
@@ -540,29 +547,75 @@ const menuAPI = (function() {
             setSearchOpen(false);
         });
 
-        // Drop mode is a radio pair, not a command pair like undo/redo: one of the two is
-        // always lit (see syncDropModeButtons). Clicking the lit one is a no-op by design.
-        // 4-way drop mode radio group: Before (→|), Land on (→●), Start (|→), After (●→).
+        // Drop placement split into two orthogonal segmented switches + a distinct
+        // backward pitch-resolution switch so state reads immediately at a glance.
         const dropGroup = document.createElement('div');
         dropGroup.className = 'library-drop-group';
-        const dropBefore = createToolButton('library-drop-btn library-drop-before-btn', 'Drop BEFORE note (module ends at target start)', ICON_DROP_BEFORE);
-        const dropLandOn = createToolButton('library-drop-btn library-drop-landon-btn', 'LAND ON note (final chord/event aligns onto target start)', ICON_DROP_LANDON);
-        const dropStart = createToolButton('library-drop-btn library-drop-start-btn', 'Drop at note START (module begins at target start)', ICON_DROP_START);
-        const dropEnd = createToolButton('library-drop-btn library-drop-end-btn', 'Drop AFTER note (module begins at target end)', ICON_DROP_END);
-        const pitchBtn = createToolButton('library-drop-btn library-pitch-anchor-btn', 'Backward pitch anchor: Resolve onto target pitch (click to toggle time-only)', ICON_PITCH_LOCK);
-        dropBefore.addEventListener('click', () => setModuleDropMode('before'));
-        dropLandOn.addEventListener('click', () => setModuleDropMode('land-on'));
-        dropStart.addEventListener('click', () => setModuleDropMode('start'));
-        dropEnd.addEventListener('click', () => setModuleDropMode('after'));
+
+        const makeSegBtn = (cls: string, label: string, title: string, iconPaths: string) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'library-seg-btn ' + cls;
+            btn.title = title;
+            btn.setAttribute('aria-label', title);
+            btn.innerHTML = `${toolIconSVG(iconPaths)}<span class="library-seg-txt">${label}</span>`;
+            return btn;
+        };
+
+        const dirSeg = document.createElement('div');
+        dirSeg.className = 'library-seg library-seg-dir';
+        dirSeg.setAttribute('role', 'radiogroup');
+        dirSeg.setAttribute('aria-label', 'Insert side relative to target note');
+        const dirBefore = makeSegBtn(
+            'library-dir-before-btn',
+            'Before',
+            'Insert BEFORE the target note (leads into it)',
+            ICON_DIR_BEFORE
+        );
+        const dirAfter = makeSegBtn(
+            'library-dir-after-btn',
+            'After',
+            'Insert AFTER / starting from the target note',
+            ICON_DIR_AFTER
+        );
+        dirBefore.addEventListener('click', () => setModuleDropMode(lastBackwardMode));
+        dirAfter.addEventListener('click', () => setModuleDropMode(lastForwardMode));
+        dirSeg.appendChild(dirBefore);
+        dirSeg.appendChild(dirAfter);
+
+        const edgeSeg = document.createElement('div');
+        edgeSeg.className = 'library-seg library-seg-edge';
+        edgeSeg.setAttribute('role', 'radiogroup');
+        edgeSeg.setAttribute('aria-label', 'Anchor alignment on target note');
+        const edgeFirst = makeSegBtn('library-edge-first-btn', 'Start', '', ICON_SNAP_AFTER_START);
+        const edgeSecond = makeSegBtn('library-edge-second-btn', 'End', '', ICON_SNAP_AFTER_END);
+        edgeFirst.addEventListener('click', () => {
+            setModuleDropMode(isBackwardDropMode(moduleDropMode) ? 'before' : 'start');
+        });
+        edgeSecond.addEventListener('click', () => {
+            setModuleDropMode(isBackwardDropMode(moduleDropMode) ? 'land-on' : 'after');
+        });
+        edgeSeg.appendChild(edgeFirst);
+        edgeSeg.appendChild(edgeSecond);
+
+        const pitchDivider = document.createElement('span');
+        pitchDivider.className = 'library-drop-divider';
+        pitchDivider.setAttribute('aria-hidden', 'true');
+
+        const pitchBtn = document.createElement('button');
+        pitchBtn.type = 'button';
+        pitchBtn.className = 'library-pitch-toggle';
+        pitchBtn.setAttribute('role', 'switch');
+        pitchBtn.innerHTML = `<span class="library-pitch-dot" aria-hidden="true"></span>${toolIconSVG(ICON_PITCH_LOCK)}<span class="library-seg-txt">Match pitch</span>`;
         pitchBtn.addEventListener('click', () => {
             backwardPitchAnchor = backwardPitchAnchor === 'resolve' ? 'base' : 'resolve';
             syncDropModeButtons();
             saveUIStateToLocalStorage();
         });
-        dropGroup.appendChild(dropBefore);
-        dropGroup.appendChild(dropLandOn);
-        dropGroup.appendChild(dropStart);
-        dropGroup.appendChild(dropEnd);
+
+        dropGroup.appendChild(dirSeg);
+        dropGroup.appendChild(edgeSeg);
+        dropGroup.appendChild(pitchDivider);
         dropGroup.appendChild(pitchBtn);
 
         const group = document.createElement('div');
@@ -632,30 +685,64 @@ const menuAPI = (function() {
     }
 
     function syncDropModeButtons() {
+        const bw = isBackwardDropMode(moduleDropMode);
+        if (moduleDropMode === 'before' || moduleDropMode === 'land-on') lastBackwardMode = moduleDropMode;
+        else lastForwardMode = moduleDropMode;
+
         const row = getToolbar();
         if (!row) return;
-        ([
-            ['.library-drop-before-btn', 'before'],
-            ['.library-drop-landon-btn', 'land-on'],
-            ['.library-drop-start-btn', 'start'],
-            ['.library-drop-end-btn', 'after'],
-        ] as const).forEach(([sel, value]) => {
-            const btn = row.querySelector(sel);
-            if (!btn) return;
-            const active = moduleDropMode === value;
-            btn.classList.toggle('active', active);
-            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-        });
-        const pitchBtn = row.querySelector<HTMLButtonElement>('.library-pitch-anchor-btn');
+
+        const dirBefore = row.querySelector<HTMLButtonElement>('.library-dir-before-btn');
+        const dirAfter = row.querySelector<HTMLButtonElement>('.library-dir-after-btn');
+        if (dirBefore) {
+            dirBefore.classList.toggle('active', bw);
+            dirBefore.setAttribute('aria-checked', bw ? 'true' : 'false');
+            dirBefore.setAttribute('role', 'radio');
+        }
+        if (dirAfter) {
+            dirAfter.classList.toggle('active', !bw);
+            dirAfter.setAttribute('aria-checked', !bw ? 'true' : 'false');
+            dirAfter.setAttribute('role', 'radio');
+        }
+
+        const edgeFirst = row.querySelector<HTMLButtonElement>('.library-edge-first-btn');
+        const edgeSecond = row.querySelector<HTMLButtonElement>('.library-edge-second-btn');
+        if (edgeFirst && edgeSecond) {
+            const firstActive = bw ? moduleDropMode === 'before' : moduleDropMode === 'start';
+            if (bw) {
+                edgeFirst.innerHTML = `${toolIconSVG(ICON_SNAP_BEFORE_EDGE)}<span class="library-seg-txt">Edge</span>`;
+                edgeFirst.title = 'Flush edge: inserted module ends right where the target note starts';
+                edgeFirst.setAttribute('aria-label', edgeFirst.title);
+                edgeSecond.innerHTML = `${toolIconSVG(ICON_SNAP_BEFORE_LAND)}<span class="library-seg-txt">Land</span>`;
+                edgeSecond.title = 'Land on beat: final chord aligns directly on the target note start';
+                edgeSecond.setAttribute('aria-label', edgeSecond.title);
+            } else {
+                edgeFirst.innerHTML = `${toolIconSVG(ICON_SNAP_AFTER_START)}<span class="library-seg-txt">Start</span>`;
+                edgeFirst.title = 'At start: inserted module starts together with the target note';
+                edgeFirst.setAttribute('aria-label', edgeFirst.title);
+                edgeSecond.innerHTML = `${toolIconSVG(ICON_SNAP_AFTER_END)}<span class="library-seg-txt">End</span>`;
+                edgeSecond.title = 'At end: inserted module starts right after the target note ends';
+                edgeSecond.setAttribute('aria-label', edgeSecond.title);
+            }
+            edgeFirst.classList.toggle('active', firstActive);
+            edgeFirst.setAttribute('aria-checked', firstActive ? 'true' : 'false');
+            edgeFirst.setAttribute('role', 'radio');
+            edgeSecond.classList.toggle('active', !firstActive);
+            edgeSecond.setAttribute('aria-checked', !firstActive ? 'true' : 'false');
+            edgeSecond.setAttribute('role', 'radio');
+        }
+
+        const divider = row.querySelector<HTMLElement>('.library-drop-divider');
+        if (divider) divider.hidden = !bw;
+        const pitchBtn = row.querySelector<HTMLButtonElement>('.library-pitch-toggle');
         if (pitchBtn) {
-            const bw = isBackwardDropMode(moduleDropMode);
-            pitchBtn.style.display = bw ? '' : 'none';
+            pitchBtn.hidden = !bw;
             const locked = backwardPitchAnchor === 'resolve';
             pitchBtn.classList.toggle('active', locked);
-            pitchBtn.setAttribute('aria-pressed', locked ? 'true' : 'false');
+            pitchBtn.setAttribute('aria-checked', locked ? 'true' : 'false');
             pitchBtn.title = locked
-                ? 'Backward pitch anchor: Resolve onto target pitch (click for time-only / base pitch)'
-                : 'Backward pitch anchor: Time-only (base pitch; click to resolve onto target)';
+                ? 'Match pitch ON: transpose backward drop so it resolves onto the target note pitch (click for time-only)'
+                : 'Match pitch OFF: keep base pitch (time-only backward drop; click to resolve onto target pitch)';
         }
     }
 
@@ -1078,7 +1165,11 @@ const menuAPI = (function() {
         moduleDropMode = normalizeDropMode(uiState.dropMode, defaultModuleDropMode);
         if (uiState.backwardPitchAnchor === 'resolve' || uiState.backwardPitchAnchor === 'base' || uiState.backwardPitchAnchor === 'target-start') {
             backwardPitchAnchor = uiState.backwardPitchAnchor;
+        } else {
+            backwardPitchAnchor = 'resolve';
         }
+        syncDropModeButtons();
+        try { eventBus.emit('library:dropModeChanged', { mode: moduleDropMode }); } catch {}
         const needsMigration = uiState.libraryVersion !== LIBRARY_VERSION;
 
         return loadLibraryManifest().then(async manifest => {
@@ -1215,22 +1306,53 @@ const menuAPI = (function() {
         };
     }
 
-    // Open the bar far enough to show the search row plus the library's first row of
-    // icons — the first thing a user wants to see. Once, on the first build; after that
-    // the height is the user's business (pull-tab), and adjustHeightToContent() only shrinks.
-    function applyDefaultOpenHeight() {
-        if (hasAppliedDefaultHeight) return;
+    function getPinnedStripHeight() {
+        const strip = domCache.secondTopBar ? domCache.secondTopBar.querySelector<HTMLElement>('.library-body > .rmt-pinned-strip') : null;
+        return strip ? (strip.offsetHeight || 0) : 0;
+    }
+    // Non-scrolling height above .icons-wrapper that is NOT already embedded inside wrapper paddingTop.
+    function getTopChromeOverhead() {
+        const wrapper = domCache.iconsWrapper;
+        const padTop = wrapper ? (parseFloat(window.getComputedStyle(wrapper).paddingTop) || 0) : 0;
+        return Math.max(0, getToolbarHeight() + getPinnedStripHeight() - padTop);
+    }
+
+    // Open the bar far enough to show the toolbar row, the full pinned quick strip,
+    // and one complete row of square icons (including its category container chrome).
+    function applyDefaultOpenHeight(force = false) {
+        if (userHasResizedBar || (hasAppliedDefaultHeight && !force)) return;
         try {
+            if (domCache.secondTopBar.classList.contains('collapsed')) return;
             const container = domCache.iconsContainer;
-            if (!container || !container.querySelector<HTMLElement>('.library-section')) return; // not built yet
+            const firstSection = container ? container.querySelector<HTMLElement>('.library-section') : null;
+            if (!container || !firstSection) return; // not built yet
             const cs = window.getComputedStyle(container);
-            const padding = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-            const firstRow = getIconSizePx(); // label and icons are both one icon-size tall
-            const target = getToolbarHeight() + padding + firstRow + getSeparatorHeight();
+            const padTop = parseFloat(cs.paddingTop) || 0;
+            const scs = window.getComputedStyle(firstSection);
+            const secTop = (parseFloat(scs.paddingTop) || 0) + (parseFloat(scs.borderTopWidth) || 0);
+            const sampleTile = firstSection.querySelector<HTMLElement>(':scope > .icon:not(.library-hidden), :scope > .category-label');
+            const firstRow = Math.max(getIconSizePx(), sampleTile ? sampleTile.offsetHeight : 0);
+            const target = getToolbarHeight() + getPinnedStripHeight() + padTop + secTop + firstRow + 4 + getSeparatorHeight();
             const h = Math.min(maxMenuBarHeight, getContentFitHeight(), target);
-            domCache.secondTopBar.style.height = Math.max(0, h) + 'px';
+            domCache.secondTopBar.style.height = Math.max(0, Math.ceil(h)) + 'px';
             hasAppliedDefaultHeight = true;
         } catch (e) {}
+    }
+
+    function refreshDefaultHeight() {
+        updateMaxHeight();
+        if (!userHasResizedBar && !currentSearchQuery.trim()) {
+            applyDefaultOpenHeight(true);
+        }
+    }
+
+    function expandForSearch() {
+        if (!currentSearchQuery.trim() || domCache.secondTopBar.classList.contains('collapsed')) return;
+        const current = parseInt(window.getComputedStyle(domCache.secondTopBar).height, 10) || 0;
+        const desired = Math.min(maxMenuBarHeight, Math.max(current, Math.min(360, getContentFitHeight())));
+        if (desired > current) {
+            domCache.secondTopBar.style.height = Math.ceil(desired) + 'px';
+        }
     }
 
     function updateMaxHeight() {
@@ -1240,9 +1362,10 @@ const menuAPI = (function() {
         const currentHeight = parseInt(domCache.secondTopBar.style.height || '50', 10);
         if (currentHeight > maxMenuBarHeight) domCache.secondTopBar.style.height = maxMenuBarHeight + 'px';
 
-        // The toolbar overlays the top of the wrapper, so the wrapper is inset by its
-        // height and only the separator is subtracted from the wrapper's own max height.
-        domCache.iconsWrapper.style.paddingTop = getToolbarHeight() + 'px';
+        // Both toolbar (row 1) and pinned quick strip (row 2) float transparently above the
+        // full-height scroll wrapper, so inset iconsWrapper paddingTop by their combined height
+        // at rest and let module icons glide softly underneath them as the user scrolls.
+        domCache.iconsWrapper.style.paddingTop = (getToolbarHeight() + getPinnedStripHeight()) + 'px';
         domCache.iconsWrapper.style.maxHeight = Math.max(0, (maxMenuBarHeight - getSeparatorHeight())) + 'px';
 
         // Auto-shrink to fit current content if window got wider and content unwrapped
@@ -1268,6 +1391,7 @@ const menuAPI = (function() {
         const y = pointerOf(e).y;
         if (y === undefined || !Number.isFinite(y)) return;
         isDragging = true;
+        userHasResizedBar = true;
         startY = y;
         startHeight = parseInt(window.getComputedStyle(domCache.secondTopBar).height, 10);
         // Lock the target fit height at drag start so we don't chase layout while dragging
@@ -1325,9 +1449,8 @@ const menuAPI = (function() {
         return wrapper ? (wrapper.scrollHeight || 0) : 0;
     }
     function getContentFitHeight() {
-        // 1px under exact content height to keep a tiny overflow so the vertical scrollbar remains visible.
-        const exact = getIconsContentHeight() + getSeparatorHeight();
-        return Math.max(0, exact - 1);
+        const exact = getIconsContentHeight() + getTopChromeOverhead() + getSeparatorHeight();
+        return Math.max(0, Math.ceil(exact));
     }
     // Auto-shrink the second bar when content height becomes smaller (e.g., screen widens and icons unwrap).
     // Never auto-grow automatically; user expands via the pull tab. Enforce a minimum initial open height.
@@ -1415,9 +1538,9 @@ const menuAPI = (function() {
         labelIcon.setAttribute('data-category', category);
         Object.assign(labelIcon.style, {
             touchAction: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center',
-            border: '1px solid var(--rmt-accent, #ffa800)', textTransform: 'uppercase',
-            fontFamily: "'Roboto Mono', monospace", color: 'var(--rmt-accent, #ffa800)', boxSizing: 'border-box',
-            background: 'transparent', cursor: 'pointer', position: 'relative', whiteSpace: 'nowrap'
+            textTransform: 'uppercase', fontFamily: "'Roboto Mono', monospace",
+            color: 'var(--rmt-accent, #ffa800)', boxSizing: 'border-box',
+            cursor: 'pointer', position: 'relative', whiteSpace: 'nowrap'
         });
         // Collapse chevron + text kept in dedicated spans so drag/save/read logic
         // (which reads the label text) ignores the chevron glyph.
@@ -1468,13 +1591,15 @@ const menuAPI = (function() {
         
         labelIcon.addEventListener('dragleave', function() {
             this.classList.remove('drag-over');
-            Object.assign(this.style, { border: '1px solid var(--rmt-accent, #ffa800)', backgroundColor: 'transparent' });
+            this.style.border = '';
+            this.style.backgroundColor = '';
         });
         
         labelIcon.addEventListener('drop', function(event) {
             event.preventDefault();
             this.classList.remove('drag-over');
-            Object.assign(this.style, { border: '1px solid var(--rmt-accent, #ffa800)', backgroundColor: 'transparent' });
+            this.style.border = '';
+            this.style.backgroundColor = '';
             if (draggedElementType === 'category' && draggedElement !== this) {
                 const draggedIndex = Array.from(categoryContainers).findIndex(container => 
                     container.querySelector<HTMLElement>('.category-label') === draggedElement);
@@ -1510,7 +1635,8 @@ const menuAPI = (function() {
             draggedElement = null;
             draggedElementType = null;
             document.querySelectorAll<HTMLElement>('.category-label').forEach(label => {
-                Object.assign(label.style, { border: '1px solid var(--rmt-accent, #ffa800)', backgroundColor: 'transparent' });
+                label.style.border = '';
+                label.style.backgroundColor = '';
             });
         });
 
@@ -1563,7 +1689,8 @@ const menuAPI = (function() {
                     const targetLabel = elemBelow ? elemBelow.closest<HTMLElement>('.category-label') : null;
                     document.querySelectorAll<HTMLElement>('.category-label').forEach(label => {
                         label.classList.remove('drag-over');
-                        Object.assign(label.style, { border: '1px solid var(--rmt-accent, #ffa800)', backgroundColor: 'transparent' });
+                        label.style.border = '';
+                        label.style.backgroundColor = '';
                     });
                     if (targetLabel && targetLabel !== thisLabel) {
                         targetLabel.classList.add('drag-over');
@@ -1667,14 +1794,14 @@ const menuAPI = (function() {
         placeholder.setAttribute('data-category', category);
         const phSize = getIconSizePx();
         Object.assign(placeholder.style, {
-            width: phSize + 'px', height: phSize + 'px', border: '2px dashed #ffffff', borderRadius: Math.round(phSize * 0.14) + 'px',
-            boxSizing: 'border-box', background: 'transparent', cursor: 'pointer',
+            width: phSize + 'px', height: phSize + 'px', borderRadius: Math.round(phSize * 0.14) + 'px',
+            boxSizing: 'border-box', cursor: 'pointer',
             display: 'flex', alignItems: 'center', justifyContent: 'center'
         });
         const plusSign = document.createElement('div');
         plusSign.textContent = '+';
         Object.assign(plusSign.style, {
-            color: '#ffffff', fontSize: '20px', opacity: '0.7', display: 'flex',
+            fontSize: '18px', fontWeight: '600', display: 'flex',
             alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%'
         });
         placeholder.appendChild(plusSign);
@@ -1804,30 +1931,51 @@ const menuAPI = (function() {
     // icon carrying moduleData, mark it uploaded, persist to ui-state — because that is
     // what makes it survive a reload and be draggable back into the workspace.
     // Returns the final (uniquified) name, or null if it could not be added.
-    function addCustomModule(baseName: string, moduleData: ModuleData) {
+    function listCategories(): Array<{ id: string; label: string; collapsed: boolean }> {
+        const out: Array<{ id: string; label: string; collapsed: boolean }> = [];
+        for (const container of categoryContainers) {
+            if (!container || !container.isConnected) continue;
+            const lbl = container.querySelector<HTMLElement>('.category-label');
+            const id = lbl?.getAttribute('data-category');
+            if (!lbl || !id) continue;
+            const text = lbl.querySelector<HTMLElement>('.category-label-text')?.textContent?.trim() || id;
+            out.push({ id, label: text, collapsed: container.getAttribute('data-collapsed') === 'true' });
+        }
+        return out;
+    }
+
+    // Add a validated module tile into any category section, persisting its embedded JSON
+    // and optional procedural SVG icon metadata across reloads.
+    function addModuleToCategory(
+        categoryId: string,
+        baseName: string,
+        moduleData: ModuleData,
+        meta: ModuleMeta | null = null,
+        insertBeforeEl: HTMLElement | null = null,
+    ) {
         try {
             if (!moduleData) return null;
 
             const validation = validateModuleData(moduleData);
             if (!validation.valid) {
                 console.error('[Security] Generated module failed validation:', validation.errors);
-                showNotification(`Could not copy: ${validation.errors.slice(0, 2).join('; ')}`, 'error');
+                showNotification(`Could not add module: ${validation.errors.slice(0, 2).join('; ')}`, 'error');
                 return null;
             }
 
             const sectionContainer = categoryContainers.find(
-                (c) => c && c.querySelector<HTMLElement>('.category-label[data-category="custom"]')
+                (c) => c && c.querySelector<HTMLElement>('.category-label')?.getAttribute('data-category') === categoryId
             );
             if (!sectionContainer) {
-                showNotification('Custom section not found', 'error');
+                showNotification(`Category "${categoryId}" not found`, 'error');
                 return null;
             }
 
-            // Don't collide with an existing name — the library keys icons by name.
+            // Don't collide with an existing name inside the destination category.
             const taken = new Set(
                 [...sectionContainer.querySelectorAll<LibraryTile>('.icon')].map((i) => i.getAttribute('data-name'))
             );
-            let name = String(baseName || 'Selection').trim() || 'Selection';
+            let name = String(baseName || 'Module').trim() || 'Module';
             if (taken.has(name)) {
                 let i = 2;
                 while (taken.has(`${name} ${i}`)) i++;
@@ -1835,29 +1983,38 @@ const menuAPI = (function() {
             }
 
             const data = { ...moduleData, filename: name };
-            const icon = createModuleIcon('custom', name, data);
+            const resolvedMeta: ModuleMeta | null = meta ? { ...meta, name: meta.name || name } : null;
+            const icon = createModuleIcon(categoryId, name, data, resolvedMeta);
             icon.setAttribute('data-uploaded', 'true');
+            icon.dataset.keepEmbedded = 'true';
 
-            const placeholder = sectionContainer.querySelector<HTMLElement>('.empty-placeholder');
-            if (placeholder) sectionContainer.removeChild(placeholder);
-            sectionContainer.appendChild(icon);
+            const placeholder = sectionContainer.querySelector<HTMLElement>(':scope > .empty-placeholder');
+            if (insertBeforeEl && insertBeforeEl.parentElement === sectionContainer && !insertBeforeEl.classList.contains('category-label')) {
+                sectionContainer.insertBefore(icon, insertBeforeEl);
+            } else if (placeholder && placeholder.parentElement === sectionContainer) {
+                sectionContainer.insertBefore(icon, placeholder);
+            } else {
+                sectionContainer.appendChild(icon);
+            }
             ensurePlaceholdersAtEnd();
 
-            // The Custom section may be collapsed; a copy the user cannot see reads as a
-            // copy that did not happen.
-            try {
-                if (sectionContainer.getAttribute('data-collapsed') === 'true') {
-                    const label = sectionContainer.querySelector<HTMLElement>('.category-label[data-category="custom"]');
-                    if (label) label.click();
-                }
-            } catch {}
-
+            // Reveal the destination category if it was collapsed so the user sees the new tile.
+            if (sectionContainer.getAttribute('data-collapsed') === 'true') {
+                setSectionCollapsed(sectionContainer, false);
+            }
+            refreshSectionCounts();
+            updateSectionFlow();
             saveUIStateToLocalStorage();
+            updateMaxHeight();
             return name;
         } catch (e) {
-            console.error('addCustomModule failed', e);
+            console.error('addModuleToCategory failed', e);
             return null;
         }
+    }
+
+    function addCustomModule(baseName: string, moduleData: ModuleData) {
+        return addModuleToCategory('custom', baseName, moduleData);
     }
 
     function handleFileUpload(category: string, sectionContainer: HTMLElement) {
@@ -2039,9 +2196,12 @@ const menuAPI = (function() {
                 if (!moduleIcon.moduleData.filename) {
                     moduleIcon.moduleData.filename = filename.replace(/\.json$/i, '');
                 }
+                activeDragModuleData = moduleIcon.moduleData;
                 const jsonData = JSON.stringify(moduleIcon.moduleData);
                 event.dataTransfer.setData('application/json', jsonData);
                 event.dataTransfer.setData('text/plain', jsonData);
+            } else {
+                activeDragModuleData = null;
             }
             event.dataTransfer.setData('module/swap', displayName);
             event.dataTransfer.effectAllowed = 'copyMove';
@@ -2056,9 +2216,12 @@ const menuAPI = (function() {
             }
         });
         
+        const tileBaseBg = (tile: LibraryTile) =>
+            (tile.moduleMeta && (tile.moduleMeta.family || tile.moduleMeta.ratio)) ? 'transparent' : 'var(--rmt-accent, #ffa800)';
+
         moduleIcon.addEventListener('dragleave', function() {
             this.classList.remove('drag-over');
-            Object.assign(this.style, { border: '1px solid transparent', backgroundColor: 'var(--rmt-accent, #ffa800)' });
+            Object.assign(this.style, { border: '1px solid transparent', backgroundColor: tileBaseBg(this) });
         });
         
         moduleIcon.addEventListener('drop', function(event) {
@@ -2090,7 +2253,7 @@ const menuAPI = (function() {
                 [sourceIcon, targetIcon].forEach(icon => {
                     icon.classList.remove('drag-over');
                     icon.style.border = '1px solid transparent';
-                    icon.style.backgroundColor = 'var(--rmt-accent, #ffa800)';
+                    icon.style.backgroundColor = tileBaseBg(icon as LibraryTile);
                 });
 
                 saveUIStateToLocalStorage();
@@ -2115,11 +2278,13 @@ const menuAPI = (function() {
             draggedElement = null;
             draggedElementType = null;
             draggedElementCategory = null;
+            activeDragModuleData = null;
+            try { eventBus.emit('library:dragPreview', { active: false }); } catch {}
             document.querySelectorAll<LibraryTile>('.icon').forEach(icon => {
                 if (icon.classList.contains('empty-placeholder')) {
-                    icon.style.border = '2px dashed #ffffff';
+                    icon.style.border = '';
                 } else if (!icon.classList.contains('category-label')) {
-                    Object.assign(icon.style, { border: '1px solid transparent', backgroundColor: 'var(--rmt-accent, #ffa800)' });
+                    Object.assign(icon.style, { border: '1px solid transparent', backgroundColor: tileBaseBg(icon) });
                 }
             });
         });
@@ -2413,6 +2578,11 @@ const menuAPI = (function() {
 
     function reloadModuleIcons() {
         moduleDropMode = defaultModuleDropMode;
+        backwardPitchAnchor = 'resolve';
+        userHasResizedBar = false;
+        hasAppliedDefaultHeight = false;
+        syncDropModeButtons();
+        try { eventBus.emit('library:dropModeChanged', { mode: moduleDropMode }); } catch {}
         domCache.iconsContainer.innerHTML = '';
         categoryContainers = [];
         libraryManifest = null; // bust the in-memory cache so a fresh manifest is fetched
@@ -2500,7 +2670,8 @@ const menuAPI = (function() {
 
     function createActionButtons() {
         const buttonsContainer = document.createElement('div');
-        Object.assign(buttonsContainer.style, { display: 'flex', justifyContent: 'space-between', padding: '10px 4px', marginTop: '10px', gap: '10px' });
+        buttonsContainer.className = 'library-actions-row';
+        Object.assign(buttonsContainer.style, { display: 'flex', justifyContent: 'space-between', padding: '10px 4px', marginTop: '10px', gap: '10px', flex: '0 0 100%', boxSizing: 'border-box' });
         
         const createButton = (text: string, color: string, action: () => void) => {
             const button = document.createElement('div');
@@ -2795,6 +2966,29 @@ const menuAPI = (function() {
                pairs, so start/end cannot be misread as more history buttons. Both are
                inert, like the row: only the buttons inside them take the pointer. */
             .library-drop-group { margin-left: auto; display: flex; align-items: center; gap: 6px; pointer-events: none; }
+            .library-seg { pointer-events: auto; display: inline-flex; align-items: center; height: 30px; padding: 2px; box-sizing: border-box; border-radius: 7px; border: 1px solid var(--rmt-surface-border, rgba(255,168,0,0.4)); background: rgba(var(--rmt-bg-rgb), 0.56); backdrop-filter: blur(2.5px); -webkit-backdrop-filter: blur(2.5px); gap: 2px; }
+            .library-seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 24px; padding: 0 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--rmt-text-secondary, rgba(255,205,120,0.84)); font-family: 'Roboto Mono', monospace; font-size: 10.5px; font-weight: 600; letter-spacing: 0.01em; cursor: pointer; white-space: nowrap; transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease; }
+            .library-seg-btn svg { width: 14px; height: 14px; flex-shrink: 0; display: block; }
+            .library-seg-btn:hover:not(.active) { color: var(--rmt-accent, #ffa800); background: rgba(var(--rmt-accent-rgb), 0.16); }
+            .library-seg-dir .library-seg-btn.active { background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.84); color: var(--rmt-bg, #151525); font-weight: 700; }
+            .library-seg-edge .library-seg-btn.active { background: rgba(var(--rmt-accent-rgb), 0.22); border-color: rgba(var(--rmt-accent-rgb), 0.72); color: var(--rmt-accent, #ffa800); font-weight: 700; }
+            .library-drop-divider { width: 1px; height: 18px; background: rgba(var(--rmt-accent-rgb), 0.34); margin: 0 1px; }
+            .library-drop-divider[hidden], .library-pitch-toggle[hidden] { display: none; }
+            .library-pitch-toggle { pointer-events: auto; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 9px; box-sizing: border-box; border-radius: 999px; border: 1px solid var(--rmt-surface-border, rgba(255,255,255,0.24)); background: rgba(var(--rmt-bg-rgb), 0.56); color: var(--rmt-text-secondary, rgba(220,225,235,0.82)); font-family: 'Roboto Mono', monospace; font-size: 10.5px; font-weight: 600; cursor: pointer; white-space: nowrap; backdrop-filter: blur(2.5px); -webkit-backdrop-filter: blur(2.5px); transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease; }
+            .library-pitch-toggle svg { width: 13px; height: 13px; flex-shrink: 0; }
+            .library-pitch-dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(160,170,185,0.45); flex-shrink: 0; transition: background-color 0.14s ease, box-shadow 0.14s ease; }
+            .library-pitch-toggle:hover { border-color: rgba(52, 211, 153, 0.7); color: #d1fae5; }
+            .library-pitch-toggle.active { border-color: rgba(52, 211, 153, 0.78); background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+            .library-pitch-toggle.active .library-pitch-dot { background: #34d399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.85); }
+            @media (max-width: 920px) {
+              .library-pitch-toggle .library-seg-txt { display: none; }
+              .library-pitch-toggle { padding: 0 7px; }
+              .library-seg-btn { padding: 0 6px; font-size: 10px; }
+            }
+            @media (max-width: 720px) {
+              .library-seg-btn .library-seg-txt { display: none; }
+              .library-seg-btn { padding: 0 5px; }
+            }
             .library-tool-group { margin-left: 8px; display: flex; align-items: center; gap: 6px; pointer-events: none; }
             /* The painted, clickable parts of the row: frosted, translucent so the icons
                scrolling under them stay faintly readable. 30px tall, like the field, which
@@ -3009,6 +3203,11 @@ const menuAPI = (function() {
         loadUIStateFromLocalStorage: loadUIStateFromLocalStorage,
         clearUIStateFromLocalStorage: clearUIStateFromLocalStorage,
         addCustomModule: addCustomModule,
+        addModuleToCategory: addModuleToCategory,
+        listCategories: listCategories,
+        refreshDefaultHeight: refreshDefaultHeight,
+        expandForSearch: expandForSearch,
+        getDraggedModuleData: () => activeDragModuleData,
         notify: showNotification,
         getModuleDropMode: () => moduleDropMode,
         setModuleDropMode: setModuleDropMode,

@@ -18,6 +18,7 @@ export interface OverflowChoiceResult {
 }
 
 let activeOverlay: HTMLDivElement | null = null;
+let activeCancel: (() => void) | null = null;
 
 function fmtBeats(beats: number): string {
   const rounded = Math.round(beats * 1000) / 1000;
@@ -25,10 +26,13 @@ function fmtBeats(beats: number): string {
 }
 
 export function dismissDropOverflowPopover(): void {
+  const cancel = activeCancel;
+  activeCancel = null;
   if (activeOverlay) {
     activeOverlay.remove();
     activeOverlay = null;
   }
+  if (cancel) cancel();
 }
 
 export function promptDropOverflow(
@@ -135,7 +139,11 @@ export function promptDropOverflow(
       shiftTitle.textContent = `Shift piece forward (+${fmtBeats(b)})`;
     });
 
+    let settled = false;
     const finish = (resolution: OverflowResolution) => {
+      if (settled) return;
+      settled = true;
+      activeCancel = null;
       const alignToMeasure = !!alignBox?.checked;
       if (rememberBox?.checked && (resolution === 'shift' || resolution === 'compress')) {
         try {
@@ -154,6 +162,12 @@ export function promptDropOverflow(
         e.stopPropagation();
         finish('cancel');
       }
+    };
+    activeCancel = () => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKey, true);
+      resolve({ resolution: 'cancel', alignToMeasure: false });
     };
     document.addEventListener('keydown', onKey, true);
 
@@ -176,6 +190,7 @@ let ghostEl: HTMLDivElement | null = null;
 export function updateDropGhost(
   rects: Array<{ leftPx: number; topPx: number; widthPx: number; heightPx: number; color: string; overflows: boolean }> | null,
   badgeText?: string,
+  targetNoteId?: number,
 ): void {
   if (!rects || rects.length === 0) {
     if (ghostEl) {
@@ -189,6 +204,8 @@ export function updateDropGhost(
     ghostEl.className = 'rmt-drop-ghost-layer';
     document.body.appendChild(ghostEl);
   }
+  if (targetNoteId != null) ghostEl.dataset.targetNoteId = String(targetNoteId);
+  else delete ghostEl.dataset.targetNoteId;
   const frag = document.createDocumentFragment();
   const limit = Math.min(rects.length, 240);
   let minLeft = Infinity;

@@ -56,6 +56,7 @@ import { escapeHtml } from '../utils/html-escape.ts';
 import { getPlayerBridge } from '../store/player-bridge.ts';
 import type { DropMode } from '../module-placement.ts';
 import { menuBar } from '../menu/menu-bar.ts';
+import { renderModuleIcon } from '../menu/icon-factory.ts';
 
 type BrowserTab = 'all' | 'intervals' | 'chords' | 'progressions' | 'melodies' | 'scale-systems' | 'custom' | 'local' | 'community';
 
@@ -208,11 +209,12 @@ function getTargetLabel(): string {
   return `Note [${sel.id}]`;
 }
 
-function buildCards(): UnifiedCard[] {
+function buildCards(tabOverride?: BrowserTab): UnifiedCard[] {
+  const tab = tabOverride ?? activeTab;
   const cards: UnifiedCard[] = [];
   const tShort = TUNING_SHORT[tuning];
 
-  if (activeTab === 'all' || activeTab === 'intervals') {
+  if (tab === 'all' || tab === 'intervals') {
     for (const iv of INTERVAL_CATALOG) {
       const disp = formatIntervalRatio(iv, direction);
       const arrow = direction === 'down' ? '↓' : '↑';
@@ -240,7 +242,7 @@ function buildCards(): UnifiedCard[] {
     }
   }
 
-  if (activeTab === 'all' || activeTab === 'chords') {
+  if (tab === 'all' || tab === 'chords') {
     for (const ch of CHORD_SHAPES) {
       const ratioLabel = colonRatioForChord(ch, tuning);
       cards.push({
@@ -259,7 +261,7 @@ function buildCards(): UnifiedCard[] {
     }
   }
 
-  if (activeTab === 'all' || activeTab === 'progressions') {
+  if (tab === 'all' || tab === 'progressions') {
     for (const pr of PROGRESSION_CATALOG) {
       const cmShort = commaMode === 'pure-chain' ? '·P' : '';
       cards.push({
@@ -280,9 +282,9 @@ function buildCards(): UnifiedCard[] {
     }
   }
 
-  if (activeTab === 'all' || activeTab === 'melodies' || activeTab === 'scale-systems' || activeTab === 'custom') {
+  if (tab === 'all' || tab === 'melodies' || tab === 'scale-systems' || tab === 'custom') {
     for (const sh of shippedEntries) {
-      if (activeTab !== 'all' && sh.section !== activeTab) continue;
+      if (tab !== 'all' && sh.section !== tab) continue;
       cards.push({
         id: sh.id,
         pinId: `pin:${sh.id}`,
@@ -297,7 +299,7 @@ function buildCards(): UnifiedCard[] {
     }
   }
 
-  if (activeTab === 'all' || activeTab === 'local') {
+  if (tab === 'all' || tab === 'local') {
     for (const loc of localEntries) {
       cards.push({
         id: loc.id,
@@ -314,7 +316,7 @@ function buildCards(): UnifiedCard[] {
     }
   }
 
-  if (activeTab === 'community') {
+  if (tab === 'community') {
     for (const cm of communityEntries) {
       cards.push({
         id: `hub:${cm.slug}@v${cm.latestVersion}`,
@@ -1132,11 +1134,505 @@ export function closeLibraryBrowser(): void {
   backdropEl?.classList.remove('open');
 }
 
-// ---- Docked Pinned Quick Strip inside the pull-down top bar ----
+// ---- Shared Icon Metadata, Pointer Drag-to-Canvas / Category, Pinned Strip & Inline Search ----
+
+function intervalFamily(iv: IntervalEntry): string {
+  if (iv.stepClass === 'comma') return 'comma';
+  if (iv.primeLimit == null) return 'tet';
+  if (iv.primeLimit <= 3) return '3-limit';
+  if (iv.primeLimit === 5) return '5-limit';
+  if (iv.primeLimit === 7) return '7-limit';
+  return 'higher';
+}
+
+function buildMetaForPin(pin: PinnedTile): { name: string; family: string; ratio?: string; cents?: number; tags?: string[] } {
+  if (pin.kind === 'interval') {
+    const iv = INTERVAL_CATALOG.find((x) => x.id === pin.refId);
+    const dir = pin.params?.direction === 'down' ? 'down' : 'up';
+    if (iv) {
+      return {
+        name: `${iv.name}${dir === 'down' ? ' ↓' : ''}`,
+        family: intervalFamily(iv),
+        ratio: formatIntervalRatio(iv, dir),
+        cents: dir === 'down' ? -iv.cents : iv.cents,
+        tags: iv.tags,
+      };
+    }
+    return { name: pin.label, family: '3-limit', ratio: pin.badge?.replace(/\s*[↑↓]$/, '') };
+  }
+  if (pin.kind === 'chord') {
+    const ch = CHORD_SHAPES.find((x) => x.id === pin.refId);
+    const t = pin.params?.tuning ?? 'ji-5';
+    return {
+      name: ch ? `${ch.name} (${TUNING_SHORT[t]})` : pin.label,
+      family: 'chord',
+      ratio: ch ? colonRatioForChord(ch, t) : undefined,
+      tags: ch?.tags ? [...ch.tags] : undefined,
+    };
+  }
+  if (pin.kind === 'progression') {
+    const pr = PROGRESSION_CATALOG.find((x) => x.id === pin.refId);
+    return {
+      name: pr ? `${pr.numerals}` : pin.label,
+      family: pr?.category === 'cadence' ? 'cadence' : 'progression',
+      tags: pr?.tags ? [...pr.tags] : undefined,
+    };
+  }
+  if (pin.kind === 'shipped') {
+    const fam = pin.badge === 'SCL' ? 'scale' : (pin.badge === 'MEL' ? 'melody' : 'default');
+    return { name: pin.label, family: fam };
+  }
+  return { name: pin.label, family: 'default' };
+}
+
+function buildMetaForCard(card: UnifiedCard): { name: string; family: string; ratio?: string; cents?: number; tags?: string[] } {
+  if (card.interval) {
+    return {
+      name: `${card.interval.name}${direction === 'down' ? ' ↓' : ''}`,
+      family: intervalFamily(card.interval),
+      ratio: formatIntervalRatio(card.interval, direction),
+      cents: direction === 'down' ? -card.interval.cents : card.interval.cents,
+      tags: card.interval.tags,
+    };
+  }
+  if (card.chord) {
+    return {
+      name: `${card.chord.name} (${TUNING_SHORT[tuning]})`,
+      family: 'chord',
+      ratio: colonRatioForChord(card.chord, tuning),
+      tags: [...card.chord.tags],
+    };
+  }
+  if (card.progression) {
+    return {
+      name: card.progression.numerals,
+      family: card.progression.category === 'cadence' ? 'cadence' : 'progression',
+      tags: [...card.progression.tags],
+    };
+  }
+  if (card.shipped) {
+    const fam = card.shipped.section === 'scale-systems' ? 'scale' : (card.shipped.section === 'melodies' ? 'melody' : 'default');
+    return { name: card.title, family: fam, tags: card.shipped.tags };
+  }
+  return { name: card.title, family: 'default' };
+}
+
+function pickCanvasTargetId(clientX: number, clientY: number): number | null {
+  try {
+    const els = document.elementsFromPoint(clientX, clientY);
+    for (const item of els) {
+      if (item.closest('.top-bar, .second-top-bar, .rmt-drop-cats-dock, .rmt-modal-backdrop.open, .rmt-lib-backdrop.open')) {
+        return null;
+      }
+      const noteEl = item.closest<HTMLElement>('[data-note-id]');
+      if (noteEl) {
+        const id = Number(noteEl.getAttribute('data-note-id'));
+        if (Number.isFinite(id)) return id;
+      }
+    }
+  } catch {}
+  const bridge = getPlayerBridge();
+  const hit = bridge?.pickAtScreen(clientX, clientY);
+  if (!hit) return null;
+  if (hit.type === 'base') return 0;
+  if (hit.type === 'note' || hit.type === 'measure') return Number(hit.id);
+  return null;
+}
+
+interface DraggableTileConfig {
+  id: string;
+  label: string;
+  badge?: string;
+  accent?: string;
+  pinIndex?: number;
+  showCategoryDockOnDrag?: boolean;
+  ignoreSelector?: string;
+  resolveScore: () => Promise<InputScore | null>;
+  getMeta: () => { name: string; family: string; ratio?: string; cents?: number; tags?: string[] };
+}
+
+function clearDragHighlights(): void {
+  document.querySelectorAll('.rmt-section-drop-target').forEach((n) => n.classList.remove('rmt-section-drop-target'));
+  document.querySelectorAll('.rmt-icon-insert-before').forEach((n) => n.classList.remove('rmt-icon-insert-before'));
+  document.querySelectorAll('.rmt-pin-drop-target').forEach((n) => n.classList.remove('rmt-pin-drop-target'));
+  document.querySelectorAll('.rmt-drop-cat-chip.active').forEach((n) => n.classList.remove('active'));
+}
+
+function createCategoryDropDock(): HTMLDivElement | null {
+  const cats = menuBar.listCategories();
+  if (cats.length === 0) return null;
+  const body = document.querySelector<HTMLElement>('.second-top-bar > .library-body');
+  if (!body) return null;
+  const dock = document.createElement('div');
+  dock.className = 'rmt-drop-cats-dock';
+  dock.innerHTML = `<span class="rmt-drop-cats-lbl">Drop into category:</span>`
+    + cats.map((c) => `<span class="rmt-drop-cat-chip" data-cat-id="${escapeHtml(c.id)}" data-cat-label="${escapeHtml(c.label)}">${escapeHtml(c.label)}</span>`).join('');
+  const strip = body.querySelector('.rmt-pinned-strip');
+  if (strip && strip.nextSibling) body.insertBefore(dock, strip.nextSibling);
+  else body.prepend(dock);
+  return dock;
+}
+
+function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig): void {
+  // Never mix HTML5 draggable="true" with custom pointer drag — native HTML5 drag fires
+  // pointercancel mid-gesture on desktop browsers and hijacks drop coordinates.
+  el.removeAttribute('draggable');
+  el.addEventListener('dragstart', (ev) => ev.preventDefault());
+
+  el.addEventListener('pointerdown', (downEv) => {
+    if (downEv.button !== 0) return;
+    if (cfg.ignoreSelector && (downEv.target as HTMLElement).closest(cfg.ignoreSelector)) return;
+    if (downEv.pointerType === 'mouse') downEv.preventDefault();
+
+    const pointerId = downEv.pointerId;
+    const sx = downEv.clientX;
+    const sy = downEv.clientY;
+    const isTouch = downEv.pointerType === 'touch';
+    let dragging = false;
+    let finished = false;
+    let resolved: InputScore | null = null;
+    let floatGhost: HTMLDivElement | null = null;
+    let floatHint: HTMLSpanElement | null = null;
+    let catDock: HTMLDivElement | null = null;
+    const scorePromise = cfg.resolveScore().then((s) => { resolved = s; return s; });
+
+    const startDragVisuals = (x: number, y: number) => {
+      dragging = true;
+      el.classList.add('dragging');
+      try { el.setPointerCapture(pointerId); } catch {}
+      const meta = cfg.getMeta();
+      const tileSize = 42;
+      floatGhost = document.createElement('div');
+      floatGhost.className = 'rmt-drag-tile-ghost';
+      const tileWrap = document.createElement('div');
+      tileWrap.className = 'rmt-drag-tile-box';
+      renderModuleIcon(tileWrap, meta, tileSize, { showCents: false, name: cfg.label });
+      floatHint = document.createElement('span');
+      floatHint.className = 'rmt-drag-pill-hint';
+      floatGhost.appendChild(tileWrap);
+      floatGhost.appendChild(floatHint);
+      floatGhost.style.left = `${x - tileSize / 2}px`;
+      floatGhost.style.top = `${y - tileSize / 2}px`;
+      document.body.appendChild(floatGhost);
+      if (cfg.showCategoryDockOnDrag) {
+        catDock = createCategoryDropDock();
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onKey, true);
+      try { if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId); } catch {}
+      el.classList.remove('dragging');
+      floatGhost?.remove();
+      floatGhost = null;
+      floatHint = null;
+      catDock?.remove();
+      catDock = null;
+      clearDragHighlights();
+      eventBus.emit('library:dragPreview', { active: false });
+    };
+
+    const findCategoryDrop = (clientX: number, clientY: number): { categoryId: string; categoryLabel: string; section: HTMLElement | null; dockChip: HTMLElement | null; insertBefore: HTMLElement | null } | null => {
+      const top = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+      if (!top) return null;
+      const chip = top.closest<HTMLElement>('.rmt-drop-cat-chip[data-cat-id]');
+      if (chip) {
+        return {
+          categoryId: chip.dataset.catId!,
+          categoryLabel: chip.dataset.catLabel || chip.dataset.catId!,
+          section: null,
+          dockChip: chip,
+          insertBefore: null,
+        };
+      }
+      const section = top.closest<HTMLElement>('.library-section');
+      if (!section || section.classList.contains('rmt-inline-search-section')) return null;
+      const lbl = section.querySelector<HTMLElement>('.category-label');
+      const categoryId = lbl?.getAttribute('data-category');
+      if (!lbl || !categoryId) return null;
+      const categoryLabel = lbl.querySelector<HTMLElement>('.category-label-text')?.textContent?.trim() || categoryId;
+      const overIcon = top.closest<HTMLElement>('.icon:not(.empty-placeholder):not(.category-label)');
+      const insertBefore = overIcon && overIcon.parentElement === section ? overIcon : null;
+      return { categoryId, categoryLabel, section, dockChip: null, insertBefore };
+    };
+
+    const onMove = (mv: PointerEvent) => {
+      if (finished || mv.pointerId !== pointerId) return;
+      const dx = mv.clientX - sx;
+      const dy = mv.clientY - sy;
+      if (!dragging) {
+        if (isTouch) {
+          // Allow horizontal scroll inside the pinned strip on touch; drag when pulling vertically out.
+          if (Math.abs(dx) > 12 && Math.abs(dy) < 9) {
+            onCancel(mv);
+            return;
+          }
+          if (Math.hypot(dx, dy) <= 10) return;
+        } else if (Math.hypot(dx, dy) <= 6) {
+          return;
+        }
+        startDragVisuals(mv.clientX, mv.clientY);
+      }
+      mv.preventDefault();
+      if (floatGhost) {
+        floatGhost.style.left = `${mv.clientX - 21}px`;
+        floatGhost.style.top = `${mv.clientY - 21}px`;
+      }
+      clearDragHighlights();
+
+      const under = document.elementFromPoint(mv.clientX, mv.clientY) as HTMLElement | null;
+      const overPin = cfg.pinIndex != null ? under?.closest<HTMLElement>('.rmt-pin-pill') : null;
+      if (overPin && overPin !== el) {
+        overPin.classList.add('rmt-pin-drop-target');
+        floatGhost?.classList.remove('over-note');
+        if (floatHint) floatHint.textContent = 'Move pin';
+        eventBus.emit('library:dragPreview', { active: false });
+        return;
+      }
+
+      const catHit = findCategoryDrop(mv.clientX, mv.clientY);
+      if (catHit) {
+        catHit.section?.classList.add('rmt-section-drop-target');
+        catHit.insertBefore?.classList.add('rmt-icon-insert-before');
+        catHit.dockChip?.classList.add('active');
+        floatGhost?.classList.remove('over-note');
+        if (floatHint) floatHint.textContent = `+ ${catHit.categoryLabel}`;
+        eventBus.emit('library:dragPreview', { active: false });
+        return;
+      }
+
+      // Over workspace: let the translucent note silhouettes snap right onto the canvas cleanly without text label clutter.
+      if (floatHint) floatHint.textContent = '';
+      const targetId = pickCanvasTargetId(mv.clientX, mv.clientY);
+      if (targetId != null) {
+        floatGhost?.classList.add('over-note');
+        if (resolved) {
+          eventBus.emit('library:dragPreview', {
+            active: true,
+            moduleData: { ...resolved, filename: cfg.id },
+            clientX: mv.clientX,
+            clientY: mv.clientY,
+          });
+        }
+      } else {
+        floatGhost?.classList.remove('over-note');
+        eventBus.emit('library:dragPreview', { active: false });
+      }
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (finished || ev.pointerId !== pointerId) return;
+      finished = true;
+      cleanup();
+    };
+
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || finished) return;
+      ev.preventDefault();
+      finished = true;
+      cleanup();
+    };
+
+    const onUp = async (up: PointerEvent) => {
+      if (finished || up.pointerId !== pointerId) return;
+      finished = true;
+      const wasDragging = dragging;
+      const catHit = wasDragging ? findCategoryDrop(up.clientX, up.clientY) : null;
+      const under = document.elementFromPoint(up.clientX, up.clientY) as HTMLElement | null;
+      const overPin = wasDragging && cfg.pinIndex != null ? under?.closest<HTMLElement>('.rmt-pin-pill') : null;
+      const dropTargetId = wasDragging ? pickCanvasTargetId(up.clientX, up.clientY) : null;
+      const releasedInside = el.contains(up.target as Node) && Math.hypot(up.clientX - sx, up.clientY - sy) <= 6;
+      cleanup();
+
+      if (wasDragging) {
+        if (overPin && overPin !== el && cfg.pinIndex != null) {
+          movePinTile(cfg.pinIndex, Number(overPin.dataset.pinIdx));
+          return;
+        }
+        const score = resolved ?? await scorePromise;
+        if (!score) return;
+        const bridge = getPlayerBridge();
+        if (catHit) {
+          const meta = cfg.getMeta();
+          const addedName = menuBar.addModuleToCategory(catHit.categoryId, meta.name || cfg.label, score, meta, catHit.insertBefore);
+          if (addedName) {
+            bridge?.notify(`Added "${addedName}" to ${catHit.categoryLabel}`, 'success', 2200);
+          }
+          return;
+        }
+        if (dropTargetId != null) {
+          await bridge?.importModuleAtTarget({
+            targetNoteId: dropTargetId,
+            moduleData: score,
+            clientX: up.clientX,
+            clientY: up.clientY,
+            label: cfg.label,
+          });
+        } else {
+          bridge?.notify('Drop onto a note, BaseNote, or a category row.', 'info', 1800);
+        }
+        return;
+      }
+
+      // Clean click/tap without dragging inserts onto the currently selected note.
+      if (!releasedInside) return;
+      const score = resolved ?? await scorePromise;
+      if (!score) return;
+      const bridge = getPlayerBridge();
+      if (!bridge) return;
+      const sel = bridge.getSelectedNote();
+      await bridge.importModuleAtTarget({
+        targetNoteId: sel ? sel.id : 0,
+        moduleData: score,
+        clientX: up.clientX,
+        clientY: up.clientY,
+        label: cfg.label,
+      });
+    };
+
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKey, true);
+  });
+}
+
+function searchFullLibraryForInline(rawQuery: string, limit = 24): { total: number; items: UnifiedCard[] } {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return { total: 0, items: [] };
+  const rangeMatch = q.match(/^(\d+(?:\.\d+)?)\s*(?:\.\.|-)\s*(\d+(?:\.\d+)?)c?$/);
+  const approxCentsMatch = !rangeMatch ? q.match(/^~?(\d+(?:\.\d+)?)c$/) : null;
+  const terms = (!rangeMatch && !approxCentsMatch) ? q.split(/\s+/).filter(Boolean) : [];
+  const all = buildCards('all');
+  const matches = all.filter((c) => {
+    if (rangeMatch) {
+      if (c.cents == null) return false;
+      const lo = Math.min(Number(rangeMatch[1]), Number(rangeMatch[2]));
+      const hi = Math.max(Number(rangeMatch[1]), Number(rangeMatch[2]));
+      return c.cents >= lo && c.cents <= hi;
+    }
+    if (approxCentsMatch) {
+      return c.cents != null && Math.abs(c.cents - Number(approxCentsMatch[1])) <= 18;
+    }
+    return terms.every((t) => c.searchText.includes(t));
+  });
+  if (!rangeMatch && !approxCentsMatch) {
+    const rank = (c: UnifiedCard): number => {
+      const ivRatio = c.interval ? c.interval.ratio.toLowerCase() : '';
+      const ivFlip = c.interval ? formatIntervalRatio(c.interval, 'down').toLowerCase() : '';
+      const ttl = c.title.toLowerCase();
+      if (ivRatio === q || ivFlip === q || ttl === q || c.progression?.numerals.toLowerCase() === q) return 0;
+      if (ttl.startsWith(q) || c.subtitle.toLowerCase().startsWith(q)) return 1;
+      return 2;
+    };
+    matches.sort((a, b) => rank(a) - rank(b));
+  }
+  return { total: matches.length, items: matches.slice(0, limit) };
+}
+
+let inlineSearchSeq = 0;
+
+async function renderInlineLibrarySearch(query: string): Promise<void> {
+  const seq = ++inlineSearchSeq;
+  const iconsContainer = document.querySelector<HTMLElement>('.icons-container');
+  if (!iconsContainer) return;
+  const trimmed = query.trim();
+  const existing = iconsContainer.querySelector<HTMLElement>(':scope > .rmt-inline-search-section');
+  if (!trimmed) {
+    existing?.remove();
+    return;
+  }
+  await Promise.all([ensureShippedLoaded(), refreshLocalEntries()]);
+  if (seq !== inlineSearchSeq) return;
+
+  const { total, items } = searchFullLibraryForInline(trimmed, 24);
+  if (total === 0) {
+    existing?.remove();
+    return;
+  }
+
+  let section = iconsContainer.querySelector<HTMLElement>(':scope > .rmt-inline-search-section');
+  if (!section) {
+    section = document.createElement('div');
+    section.className = 'library-section rmt-inline-search-section';
+    const actionRow = iconsContainer.querySelector(':scope > .library-actions-row');
+    const prevSep = actionRow?.previousElementSibling?.classList.contains('separator') ? actionRow.previousElementSibling : actionRow;
+    if (prevSep && prevSep.parentElement === iconsContainer) iconsContainer.insertBefore(section, prevSep);
+    else iconsContainer.appendChild(section);
+  }
+
+  const pinnedSet = new Set(loadPinnedTiles().map((p) => p.id));
+  const playingId = getAuditioningId();
+  section.innerHTML = `
+    <div class="rmt-inline-search-head">
+      <span class="rmt-inline-search-title">Library Catalog</span>
+      <span class="rmt-inline-search-count">${total} match${total === 1 ? '' : 'es'} · drag onto a note or category</span>
+      <button type="button" class="rmt-inline-open-all" data-role="open-all">Open all in Browser →</button>
+    </div>
+    <div class="rmt-inline-search-grid">
+      ${items.map((c, idx) => {
+        const pinned = pinnedSet.has(c.pinId);
+        const playing = playingId === c.id;
+        return `
+          <div class="rmt-inline-result-chip" data-res-idx="${idx}" style="--pin-accent:${escapeHtml(c.accent)}" title="${escapeHtml(c.title)} — ${escapeHtml(c.subtitle)}. Drag to a note or category row, or click to insert.">
+            <span class="rmt-inline-res-badge">${escapeHtml(c.badge)}</span>
+            <span class="rmt-inline-res-body">
+              <span class="rmt-inline-res-name">${escapeHtml(c.title)}</span>
+              <span class="rmt-inline-res-sub">${escapeHtml(c.subtitle)}</span>
+            </span>
+            <button type="button" class="rmt-inline-res-btn ${playing ? 'playing' : ''}" data-act="play" title="Audition" aria-label="Audition ${escapeHtml(c.title)}">${playing ? '■' : '▶'}</button>
+            <button type="button" class="rmt-inline-res-btn ${pinned ? 'pinned' : ''}" data-act="pin" title="${pinned ? 'Unpin from quick strip' : 'Pin to quick strip'}" aria-label="Pin ${escapeHtml(c.title)}">📌</button>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+
+  section.querySelector<HTMLButtonElement>('[data-role="open-all"]')?.addEventListener('click', () => {
+    void openLibraryBrowser({ tab: 'all', query: trimmed });
+  });
+
+  section.querySelectorAll<HTMLElement>('.rmt-inline-result-chip').forEach((chip) => {
+    const card = items[Number(chip.dataset.resIdx)];
+    if (!card) return;
+    chip.querySelector<HTMLButtonElement>('[data-act="play"]')?.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const compiled = await compileCardScore(card);
+      if (compiled) await auditionScore(card.id, compiled.score, getAnchorHz());
+      void renderInlineLibrarySearch(trimmed);
+    });
+    chip.querySelector<HTMLButtonElement>('[data-act="pin"]')?.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const compiled = card.kind === 'community' ? await compileCardScore(card) : null;
+      const added = togglePinTile(toPinTile(card, compiled?.score));
+      getPlayerBridge()?.notify(added ? `Pinned "${card.title}" to top bar` : `Unpinned "${card.title}"`, 'info', 2000);
+      void renderInlineLibrarySearch(trimmed);
+    });
+    attachModuleTilePointerDrag(chip, {
+      id: card.id,
+      label: card.title,
+      badge: card.interval ? formatIntervalRatio(card.interval, direction) : card.badge,
+      accent: card.accent,
+      showCategoryDockOnDrag: true,
+      ignoreSelector: '.rmt-inline-res-btn',
+      resolveScore: async () => (await compileCardScore(card))?.score ?? null,
+      getMeta: () => buildMetaForCard(card),
+    });
+  });
+
+  requestAnimationFrame(() => menuBar.expandForSearch());
+}
 
 export function initLibraryBrowserAndPins(): void {
   eventBus.on('library:openBrowser', (opts) => {
     void openLibraryBrowser(opts ?? {});
+  });
+
+  eventBus.on('library:searchChanged', ({ query }) => {
+    void renderInlineLibrarySearch(query);
   });
 
   document.addEventListener('keydown', (e) => {
@@ -1156,10 +1652,12 @@ export function initLibraryBrowserAndPins(): void {
   });
 
   // Render/update the compact pinned strip right under .library-toolbar inside .library-body.
+  let syncedBarHeightForStrip = false;
   const mountStrip = () => {
     const body = document.querySelector<HTMLElement>('.second-top-bar > .library-body');
     if (!body) return;
     let strip = body.querySelector<HTMLElement>('.rmt-pinned-strip');
+    const created = !strip;
     if (!strip) {
       strip = document.createElement('div');
       strip.className = 'rmt-pinned-strip';
@@ -1169,9 +1667,9 @@ export function initLibraryBrowserAndPins(): void {
       else body.prepend(strip);
     }
     const pins = loadPinnedTiles();
-    strip.innerHTML = `<span class="rmt-pin-label" title="Click to insert onto selected note; drag onto a note on the canvas; right-click or × to unpin">Pinned</span>`
+    strip.innerHTML = `<span class="rmt-pin-label" title="Drag onto a workspace note or into any category below; drag sideways onto another pin to reorder; click to insert onto selected note">Pinned</span>`
       + pins.map((p, idx) => `
-          <div class="rmt-pin-pill" data-pin-idx="${idx}" draggable="true" style="--pin-accent:${escapeHtml(p.accent || '#ffa800')}" title="${escapeHtml(p.label)} (${escapeHtml(p.badge || '')}) — Click to insert onto selected note, or drag to canvas">
+          <div class="rmt-pin-pill" data-pin-idx="${idx}" style="--pin-accent:${escapeHtml(p.accent || '#ffa800')}" title="${escapeHtml(p.label)} (${escapeHtml(p.badge || '')}) — Drag onto a note or category, reorder pins, or click to insert">
             <span class="rmt-pin-name">${escapeHtml(p.label)}</span>
             ${p.badge ? `<span class="rmt-pin-badge">${escapeHtml(p.badge)}</span>` : ''}
             <button type="button" class="rmt-pin-unpin" data-unpin-id="${escapeHtml(p.id)}" aria-label="Unpin ${escapeHtml(p.label)}">×</button>
@@ -1190,54 +1688,22 @@ export function initLibraryBrowserAndPins(): void {
         togglePinTile(pin);
       });
 
-      // Pointer drag-to-canvas with ghost preview + tap-to-insert fallback.
-      el.addEventListener('pointerdown', (downEv) => {
-        if ((downEv.target as HTMLElement).closest('.rmt-pin-unpin') || downEv.button !== 0) return;
-        const sx = downEv.clientX;
-        const sy = downEv.clientY;
-        let dragging = false;
-        let resolved: InputScore | null = null;
-        void resolvePinnedTileScore(pin).then((s) => { resolved = s; });
-
-        const onMove = (mv: PointerEvent) => {
-          if (!dragging && Math.hypot(mv.clientX - sx, mv.clientY - sy) > 10) {
-            dragging = true;
-            el.classList.add('dragging');
-          }
-          if (dragging && resolved) {
-            eventBus.emit('library:dragPreview', { active: true, moduleData: { ...resolved, filename: pin.id }, clientX: mv.clientX, clientY: mv.clientY });
-          }
-        };
-        const onUp = async (up: PointerEvent) => {
-          window.removeEventListener('pointermove', onMove);
-          window.removeEventListener('pointerup', onUp);
-          window.removeEventListener('pointercancel', onUp);
-          el.classList.remove('dragging');
-          eventBus.emit('library:dragPreview', { active: false });
-          const score = resolved ?? await resolvePinnedTileScore(pin);
-          if (!score) return;
-          const bridge = getPlayerBridge();
-          if (!bridge) return;
-          if (dragging) {
-            const overPin = document.elementFromPoint(up.clientX, up.clientY)?.closest<HTMLElement>('.rmt-pin-pill');
-            if (overPin && overPin !== el) {
-              movePinTile(idx, Number(overPin.dataset.pinIdx));
-              return;
-            }
-            const hit = bridge.pickAtScreen(up.clientX, up.clientY);
-            if (!hit) return;
-            const targetId = hit.type === 'base' ? 0 : Number(hit.id);
-            await bridge.importModuleAtTarget({ targetNoteId: targetId, moduleData: score, clientX: up.clientX, clientY: up.clientY, label: pin.label });
-          } else {
-            const sel = bridge.getSelectedNote();
-            await bridge.importModuleAtTarget({ targetNoteId: sel ? sel.id : 0, moduleData: score, label: pin.label });
-          }
-        };
-        window.addEventListener('pointermove', onMove);
-        window.addEventListener('pointerup', onUp);
-        window.addEventListener('pointercancel', onUp);
+      attachModuleTilePointerDrag(el, {
+        id: pin.id,
+        label: pin.label,
+        badge: pin.badge,
+        accent: pin.accent,
+        pinIndex: idx,
+        ignoreSelector: '.rmt-pin-unpin',
+        resolveScore: () => resolvePinnedTileScore(pin),
+        getMeta: () => buildMetaForPin(pin),
       });
     });
+
+    if (created || !syncedBarHeightForStrip) {
+      syncedBarHeightForStrip = true;
+      requestAnimationFrame(() => menuBar.refreshDefaultHeight());
+    }
   };
 
   eventBus.on('toolbar:built', mountStrip);

@@ -35,6 +35,7 @@ export interface AppEvents {
   'library:openBrowser': [{tab?: string; query?: string}?];
   'library:pinsChanged': [];
   'library:dropModeChanged': [{mode: 'before' | 'land-on' | 'start' | 'after'}];
+  'library:searchChanged': [{query: string}];
   'library:dragPreview': [{active: boolean; moduleData?: unknown; clientX?: number; clientY?: number}];
   'mixer:toggle': [{open?: boolean}?];
   'midi:openImportWizard': [];

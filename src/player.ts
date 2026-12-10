@@ -1391,6 +1391,17 @@ if (canvasEl) {
         event.preventDefault();
         // Hint a copy action for better UX
         try { if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'; } catch {}
+        const dragMod = menuBar?.getDraggedModuleData?.();
+        if (dragMod) {
+          try {
+            eventBus.emit('library:dragPreview', {
+              active: true,
+              moduleData: dragMod,
+              clientX: event.clientX,
+              clientY: event.clientY,
+            });
+          } catch {}
+        }
       }
     } catch {
       // Be permissive if probing types fails
@@ -1398,9 +1409,17 @@ if (canvasEl) {
     }
   }, false);
 
+  canvasEl.addEventListener('dragleave', (event) => {
+    const rel = event.relatedTarget as Node | null;
+    if (!rel || !canvasEl.contains(rel)) {
+      try { eventBus.emit('library:dragPreview', { active: false }); } catch {}
+    }
+  }, false);
+
   canvasEl.addEventListener('drop', (event) => {
     // Always prevent default when we intend to accept drops
     event.preventDefault();
+    try { eventBus.emit('library:dragPreview', { active: false }); } catch {}
 
     const dropX = event.clientX;
     const dropY = event.clientY;
@@ -1422,7 +1441,7 @@ if (canvasEl) {
     if (targetNoteId == null) {
       try {
         if (glWorkspace && typeof glWorkspace.pickAt === 'function') {
-          const hit = glWorkspace.pickAt(dropX, dropY, 4);
+          const hit = glWorkspace.pickAt(dropX, dropY, 10);
           if (hit) {
             if (hit.type === 'base') {
               targetNoteId = 0;
@@ -1513,11 +1532,13 @@ if (canvasEl) {
         });
     }
   
+    let overflowPromptActive = false;
     async function importModuleAtTarget(
         targetNote: Note,
         moduleData: unknown,
         opts: { clientX?: number; clientY?: number; mode?: DropMode; pitchAnchor?: BackwardPitchAnchor; omitFinalRoot?: boolean; label?: string } = {},
     ) {
+        if (overflowPromptActive) return;
         if (isPlaying) {
             pause();
         }
@@ -1569,8 +1590,14 @@ if (canvasEl) {
             if (plan.needsOverflowChoice) {
                 const rects = projectPreviewRects(plan.previewNotes);
                 updateDropGhost(rects, `−${(Math.round(plan.deficitBeats * 100) / 100)} beats before start`);
-                const choice = await promptDropOverflow(plan, { clientX: opts.clientX, clientY: opts.clientY });
-                updateDropGhost(null);
+                overflowPromptActive = true;
+                let choice;
+                try {
+                    choice = await promptDropOverflow(plan, { clientX: opts.clientX, clientY: opts.clientY });
+                } finally {
+                    overflowPromptActive = false;
+                    updateDropGhost(null);
+                }
                 if (choice.resolution === 'cancel') return;
                 overflow = choice.resolution;
                 alignToMeasure = choice.alignToMeasure;
@@ -1643,7 +1670,8 @@ if (canvasEl) {
         if (!glWorkspace || !glWorkspace.camera || !glWorkspace.containerEl) return null;
         const rect = glWorkspace.containerEl.getBoundingClientRect();
         const s = glWorkspace.camera.scale || 1;
-        const worldX = timeSec * 100 * xScaleFactor;
+        // Match WebGL2 renderer horizontal unit scale (200 * xScaleFactor world units per second).
+        const worldX = timeSec * 200 * xScaleFactor;
         const worldY = frequencyToY(Math.max(1e-3, freqHz));
         return {
             x: rect.left + glWorkspace.camera.tx + worldX * s,
@@ -1662,7 +1690,7 @@ if (canvasEl) {
             out.push({
                 leftPx: p0.x,
                 topPx: p0.y - heightH * 0.5,
-                widthPx: Math.max(4, n.durSec * 100 * xScaleFactor * s),
+                widthPx: Math.max(4, n.durSec * 200 * xScaleFactor * s),
                 heightPx: heightH,
                 color: n.color,
                 overflows: n.overflows,
@@ -1681,7 +1709,7 @@ if (canvasEl) {
             return;
         }
         if (!glWorkspace || typeof glWorkspace.pickAt !== 'function') return;
-        const hit = glWorkspace.pickAt(clientX, clientY, 8);
+        const hit = glWorkspace.pickAt(clientX, clientY, 10);
         if (!hit || (hit.type !== 'base' && hit.type !== 'note' && hit.type !== 'measure')) {
             previewSeq++;
             lastPreviewKey = '';
@@ -1702,9 +1730,9 @@ if (canvasEl) {
             if (token !== previewSeq || !plan.ok) return;
             const rects = projectPreviewRects(plan.previewNotes);
             const badge = plan.needsOverflowChoice
-                ? `${mode} [${targetId}] · −${Math.round(plan.deficitBeats * 100) / 100} beats`
-                : `${mode} [${targetId}]`;
-            updateDropGhost(rects, badge);
+                ? `−${Math.round(plan.deficitBeats * 100) / 100} beats`
+                : undefined;
+            updateDropGhost(rects, badge, targetId);
         } catch {
             if (token === previewSeq) updateDropGhost(null);
         }
@@ -5578,7 +5606,7 @@ registerPlayerBridge({
   getScaleFactors: () => ({ x: xScaleFactor, y: yScaleFactor }),
   pickAtScreen: (clientX, clientY) => {
     if (!glWorkspace || typeof glWorkspace.pickAt !== 'function') return null;
-    return glWorkspace.pickAt(clientX, clientY, 6) ?? null;
+    return glWorkspace.pickAt(clientX, clientY, 10) ?? null;
   },
   worldToScreen: worldToScreenCoords,
   setVoiceFilter: (hidden, muted, solo) => {
