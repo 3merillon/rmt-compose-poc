@@ -1,0 +1,281 @@
+/**
+ * Cross-DAW & notation project exporters (pure, zero DOM dependencies):
+ *   - DAW MIDI preset profiles wrapping src/midi/midi-export.ts
+ *   - MIDI 2.0 Universal MIDI Packet (UMP) clip with Pitch 7.9 per-note microtuning
+ *   - Open DAWproject (.dawproject XML+ZIP) for Bitwig / Studio One / Cubase
+ *   - MusicXML 4.0 score-partwise with microtonal alter + ratio/cent lyric labels
+ *   - Portable `.rmt.zip` archive (score JSON + optional binary .rmtb + manifest)
+ */
+import type { Module } from '../module.ts';
+import { isMeasureNote } from '../note.ts';
+import { buildZipArchive } from '../audio/zip-store.ts';
+import type { MidiOptions } from '../midi/midi-export.ts';
+import * as X from '../value/exact.ts';
+
+export interface DawMidiPreset {
+  id: string;
+  label: string;
+  note: string;
+  options: MidiOptions;
+}
+
+export const DAW_MIDI_PRESETS: readonly DawMidiPreset[] = [
+  { id: 'ableton', label: 'Ableton Live (MPE ±48 st)', note: 'Enable MPE on the instrument rack clip.', options: { layout: 'mpe', bendRange: 48, ppq: 960 } },
+  { id: 'bitwig', label: 'Bitwig Studio (MPE ±48 st)', note: 'Native per-note expression across 15 channels.', options: { layout: 'mpe', bendRange: 48, ppq: 960 } },
+  { id: 'logic', label: 'Logic Pro (MPE ±48 st)', note: 'Matches Sampler/Alchemy/Retro Synth MPE.', options: { layout: 'mpe', bendRange: 48, ppq: 960 } },
+  { id: 'flstudio', label: 'FL Studio (±2 st)', note: 'Matches default ±2 semitone wrapper pitch range.', options: { layout: 'mpe', bendRange: 2, ppq: 960 } },
+  { id: 'reaper', label: 'REAPER (MPE ±12 st)', note: 'Clean high-resolution multi-channel bend export.', options: { layout: 'mpe', bendRange: 12, ppq: 960 } },
+  { id: 'surge-vital', label: 'Surge XT / Vital (MPE ±48 st)', note: 'Enable MPE toggle inside synth header.', options: { layout: 'mpe', bendRange: 48, ppq: 960 } },
+  { id: 'general', label: 'General MIDI (±2 st)', note: 'Universal playback for media players & notation.', options: { layout: 'general', bendRange: 2, ppq: 960 } },
+];
+
+interface ExportEvent {
+  id: number;
+  instrument: string;
+  startBeats: number;
+  durBeats: number;
+  freqHz: number;
+  ratioText: string;
+  midiFloat: number;
+  key: number;
+  bendSemi: number;
+  velocity01: number;
+}
+
+function xmlEsc(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function extractEvents(mod: Module): { bpm: number; baseHz: number; events: ExportEvent[]; byInst: Map<string, ExportEvent[]> } {
+  mod.evaluateModule();
+  const baseDur = Math.max(1e-4, X.toNumber(mod.baseNote.getExactVariable('duration'), 0.5));
+  const baseExactF = mod.baseNote.getExactVariable('frequency');
+  const baseHz = Math.max(16, X.toNumber(baseExactF, 263));
+  const bpm = 60 / baseDur;
+  const events: ExportEvent[] = [];
+  const byInst = new Map<string, ExportEvent[]>();
+
+  for (const key of Object.keys(mod.notes)) {
+    const id = Number(key);
+    if (id === 0) continue;
+    const n = mod.notes[id];
+    if (isMeasureNote(n) || !n.hasExpression('frequency') || !n.hasExpression('startTime') || !n.hasExpression('duration')) continue;
+    const evF = n.getExactVariable('frequency')!;
+    const f = X.toNumber(evF, NaN);
+    const s = X.toNumber(n.getExactVariable('startTime'), NaN);
+    const d = X.toNumber(n.getExactVariable('duration'), NaN);
+    if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d) || f <= 0 || d <= 0 || s < 0) continue;
+    const midiFloat = 69 + 12 * Math.log2(f / 440);
+    const rounded = Math.max(0, Math.min(127, Math.round(midiFloat)));
+    const amp = Math.min(4, Math.max(0, X.toNumber(mod.findAmplitude(n), 1)));
+    const inst = (mod.findInstrument(n) || 'piano').toLowerCase();
+    const rel = baseExactF ? X.div(evF, baseExactF) : null;
+    const ratioText = rel && X.isRational(rel) ? (rel.d === 1n ? String(rel.n) : `${rel.n}/${rel.d}`) : `${Math.round((midiFloat - rounded) * 100)}c`;
+    const ev: ExportEvent = {
+      id,
+      instrument: inst,
+      startBeats: s / baseDur,
+      durBeats: d / baseDur,
+      freqHz: f,
+      ratioText,
+      midiFloat,
+      key: rounded,
+      bendSemi: midiFloat - rounded,
+      velocity01: Math.max(0.02, Math.min(1, Math.sqrt(amp) * 0.5)),
+    };
+    events.push(ev);
+    const list = byInst.get(inst) ?? [];
+    list.push(ev);
+    byInst.set(inst, list);
+  }
+  for (const list of byInst.values()) list.sort((a, b) => a.startBeats - b.startBeats || a.key - b.key);
+  events.sort((a, b) => a.startBeats - b.startBeats || a.key - b.key);
+  return { bpm, baseHz, events, byInst };
+}
+
+/** Export an open DAWproject (.dawproject) archive with per-note microtonal pitch expressions. */
+export function exportDawProjectZip(mod: Module, title = 'RMT Compose Project'): Uint8Array {
+  const { bpm, byInst } = extractEvents(mod);
+  const metaXml = `<?xml version="1.0" encoding="UTF-8"?>\n<MetaData>\n  <Title>${xmlEsc(title)}</Title>\n  <Comment>Exported with microtonal per-note pitch points from RMT Compose v3</Comment>\n</MetaData>\n`;
+  const tracksXml: string[] = [];
+  const lanesXml: string[] = [];
+  let idx = 0;
+  for (const [inst, list] of byInst) {
+    idx++;
+    const tid = `track-${idx}`;
+    const cid = `ch-${idx}`;
+    tracksXml.push(`    <Track id="${tid}" name="${xmlEsc(inst)}" contentType="notes" loaded="true"><Channel id="${cid}" role="regular" audioChannels="2"/></Track>`);
+    const maxEnd = list.reduce((m, e) => Math.max(m, e.startBeats + e.durBeats), 4);
+    const notesXml = list.map((e) => {
+      const hasBend = Math.abs(e.bendSemi) > 1e-4;
+      const inner = hasBend
+        ? `\n            <Lanes><Points unit="semitones"><Target expression="transpose"/><RealPoint time="0" value="${e.bendSemi.toFixed(6)}"/></Points></Lanes>\n          `
+        : '';
+      return `          <Note time="${e.startBeats.toFixed(6)}" duration="${e.durBeats.toFixed(6)}" key="${e.key}" vel="${e.velocity01.toFixed(4)}">${inner}</Note>`;
+    }).join('\n');
+    lanesXml.push(
+      `      <Lanes track="${tid}"><Clips><Clip name="${xmlEsc(inst)}" time="0" duration="${maxEnd.toFixed(6)}"><Notes>\n${notesXml}\n        </Notes></Clip></Clips></Lanes>`,
+    );
+  }
+  const projectXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<Project version="1.0">',
+    '  <Application name="RMT Compose" version="3.0.0"/>',
+    `  <Transport><Tempo value="${bpm.toFixed(4)}" unit="bpm"/><TimeSignature numerator="4" denominator="4"/></Transport>`,
+    '  <Structure>',
+    ...tracksXml,
+    '  </Structure>',
+    '  <Arrangement id="arr-1">',
+    '    <Lanes timeUnit="beats">',
+    ...lanesXml,
+    '    </Lanes>',
+    '  </Arrangement>',
+    '</Project>',
+    '',
+  ].join('\n');
+
+  return buildZipArchive([
+    { name: 'metadata.xml', data: metaXml },
+    { name: 'project.xml', data: projectXml },
+  ]);
+}
+
+const STEP_MAP: ReadonlyArray<[string, number]> = [
+  ['C', 0], ['C', 1], ['D', 0], ['E', -1], ['E', 0], ['F', 0],
+  ['F', 1], ['G', 0], ['A', -1], ['A', 0], ['B', -1], ['B', 0],
+];
+
+/** Export MusicXML 4.0 score-partwise preserving quarter-tone alters + exact ratio annotations. */
+export function exportMusicXml(mod: Module, title = 'RMT Compose Score'): string {
+  const { bpm, byInst } = extractEvents(mod);
+  const div = 480;
+  const instList = [...byInst.entries()];
+  const partListXml = instList.map(([name], i) =>
+    `    <score-part id="P${i + 1}"><part-name>${xmlEsc(name)}</part-name></score-part>`,
+  ).join('\n');
+
+  const partsXml = instList.map(([, list], pi) => {
+    const maxBeats = Math.max(4, list.reduce((m, e) => Math.max(m, e.startBeats + e.durBeats), 4));
+    const measures = Math.min(256, Math.ceil(maxBeats / 4));
+    const mXml: string[] = [];
+    for (let m = 0; m < measures; m++) {
+      const mStart = m * 4;
+      const mEnd = mStart + 4;
+      const items = list.filter((e) => e.startBeats >= mStart - 1e-4 && e.startBeats < mEnd - 1e-4);
+      const body: string[] = [];
+      if (m === 0) {
+        body.push(
+          `      <attributes><divisions>${div}</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>`,
+          `      <direction placement="above"><sound tempo="${bpm.toFixed(2)}"/></direction>`,
+        );
+      }
+      if (items.length === 0) {
+        body.push(`      <note><rest/><duration>${div * 4}</duration><type>whole</type></note>`);
+      } else {
+        let cursor = 0;
+        let lastStartTick = -1;
+        for (const e of items) {
+          const st = Math.max(0, Math.round((e.startBeats - mStart) * div));
+          const du = Math.max(15, Math.min(div * 4 - st, Math.round(e.durBeats * div)));
+          const isChord = st === lastStartTick;
+          if (!isChord && st > cursor) {
+            body.push(`      <note><rest/><duration>${st - cursor}</duration></note>`);
+          }
+          const qSemi = Math.round(e.midiFloat * 2) / 2;
+          const baseSemi = Math.floor(qSemi);
+          const qFrac = qSemi - baseSemi;
+          const [step, baseAlter] = STEP_MAP[((baseSemi % 12) + 12) % 12];
+          const alter = baseAlter + qFrac;
+          const octave = Math.floor(baseSemi / 12) - 1;
+          const centsRem = Math.round((e.midiFloat - e.key) * 100);
+          const lbl = `${e.ratioText} (${centsRem >= 0 ? '+' : ''}${centsRem}¢)`;
+          body.push(
+            `      <note>${isChord ? '<chord/>' : ''}<pitch><step>${step}</step>${alter !== 0 ? `<alter>${alter}</alter>` : ''}<octave>${octave}</octave></pitch><duration>${du}</duration><lyric number="1"><text>${xmlEsc(lbl)}</text></lyric></note>`,
+          );
+          if (!isChord) {
+            lastStartTick = st;
+            cursor = Math.max(cursor, st + du);
+          }
+        }
+      }
+      mXml.push(`    <measure number="${m + 1}">\n${body.join('\n')}\n    </measure>`);
+    }
+    return `  <part id="P${pi + 1}">\n${mXml.join('\n')}\n  </part>`;
+  }).join('\n');
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">',
+    '<score-partwise version="4.0">',
+    `  <work><work-title>${xmlEsc(title)}</work-title></work>`,
+    '  <identification><encoding><software>RMT Compose v3</software></encoding></identification>',
+    '  <part-list>',
+    partListXml,
+    '  </part-list>',
+    partsXml,
+    '</score-partwise>',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Export a MIDI 2.0 Clip File (`SMF2CLIP`) carrying 64-bit UMP Type-4 Channel Voice
+ * Note-On packets with Attribute Type `0x03` (Pitch 7.9 direct per-note microtuning).
+ */
+export function exportMidi2Ump(mod: Module, ppq = 960): Uint8Array {
+  const { events } = extractEvents(mod);
+  interface Msg { tick: number; w0: number; w1: number }
+  const instCh = new Map<string, number>();
+  const msgs: Msg[] = [];
+  for (const e of events) {
+    let ch = instCh.get(e.instrument);
+    if (ch == null) { ch = instCh.size & 0x0F; instCh.set(e.instrument, ch); }
+    const clamped = Math.max(0, Math.min(127.998, e.midiFloat));
+    const noteNum = Math.floor(clamped) & 0x7F;
+    const pitch79 = ((noteNum & 0x7F) << 9) | (Math.min(511, Math.round((clamped - noteNum) * 512)) & 0x1FF);
+    const vel16 = Math.max(1, Math.min(65535, Math.round(e.velocity01 * 65535)));
+    const st = Math.max(0, Math.round(e.startBeats * ppq));
+    const en = Math.max(st + 1, Math.round((e.startBeats + e.durBeats) * ppq));
+    // UMP MT=0x4, group=0, status=0x90|ch (Note On), index=noteNum, attrType=0x03 (Pitch 7.9)
+    msgs.push({ tick: st, w0: (0x40900003 | (ch << 16) | (noteNum << 8)) >>> 0, w1: ((vel16 << 16) | pitch79) >>> 0 });
+    // UMP Note Off (status=0x80|ch)
+    msgs.push({ tick: en, w0: (0x40800000 | (ch << 16) | (noteNum << 8)) >>> 0, w1: 0 });
+  }
+  msgs.sort((a, b) => a.tick - b.tick);
+
+  // Header "SMF2CLIP" (8 bytes) + DCS packet (4 bytes) + (DC delta word + 2-word MT4 UMP per event)
+  const words: number[] = [
+    (0x00300000 | (ppq & 0xFFFF)) >>> 0, // Utility DCTPQ
+  ];
+  let prevTick = 0;
+  for (const m of msgs) {
+    const dt = Math.min(0x000FFFFF, Math.max(0, m.tick - prevTick));
+    prevTick = m.tick;
+    words.push((0x00400000 | dt) >>> 0, m.w0, m.w1);
+  }
+  const out = new Uint8Array(8 + words.length * 4);
+  const magic = 'SMF2CLIP';
+  for (let i = 0; i < 8; i++) out[i] = magic.charCodeAt(i);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < words.length; i++) view.setUint32(8 + i * 4, words[i], false);
+  return out;
+}
+
+/** Portable `.rmt.zip` score bundle (canonical JSON + optional `.rmtb` binary + manifest). */
+export function exportPortableRmtZip(mod: Module, title = 'RMT Compose Piece', rmtbBytes?: Uint8Array | null): Uint8Array {
+  const jsonText = JSON.stringify(mod.createModuleJSON(), null, 2) + '\n';
+  const manifest = JSON.stringify({
+    format: 'rmt-bundle',
+    version: 1,
+    title,
+    exportedAt: new Date().toISOString(),
+    generator: 'RMT Compose v3',
+    hasBinaryCache: !!rmtbBytes,
+  }, null, 2) + '\n';
+  const entries: Array<{ name: string; data: Uint8Array | string }> = [
+    { name: 'manifest.json', data: manifest },
+    { name: 'score.json', data: jsonText },
+  ];
+  if (rmtbBytes) entries.push({ name: 'score.rmtb', data: rmtbBytes });
+  return buildZipArchive(entries);
+}
