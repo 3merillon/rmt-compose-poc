@@ -46,6 +46,16 @@ import { planMidi, encodeMidi } from './midi/midi-export.ts';
 import { snapTempo } from './player/time-map.ts';
 import { tempoSliderBounds } from './settings/settings-schema.ts';
 import { MAX_MODULE_NOTES, MAX_MODULE_BYTES } from './limits.ts';
+import {
+    normalizeDropMode,
+    planModulePlacement,
+    applyPlacementPlan,
+    type DropMode,
+    type BackwardPitchAnchor,
+    type OverflowResolution,
+} from './module-placement.ts';
+import { promptDropOverflow, updateDropGhost } from './ui/drop-overflow-popover.ts';
+import { registerPlayerBridge, type SandboxState } from './store/player-bridge.ts';
 
 // Legacy __evalExpr removed - binary evaluation is now the sole evaluation path
 
@@ -1503,140 +1513,98 @@ if (canvasEl) {
         });
     }
   
-    async function importModuleAtTarget(targetNote: Note, moduleData: unknown) {
+    async function importModuleAtTarget(
+        targetNote: Note,
+        moduleData: unknown,
+        opts: { clientX?: number; clientY?: number; mode?: DropMode; pitchAnchor?: BackwardPitchAnchor; omitFinalRoot?: boolean; label?: string } = {},
+    ) {
         if (isPlaying) {
             pause();
         }
+        updateDropGhost(null);
 
         try {
-            // Detect if target is a measure bar (flagged `measure`; a start and a duration, no frequency).
-            // Measure bars have no frequency, so frequency expressions must anchor to BaseNote
-            const targetIsMeasure = isMeasureNote(targetNote);
-
-            // Reject drop on silences (notes with startTime+duration and no frequency).
-            // A measure bar is built the same way but is a valid target.
-            try {
-              const __isSilence = (n: Note) => {
-                try { return !!(n && !isMeasureNote(n) && n.getVariable('startTime') && n.getVariable('duration') && !n.getVariable('frequency')); } catch { return false; }
-              };
-              if (__isSilence(targetNote)) {
-                try { notify('Cannot drop onto a silence. Drop on a note or the BaseNote instead.', 'error'); } catch {}
-                return;
-              }
-            } catch {}
-
-            let importedModule;
-            let filename = null;
-            
             const importedScore = isRecord(moduleData) ? moduleData : null;
-            if (importedScore && typeof importedScore.filename === 'string') {
-                filename = importedScore.filename;
-                importedModule = await Module.loadFromJSON(moduleData);
-            } else {
-                importedModule = await Module.loadFromJSON(moduleData);
+            const filename = importedScore && typeof importedScore.filename === 'string' ? importedScore.filename : null;
+            const libSettings = settingsStore.get('library');
+            const mode = normalizeDropMode(opts.mode ?? menuBar?.getModuleDropMode?.(), 'after');
+            const pitchAnchor: BackwardPitchAnchor = opts.pitchAnchor
+                ?? menuBar?.getBackwardPitchAnchor?.()
+                ?? libSettings?.backwardPitchAnchor
+                ?? 'resolve';
+            const omitFinalRoot = opts.omitFinalRoot ?? !!libSettings?.omitLandOnFinalRoot;
+            const prefOverflow = libSettings?.backwardOverflow ?? 'ask';
+            let overflow: OverflowResolution | undefined = prefOverflow === 'shift' || prefOverflow === 'compress'
+                ? prefOverflow
+                : undefined;
+            let alignToMeasure = !!libSettings?.alignBackwardShiftToMeasure;
+
+            let plan = await planModulePlacement(myModule, targetNote.id, moduleData, {
+                mode,
+                pitchAnchor,
+                omitFinalRoot,
+                overflow,
+                alignToMeasure,
+                filename,
+                label: opts.label ?? null,
+            });
+            if (!plan.ok) {
+                // If saved preference was 'compress' but available <= 0, fall back to asking the user.
+                if (overflow === 'compress') {
+                    plan = await planModulePlacement(myModule, targetNote.id, moduleData, {
+                        mode,
+                        pitchAnchor,
+                        omitFinalRoot,
+                        alignToMeasure,
+                        filename,
+                        label: opts.label ?? null,
+                    });
+                }
+                if (!plan.ok) {
+                    try { notify(plan.reason || 'Could not drop module onto that target.', 'error'); } catch {}
+                    return;
+                }
             }
-        
-            const mapping: Record<number, number> = {};
-            mapping[0] = targetNote.id;
-            
-            let maxId = 0;
-            for (const id in myModule.notes) maxId = Math.max(maxId, Number(id));
-            const allIds = Object.keys(importedModule.notes).filter(id => Number(id) !== 0);
-            const reserved = myModule.reserveNoteIds(allIds.length, maxId + 1);
-            allIds.forEach((id, index) => { mapping[Number(id)] = reserved[index]; });
 
-            // Per-import cache to avoid repeating the same string remapping across many notes
-            const exprRemapCache = new Map<string, string | null>();
-
-            // A drop takes pitch and start from the target and keeps the receiving time unit.
-            const dropAtEnd = menuBar?.getModuleDropMode?.() === 'end' && targetNote.id !== 0;
-
-            function updateExpression(source: string) {
-                const cached = exprRemapCache.get(source);
-                if (cached !== undefined) return cached;
-                // One pass over the source: a target id may also have been an id
-                // in the imported phrase. Never remap a replacement a second time.
-                const result = rewriteNoteReferences(source, (id, prop, match) => {
-                    if (id !== 0) return mapping[id] ?? id;
-                    const property = Object.hasOwn(PropertyMap, prop) ? PropertyMap[prop as keyof typeof PropertyMap] : undefined;
-                    if (targetNote.id === 0 || property === 'duration' ||
-                        (targetIsMeasure && property !== 'startTime')) return `base.${prop}`;
-                    const anchor = `[${targetNote.id}].${prop}`;
-                    if (dropAtEnd && property === 'startTime') {
-                        // Every field reads the same placed origin, including pitches derived from time.
-                        const end = `${anchor} + [${targetNote.id}].d`;
-                        // Keep a bare end anchor recognizable as a chain link.
-                        return source.trim() === match ? end : `(${end})`;
-                    }
-                    return anchor;
+            if (plan.needsOverflowChoice) {
+                const rects = projectPreviewRects(plan.previewNotes);
+                updateDropGhost(rects, `−${(Math.round(plan.deficitBeats * 100) / 100)} beats before start`);
+                const choice = await promptDropOverflow(plan, { clientX: opts.clientX, clientY: opts.clientY });
+                updateDropGhost(null);
+                if (choice.resolution === 'cancel') return;
+                overflow = choice.resolution;
+                alignToMeasure = choice.alignToMeasure;
+                plan = await planModulePlacement(myModule, targetNote.id, moduleData, {
+                    mode,
+                    pitchAnchor,
+                    omitFinalRoot,
+                    overflow,
+                    alignToMeasure,
+                    filename,
+                    label: opts.label ?? null,
                 });
-                exprRemapCache.set(source, result);
-                return result;
-            }
-
-            // Non-chunked import: map and insert all notes in a single pass
-            for (const id of allIds) {
-                const impNote = importedModule.notes[id];
-                const oldId = impNote.id;
-                impNote.id = mapping[oldId];
-
-                if (filename) {
-                    impNote.originalFilename = filename;
-                }
-
-                if (typeof impNote.parentId !== 'undefined') {
-                    const oldParent = impNote.parentId;
-                    if (mapping.hasOwnProperty(oldParent)) {
-                        impNote.parentId = mapping[oldParent];
-                    } else {
-                        impNote.parentId = targetNote.id;
+                if (!plan.ok || plan.appliedOverflow === 'cancel') {
+                    if (!plan.ok) {
+                        try { notify(plan.reason || 'Drop cancelled.', 'error'); } catch {}
                     }
-                }
-
-                for (const key of EXPRESSION_VARS) {
-                    if (!impNote.hasExpression(key)) continue;
-                    const source = impNote.getExpressionSource(key);
-                    if (source == null) continue;
-                    const remapped = updateExpression(source);
-                    if (remapped !== source) impNote.setVariable(key + 'String', remapped);
-                }
-                impNote.module = myModule;
-                myModule.notes[impNote.id] = impNote;
-            }
-        
-
-            // Incremental import path with targeted dirty marking and timings
-            const importedIds = Object.keys(mapping).filter(k => Number(k) !== 0).map(k => mapping[Number(k)]);
-
-            // A bar's start expression defines its chain. Preserve offsets, branches
-            // and starts anchored to ordinary notes, including on measure targets.
-            for (const id of importedIds) {
-                const bar = myModule.notes[id];
-                if (isMeasureNote(bar)) {
-                    const parent = startParentIdFromRaw(bar.variables.startTimeString);
-                    bar.parentId = parent >= 0 ? parent : targetNote.id;
+                    return;
                 }
             }
 
-            // Use batch marking to register dependencies before evaluation
-            // This ensures imported notes have their dependencies registered in the graph
-            // before the topological sort, so parent notes are evaluated before children
-            try {
-                const batchIds = [0];
-                if (targetNote && typeof targetNote.id === 'number') batchIds.push(targetNote.id);
-                importedIds.forEach(id => batchIds.push(Number(id)));
-                myModule.markNotesDirtyBatch(batchIds);
-            } catch {}
+            const shiftedExisting = plan.existingStartRewrites.size > 0;
+            const importedIds = applyPlacementPlan(myModule, plan);
+            if (importedIds.length === 0 && !shiftedExisting) return;
 
+            myModule._timingSummary = undefined;
             invalidateModuleEndTimeCache();
 
             evaluatedNotes = myModule.evaluateModule();
             setEvaluatedNotes(evaluatedNotes);
 
-            // Immediate incremental render of new notes for fast feedback
-            try { renderNotesIncrementally(importedIds); } catch (e) { console.warn('incremental render error', e); }
+            if (!shiftedExisting) {
+                try { renderNotesIncrementally(importedIds); } catch (e) { console.warn('incremental render error', e); }
+            }
 
-            // Also refresh GL workspace immediately so user sees result without panning
             try {
                 if (glWorkspace) {
                     glWorkspace.sync({
@@ -1649,23 +1617,98 @@ if (canvasEl) {
                 }
             } catch (e) { console.warn('glWorkspace immediate sync after import failed', e); }
 
-            // Immediate UI + history updates to avoid relying on throttled idle callbacks
             try {
                 if (modals && modals.invalidateDependencyGraphCache) {
                     modals.invalidateDependencyGraphCache();
                 }
                 updateVisualNotes(evaluatedNotes);
                 createMeasureBars();
-                try { captureSnapshot(`Import Module at ${targetNote.id}`); } catch {}
+                try { captureSnapshot(plan.label); } catch {}
+                try { eventBus.emit('score:mutated', { reason: plan.label }); } catch {}
+                if (plan.appliedOverflow === 'shift') {
+                    notify(plan.label, 'success');
+                } else if (plan.appliedOverflow === 'compress') {
+                    notify(plan.label, 'success');
+                }
             } catch (e) {
                 console.warn('import sync failed', e);
             }
-
-
         } catch (error) {
+            updateDropGhost(null);
             console.error("Error importing module at target note:", error);
         }
     }
+
+    function worldToScreenCoords(timeSec: number, freqHz: number): { x: number; y: number } | null {
+        if (!glWorkspace || !glWorkspace.camera || !glWorkspace.containerEl) return null;
+        const rect = glWorkspace.containerEl.getBoundingClientRect();
+        const s = glWorkspace.camera.scale || 1;
+        const worldX = timeSec * 100 * xScaleFactor;
+        const worldY = frequencyToY(Math.max(1e-3, freqHz));
+        return {
+            x: rect.left + glWorkspace.camera.tx + worldX * s,
+            y: rect.top + glWorkspace.camera.ty + worldY * s,
+        };
+    }
+
+    function projectPreviewRects(notes: Array<{ startSec: number; durSec: number; freqHz: number; color: string; overflows: boolean }>) {
+        if (!glWorkspace || !glWorkspace.camera || !glWorkspace.containerEl) return null;
+        const s = glWorkspace.camera.scale || 1;
+        const heightH = Math.max(8, (settingsStore.get('appearance')?.note?.heightWU ?? 22) * s);
+        const out = [];
+        for (const n of notes) {
+            const p0 = worldToScreenCoords(n.startSec, n.freqHz);
+            if (!p0) return null;
+            out.push({
+                leftPx: p0.x,
+                topPx: p0.y - heightH * 0.5,
+                widthPx: Math.max(4, n.durSec * 100 * xScaleFactor * s),
+                heightPx: heightH,
+                color: n.color,
+                overflows: n.overflows,
+            });
+        }
+        return out;
+    }
+
+    let previewSeq = 0;
+    let lastPreviewKey = '';
+    eventBus.on('library:dragPreview', async ({ active, moduleData, clientX, clientY }) => {
+        if (!active || !moduleData || typeof clientX !== 'number' || typeof clientY !== 'number') {
+            previewSeq++;
+            lastPreviewKey = '';
+            updateDropGhost(null);
+            return;
+        }
+        if (!glWorkspace || typeof glWorkspace.pickAt !== 'function') return;
+        const hit = glWorkspace.pickAt(clientX, clientY, 8);
+        if (!hit || (hit.type !== 'base' && hit.type !== 'note' && hit.type !== 'measure')) {
+            previewSeq++;
+            lastPreviewKey = '';
+            updateDropGhost(null);
+            return;
+        }
+        const targetId = hit.type === 'base' ? 0 : Number(hit.id);
+        const mode = normalizeDropMode(menuBar?.getModuleDropMode?.(), 'after');
+        const key = `${targetId}:${mode}:${(moduleData as { filename?: string }).filename ?? ''}`;
+        if (key === lastPreviewKey) return;
+        lastPreviewKey = key;
+        const token = ++previewSeq;
+        try {
+            const plan = await planModulePlacement(myModule, targetId, moduleData, {
+                mode,
+                pitchAnchor: menuBar?.getBackwardPitchAnchor?.() ?? settingsStore.get('library')?.backwardPitchAnchor ?? 'resolve',
+            });
+            if (token !== previewSeq || !plan.ok) return;
+            const rects = projectPreviewRects(plan.previewNotes);
+            const badge = plan.needsOverflowChoice
+                ? `${mode} [${targetId}] · −${Math.round(plan.deficitBeats * 100) / 100} beats`
+                : `${mode} [${targetId}]`;
+            updateDropGhost(rects, badge);
+        } catch {
+            if (token === previewSeq) updateDropGhost(null);
+        }
+    });
     
     function animationLoop() {
         updatePlayhead();
@@ -4470,7 +4513,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       });
 
       // Import module drop request from menu or other UIs
-      eventBus.on('player:importModuleAtTarget', ({ targetNoteId, moduleData, clientX, clientY }) => {
+      eventBus.on('player:importModuleAtTarget', ({ targetNoteId, moduleData, clientX, clientY, mode, pitchAnchor, omitFinalRoot, label }) => {
   try {
     let target = null;
 
@@ -4501,7 +4544,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       return;
     }
 
-    importModuleAtTarget(target, moduleData);
+    void importModuleAtTarget(target, moduleData, { clientX, clientY, mode, pitchAnchor, omitFinalRoot, label });
   } catch (e) {
     console.warn('importModuleAtTarget via eventBus failed', e);
   }
@@ -5354,5 +5397,203 @@ try {
   });
 } catch {}
 
+// === RMT v3 Runtime Bridge & Read-Only Sandbox Loader ===
+let sandboxState: SandboxState | null = null;
+let voiceHidden = new Set<string>();
+let voiceMuted = new Set<string>();
+let voiceSolo = new Set<string>();
+let anchorPickReq: {
+  sourceNoteId: number;
+  variable: 'frequency' | 'startTime' | 'endToStart' | 'duration';
+  onPick: (targetNoteId: number) => void;
+  onCancel?: () => void;
+} | null = null;
+
+document.addEventListener('pointerdown', (e) => {
+  if (!anchorPickReq) return;
+  const target = e.target as HTMLElement | null;
+  if (!target || !target.closest('.myspaceapp')) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (!glWorkspace || typeof glWorkspace.pickAt !== 'function') return;
+  const hit = glWorkspace.pickAt(e.clientX, e.clientY, 10);
+  if (hit && (hit.type === 'base' || hit.type === 'note' || hit.type === 'measure')) {
+    const id = hit.type === 'base' ? 0 : Number(hit.id);
+    const req = anchorPickReq;
+    anchorPickReq = null;
+    document.body.classList.remove('rmt-anchor-picking');
+    req.onPick(id);
+  }
+}, true);
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && anchorPickReq) {
+    const req = anchorPickReq;
+    anchorPickReq = null;
+    document.body.classList.remove('rmt-anchor-picking');
+    req.onCancel?.();
+  }
+}, true);
+
+async function loadScoreObjectInternal(
+  score: unknown,
+  label = 'Load score',
+  sandbox?: Omit<SandboxState, 'savedWorkspaceJson'>,
+) {
+  try { eventBus.emit('player:requestPause'); } catch {}
+  if (sandbox && !sandboxState) {
+    const prevSnap = moduleSnapshot(myModule);
+    sandboxState = {
+      ...sandbox,
+      savedWorkspaceJson: prevSnap.snapshotStr ?? JSON.stringify(prevSnap.snapshot),
+    };
+  } else if (!sandbox) {
+    sandboxState = null;
+  }
+  const newModule = await Module.loadFromJSON(score as Parameters<typeof Module.loadFromJSON>[0]);
+  if (isRecord(score)) {
+    const ext = newModule as unknown as { mix?: unknown; meta?: unknown; anchors?: unknown };
+    if (score.mix !== undefined) ext.mix = score.mix;
+    if (score.meta !== undefined) ext.meta = score.meta;
+    if (score.anchors !== undefined) ext.anchors = score.anchors;
+  }
+  try { clearSelection(); } catch {}
+  try { cleanupCurrentModule(); } catch {}
+  myModule = newModule;
+  setModule(newModule, { skipBackgroundEval: true });
+  initializeModule(false);
+  invalidateModuleEndTimeCache();
+  try { if (modals && modals.invalidateDependencyGraphCache) modals.invalidateDependencyGraphCache(); } catch {}
+  evaluatedNotes = myModule.evaluateModule();
+  setEvaluatedNotes(evaluatedNotes);
+  try {
+    if (glWorkspace) {
+      glWorkspace.sync({ evaluatedNotes, module: myModule, xScaleFactor, yScaleFactor, selectedNoteId: null });
+    }
+  } catch {}
+  updateVisualNotes(evaluatedNotes);
+  createMeasureBars();
+  if (!sandbox) {
+    try { captureSnapshot(label); } catch {}
+  }
+  try { eventBus.emit('score:mutated', { reason: label }); } catch {}
+  notify(sandbox ? `Previewing "${sandbox.title}" (read-only sandbox)` : `Loaded: ${label}`, 'success');
+}
+
+eventBus.on('player:loadScoreObject', ({ score, label, sandbox }) => {
+  void loadScoreObjectInternal(score, label, sandbox);
+});
+
+registerPlayerBridge({
+  getModule: () => myModule ?? null,
+  getSelectedNote: () => currentSelectedNote ?? null,
+  getSelectedIds: () => {
+    if (multiSelection && multiSelection.size > 0) return [...multiSelection];
+    return currentSelectedNote ? [currentSelectedNote.id] : [];
+  },
+  selectNote: (id: number, openInspector = false) => {
+    const n = myModule?.getNoteById(id) ?? null;
+    if (!n) return;
+    currentSelectedNote = n;
+    lastSelectedNote = n;
+    try { syncRendererSelection(); } catch {}
+    if (openInspector) {
+      try { eventBus.emit('modals:show', { noteId: n.id, isMeasure: isMeasureNote(n) }); } catch {}
+    }
+  },
+  setMultiSelection: (ids: number[]) => {
+    try { setMultiSelectionIds(ids); } catch {}
+  },
+  clearSelection: () => {
+    try { clearSelection(); } catch {}
+  },
+  commitScoreChange: (label: string, dirtyIds?: number[]) => {
+    if (!myModule) return;
+    if (dirtyIds && dirtyIds.length > 0) myModule.markNotesDirtyBatch(dirtyIds);
+    else myModule.markNotesDirtyBatch(Object.keys(myModule.notes).map(Number));
+    myModule._timingSummary = undefined;
+    invalidateModuleEndTimeCache();
+    evaluatedNotes = myModule.evaluateModule();
+    setEvaluatedNotes(evaluatedNotes);
+    try { if (modals && modals.invalidateDependencyGraphCache) modals.invalidateDependencyGraphCache(); } catch {}
+    try {
+      if (glWorkspace) {
+        glWorkspace.sync({
+          evaluatedNotes,
+          module: myModule,
+          xScaleFactor,
+          yScaleFactor,
+          selectedNoteId: currentSelectedNote ? currentSelectedNote.id : null,
+        });
+      }
+    } catch {}
+    updateVisualNotes(evaluatedNotes);
+    createMeasureBars();
+    if (!sandboxState) {
+      try { captureSnapshot(label); } catch {}
+    }
+    try { eventBus.emit('score:mutated', { reason: label }); } catch {}
+  },
+  refreshVisuals: () => {
+    if (!myModule || !glWorkspace) return;
+    evaluatedNotes = myModule.evaluateModule();
+    setEvaluatedNotes(evaluatedNotes);
+    try {
+      glWorkspace.sync({
+        evaluatedNotes,
+        module: myModule,
+        xScaleFactor,
+        yScaleFactor,
+        selectedNoteId: currentSelectedNote ? currentSelectedNote.id : null,
+      });
+    } catch {}
+    updateVisualNotes(evaluatedNotes);
+  },
+  notify: (msg, type = 'info', durationMs = 3000) => {
+    try { notify(msg, type, durationMs); } catch {}
+  },
+  importModuleAtTarget: async (opts) => {
+    const target = opts.targetNoteId != null ? myModule?.getNoteById(opts.targetNoteId) : myModule?.baseNote;
+    if (!target) { notify('Select a note or BaseNote first.', 'error'); return; }
+    await importModuleAtTarget(target, opts.moduleData, opts);
+  },
+  loadScoreObject: loadScoreObjectInternal,
+  getSandboxState: () => sandboxState,
+  exitSandbox: async (keepCopy: boolean) => {
+    const prev = sandboxState;
+    sandboxState = null;
+    if (!prev) return;
+    if (keepCopy) {
+      const snap = moduleSnapshot(myModule);
+      const txt = snap.snapshotStr ?? JSON.stringify(snap.snapshot);
+      saveModuleText(txt, 'sandbox-copy');
+      captureSnapshot(`Copy ${prev.title}`);
+      notify(`Copied "${prev.title}" into your workspace`, 'success');
+      eventBus.emit('score:mutated', { reason: 'sandbox-copy' });
+    } else {
+      await loadScoreObjectInternal(JSON.parse(prev.savedWorkspaceJson), 'Previous workspace');
+      saveModuleText(prev.savedWorkspaceJson, 'sandbox-exit');
+    }
+  },
+  getScaleFactors: () => ({ x: xScaleFactor, y: yScaleFactor }),
+  pickAtScreen: (clientX, clientY) => {
+    if (!glWorkspace || typeof glWorkspace.pickAt !== 'function') return null;
+    return glWorkspace.pickAt(clientX, clientY, 6) ?? null;
+  },
+  worldToScreen: worldToScreenCoords,
+  setVoiceFilter: (hidden, muted, solo) => {
+    voiceHidden = new Set(hidden);
+    voiceMuted = new Set(muted);
+    voiceSolo = new Set(solo);
+    (globalThis as Record<string, unknown>).__rmtVoiceFilter = { hidden: voiceHidden, muted: voiceMuted, solo: voiceSolo };
+  },
+  getVoiceFilter: () => ({ hidden: new Set(voiceHidden), muted: new Set(voiceMuted), solo: new Set(voiceSolo) }),
+  getCurrentMode: () => normalizeDropMode(menuBar?.getModuleDropMode?.(), 'after'),
+  setAnchorPickRequest: (req) => {
+    anchorPickReq = req;
+    document.body.classList.toggle('rmt-anchor-picking', !!req);
+    if (req) notify(`Tap any note (or BaseNote) to anchor [${req.sourceNoteId}].${req.variable}. Esc cancels.`, 'info', 4500);
+  },
+});
 
 });

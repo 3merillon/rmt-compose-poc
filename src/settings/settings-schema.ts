@@ -144,6 +144,10 @@ export function defaultSettings() {
       iconSizePx: 56,
       showCents: true,
       layoutVersion: 2,
+      backwardOverflow: 'ask' as 'ask' | 'shift' | 'compress',
+      backwardPitchAnchor: 'resolve' as 'resolve' | 'target-start' | 'base',
+      omitLandOnFinalRoot: false,
+      alignBackwardShiftToMeasure: false,
     },
     scale: {
       // Workspace density — the same two values the bottom-left Scale Controls
@@ -269,6 +273,12 @@ export function validateSettings(raw: unknown, prev?: Settings) {
   d.library.iconSizePx = clampNum(lib.iconSizePx, 32, 96, d.library.iconSizePx);
   d.library.showCents = asBool(lib.showCents, d.library.showCents);
   d.library.layoutVersion = isNum(lib.layoutVersion) ? lib.layoutVersion : d.library.layoutVersion;
+  d.library.backwardOverflow = (lib.backwardOverflow === 'shift' || lib.backwardOverflow === 'compress' || lib.backwardOverflow === 'ask')
+    ? lib.backwardOverflow : d.library.backwardOverflow;
+  d.library.backwardPitchAnchor = (lib.backwardPitchAnchor === 'resolve' || lib.backwardPitchAnchor === 'target-start' || lib.backwardPitchAnchor === 'base')
+    ? lib.backwardPitchAnchor : d.library.backwardPitchAnchor;
+  d.library.omitLandOnFinalRoot = asBool(lib.omitLandOnFinalRoot, d.library.omitLandOnFinalRoot);
+  d.library.alignBackwardShiftToMeasure = asBool(lib.alignBackwardShiftToMeasure, d.library.alignBackwardShiftToMeasure);
 
   // Limits first, then the values — the range is what the value is clamped into,
   // so narrowing the limits pulls an out-of-range scale back in with it.

@@ -13,7 +13,7 @@ import { isLibraryManifest, type LibraryManifest, type LibraryItem, type Library
 import { isInputScore, isRecord, type InputScore } from '../model-types.ts';
 import type { AppEvents } from '../utils/event-bus.ts';
 
-type DropMode = 'start' | 'end';
+import { normalizeDropMode, type DropMode, type BackwardPitchAnchor, isBackwardDropMode } from '../module-placement.ts';
 type ModuleData = InputScore & { filename?: string };
 type ModuleMeta = Partial<LibraryItem>;
 export interface LibraryTile extends HTMLDivElement {
@@ -38,7 +38,8 @@ interface StoredCategory { name: string; label?: string; collapsed?: boolean; mo
 interface LibraryLayout {
     categories: StoredCategory[];
     libraryVersion?: number;
-    dropMode?: DropMode;
+    dropMode?: DropMode | 'end';
+    backwardPitchAnchor?: BackwardPitchAnchor;
     timestamp?: number;
     exportedAt?: string;
     version?: string;
@@ -136,8 +137,9 @@ const menuAPI = (function() {
     let maxMenuBarHeight = 0, hasAppliedDefaultHeight = false, targetFitHeight: number | null = null;
 
     // Module drop mode: 'start' = drop at target note's start, 'end' = drop at target note's end
-    const defaultModuleDropMode = 'end';
+    const defaultModuleDropMode: DropMode = 'after';
     let moduleDropMode: DropMode = defaultModuleDropMode;
+    let backwardPitchAnchor: BackwardPitchAnchor = 'resolve';
 
     // === Manifest v2 support (Phase 6.1) ===
     // The library is described by a single top-level manifest,
@@ -411,8 +413,13 @@ const menuAPI = (function() {
     const ICON_REDO = '<path d="M20 9H10a5.5 5.5 0 0 0 0 11h3"/><path d="m16 5 4 4-4 4"/>';
     // Arrow-to-bar (⇤ / ⇥): the bar is the target note's edge, the arrow is the module
     // being pushed against it.
+    const ICON_LIBRARY = '<rect x="3" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><path d="m17 5 4 14"/>';
+    // 4-way placement glyphs relative to the target note bar/dot.
+    const ICON_DROP_BEFORE = '<path d="M19 4v16"/><path d="M4 12h11"/><path d="m11 8 4 4-4 4"/><path d="M4 8v8"/>';
+    const ICON_DROP_LANDON = '<circle cx="17.5" cy="12" r="3"/><path d="M3.5 12h9"/><path d="m9 8.5 3.5 3.5L9 15.5"/>';
     const ICON_DROP_START = '<path d="M5 4v16"/><path d="M19 12H9"/><path d="m13 8-4 4 4 4"/>';
-    const ICON_DROP_END = '<path d="M19 4v16"/><path d="M5 12h10"/><path d="m11 8 4 4-4 4"/>';
+    const ICON_DROP_END = '<path d="M5 4v16"/><circle cx="5" cy="12" r="2.2" fill="currentColor"/><path d="M10 12h10"/><path d="m16 8 4 4-4 4"/>';
+    const ICON_PITCH_LOCK = '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>';
     const ICON_COMMIT = '<path d="M5 12.5 10 17.5 19 7"/>';
 
     function createToolButton(cls: string, label: string, iconPaths: string) {
@@ -484,6 +491,12 @@ const menuAPI = (function() {
         const row = document.createElement('div');
         row.className = 'library-toolbar';
 
+        const browseBtn = createToolButton('library-browse-btn', 'Open Full Library Browser (L)', ICON_LIBRARY);
+        browseBtn.addEventListener('click', () => {
+            try { eventBus.emit('library:openBrowser', {}); } catch {}
+        });
+        row.appendChild(browseBtn);
+
         const toggle = createToolButton('library-search-toggle', 'Search modules', ICON_SEARCH);
         toggle.setAttribute('aria-expanded', 'false');
         toggle.addEventListener('click', () => setSearchOpen(!searchOpen));
@@ -529,14 +542,28 @@ const menuAPI = (function() {
 
         // Drop mode is a radio pair, not a command pair like undo/redo: one of the two is
         // always lit (see syncDropModeButtons). Clicking the lit one is a no-op by design.
+        // 4-way drop mode radio group: Before (→|), Land on (→●), Start (|→), After (●→).
         const dropGroup = document.createElement('div');
         dropGroup.className = 'library-drop-group';
-        const dropStart = createToolButton('library-drop-btn library-drop-start-btn', 'Drop modules at note start', ICON_DROP_START);
-        const dropEnd = createToolButton('library-drop-btn library-drop-end-btn', 'Drop modules at note end', ICON_DROP_END);
+        const dropBefore = createToolButton('library-drop-btn library-drop-before-btn', 'Drop BEFORE note (module ends at target start)', ICON_DROP_BEFORE);
+        const dropLandOn = createToolButton('library-drop-btn library-drop-landon-btn', 'LAND ON note (final chord/event aligns onto target start)', ICON_DROP_LANDON);
+        const dropStart = createToolButton('library-drop-btn library-drop-start-btn', 'Drop at note START (module begins at target start)', ICON_DROP_START);
+        const dropEnd = createToolButton('library-drop-btn library-drop-end-btn', 'Drop AFTER note (module begins at target end)', ICON_DROP_END);
+        const pitchBtn = createToolButton('library-drop-btn library-pitch-anchor-btn', 'Backward pitch anchor: Resolve onto target pitch (click to toggle time-only)', ICON_PITCH_LOCK);
+        dropBefore.addEventListener('click', () => setModuleDropMode('before'));
+        dropLandOn.addEventListener('click', () => setModuleDropMode('land-on'));
         dropStart.addEventListener('click', () => setModuleDropMode('start'));
-        dropEnd.addEventListener('click', () => setModuleDropMode('end'));
+        dropEnd.addEventListener('click', () => setModuleDropMode('after'));
+        pitchBtn.addEventListener('click', () => {
+            backwardPitchAnchor = backwardPitchAnchor === 'resolve' ? 'base' : 'resolve';
+            syncDropModeButtons();
+            saveUIStateToLocalStorage();
+        });
+        dropGroup.appendChild(dropBefore);
+        dropGroup.appendChild(dropLandOn);
         dropGroup.appendChild(dropStart);
         dropGroup.appendChild(dropEnd);
+        dropGroup.appendChild(pitchBtn);
 
         const group = document.createElement('div');
         group.className = 'library-tool-group';
@@ -596,26 +623,40 @@ const menuAPI = (function() {
     // The single writer of moduleDropMode from the UI side. Persists immediately, like
     // the old bottom-of-library toggle did — the mode is part of the saved UI state.
     function setModuleDropMode(value: string) {
-        if ((value !== 'start' && value !== 'end') || moduleDropMode === value) return;
-        moduleDropMode = value;
+        const next = normalizeDropMode(value, defaultModuleDropMode);
+        if (moduleDropMode === next) return;
+        moduleDropMode = next;
         syncDropModeButtons();
         saveUIStateToLocalStorage();
+        try { eventBus.emit('library:dropModeChanged', { mode: moduleDropMode }); } catch {}
     }
 
-    // Reflect moduleDropMode onto the pair. Called from ensureToolbar rather than only
-    // from clicks: applyUIState() restores the stored mode AFTER the toolbar was first
-    // built (init builds it before localStorage is read), and its ensureToolbar() call
-    // is what brings the buttons back in line with the restored value.
     function syncDropModeButtons() {
         const row = getToolbar();
         if (!row) return;
-        [['.library-drop-start-btn', 'start'], ['.library-drop-end-btn', 'end']].forEach(([sel, value]) => {
+        ([
+            ['.library-drop-before-btn', 'before'],
+            ['.library-drop-landon-btn', 'land-on'],
+            ['.library-drop-start-btn', 'start'],
+            ['.library-drop-end-btn', 'after'],
+        ] as const).forEach(([sel, value]) => {
             const btn = row.querySelector(sel);
             if (!btn) return;
             const active = moduleDropMode === value;
             btn.classList.toggle('active', active);
             btn.setAttribute('aria-pressed', active ? 'true' : 'false');
         });
+        const pitchBtn = row.querySelector<HTMLButtonElement>('.library-pitch-anchor-btn');
+        if (pitchBtn) {
+            const bw = isBackwardDropMode(moduleDropMode);
+            pitchBtn.style.display = bw ? '' : 'none';
+            const locked = backwardPitchAnchor === 'resolve';
+            pitchBtn.classList.toggle('active', locked);
+            pitchBtn.setAttribute('aria-pressed', locked ? 'true' : 'false');
+            pitchBtn.title = locked
+                ? 'Backward pitch anchor: Resolve onto target pitch (click for time-only / base pitch)'
+                : 'Backward pitch anchor: Time-only (base pitch; click to resolve onto target)';
+        }
     }
 
     // Enable/disable from the live stacks. The bus does not replay, and this row is built
@@ -691,7 +732,7 @@ const menuAPI = (function() {
     // carry `meta`: without a family/ratio an icon has no identity to draw, and
     // rehydrates as the flat accent tile instead of its procedural one.
     function captureUIState() {
-        const uiState: LibraryLayout = { categories: [], version: "1.0", libraryVersion: LIBRARY_VERSION, timestamp: Date.now(), dropMode: moduleDropMode };
+        const uiState: LibraryLayout = { categories: [], version: "1.0", libraryVersion: LIBRARY_VERSION, timestamp: Date.now(), dropMode: moduleDropMode, backwardPitchAnchor };
         categoryContainers.forEach(container => {
             if (!container) return;
             const categoryLabel = container.querySelector<HTMLElement>('.category-label');
@@ -1034,7 +1075,10 @@ const menuAPI = (function() {
         if (!isLibraryLayout(uiState) || uiState.categories.length === 0) {
             return Promise.resolve(false);
         }
-        moduleDropMode = (uiState.dropMode === 'start' || uiState.dropMode === 'end') ? uiState.dropMode : defaultModuleDropMode;
+        moduleDropMode = normalizeDropMode(uiState.dropMode, defaultModuleDropMode);
+        if (uiState.backwardPitchAnchor === 'resolve' || uiState.backwardPitchAnchor === 'base' || uiState.backwardPitchAnchor === 'target-start') {
+            backwardPitchAnchor = uiState.backwardPitchAnchor;
+        }
         const needsMigration = uiState.libraryVersion !== LIBRARY_VERSION;
 
         return loadLibraryManifest().then(async manifest => {
@@ -2138,6 +2182,11 @@ const menuAPI = (function() {
                         }
                         const noteTarget = elemBelow.closest<HTMLElement>('[data-note-id]');
                         if (noteTarget) noteTarget.classList.add('drag-over');
+                        if (!targetIcon && moduleIcon.moduleData) {
+                            try { eventBus.emit('library:dragPreview', { active: true, moduleData: moduleIcon.moduleData, clientX: ev.clientX, clientY: ev.clientY }); } catch {}
+                        } else {
+                            try { eventBus.emit('library:dragPreview', { active: false }); } catch {}
+                        }
                     }
                 }
             }
@@ -2214,6 +2263,7 @@ const menuAPI = (function() {
 }
                     }
                 }
+                try { eventBus.emit('library:dragPreview', { active: false }); } catch {}
                 moduleIcon.classList.remove('dragging');
                 moduleIcon.style.opacity = '1';
                 draggedElement = null;
@@ -2960,7 +3010,10 @@ const menuAPI = (function() {
         clearUIStateFromLocalStorage: clearUIStateFromLocalStorage,
         addCustomModule: addCustomModule,
         notify: showNotification,
-        getModuleDropMode: () => moduleDropMode
+        getModuleDropMode: () => moduleDropMode,
+        setModuleDropMode: setModuleDropMode,
+        getBackwardPitchAnchor: () => backwardPitchAnchor,
+        setBackwardPitchAnchor: (v: BackwardPitchAnchor) => { backwardPitchAnchor = v; syncDropModeButtons(); saveUIStateToLocalStorage(); }
     };
 })();
 
