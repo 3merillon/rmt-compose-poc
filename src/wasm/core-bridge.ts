@@ -29,9 +29,9 @@ export function initRmtCoreWasm(baseUrl = '/wasm/rmt_core'): Promise<RmtCoreWasm
       const jsUrl = `${baseUrl.replace(/\/+$/, '')}/rmt_core.js`;
       const wasmUrl = `${baseUrl.replace(/\/+$/, '')}/rmt_core_bg.wasm`;
       const mod = (await import(/* @vite-ignore */ jsUrl)) as RmtCoreWasmApi & {
-        default: (input?: string | URL | Request | Response | BufferSource | WebAssembly.Module) => Promise<unknown>;
+        default: (input?: { module_or_path: string | URL | Request | Response | BufferSource | WebAssembly.Module }) => Promise<unknown>;
       };
-      await mod.default(wasmUrl);
+      await mod.default({ module_or_path: wasmUrl });
       loadedApi = {
         version: mod.version,
         encodeRmtbText: mod.encodeRmtbText,
