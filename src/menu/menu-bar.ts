@@ -1307,14 +1307,14 @@ const menuAPI = (function() {
     }
 
     function getPinnedStripHeight() {
-        const strip = domCache.secondTopBar ? domCache.secondTopBar.querySelector<HTMLElement>('.library-body > .rmt-pinned-strip') : null;
+        const strip = domCache.iconsWrapper ? domCache.iconsWrapper.querySelector<HTMLElement>(':scope > .rmt-pinned-strip') : null;
         return strip ? (strip.offsetHeight || 0) : 0;
     }
     // Non-scrolling height above .icons-wrapper that is NOT already embedded inside wrapper paddingTop.
     function getTopChromeOverhead() {
         const wrapper = domCache.iconsWrapper;
         const padTop = wrapper ? (parseFloat(window.getComputedStyle(wrapper).paddingTop) || 0) : 0;
-        return Math.max(0, getToolbarHeight() + getPinnedStripHeight() - padTop);
+        return Math.max(0, getToolbarHeight() - padTop);
     }
 
     // Open the bar far enough to show the toolbar row, the full pinned quick strip,
@@ -1362,10 +1362,9 @@ const menuAPI = (function() {
         const currentHeight = parseInt(domCache.secondTopBar.style.height || '50', 10);
         if (currentHeight > maxMenuBarHeight) domCache.secondTopBar.style.height = maxMenuBarHeight + 'px';
 
-        // Both toolbar (row 1) and pinned quick strip (row 2) float transparently above the
-        // full-height scroll wrapper, so inset iconsWrapper paddingTop by their combined height
-        // at rest and let module icons glide softly underneath them as the user scrolls.
-        domCache.iconsWrapper.style.paddingTop = (getToolbarHeight() + getPinnedStripHeight()) + 'px';
+        // Only the toolbar floats above .icons-wrapper; the pinned strip lives inside
+        // .icons-wrapper so it scrolls smoothly away under the floating toolbar controls.
+        domCache.iconsWrapper.style.paddingTop = getToolbarHeight() + 'px';
         domCache.iconsWrapper.style.maxHeight = Math.max(0, (maxMenuBarHeight - getSeparatorHeight())) + 'px';
 
         // Auto-shrink to fit current content if window got wider and content unwrapped

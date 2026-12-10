@@ -1267,9 +1267,7 @@ function createCategoryDropDock(): HTMLDivElement | null {
   dock.className = 'rmt-drop-cats-dock';
   dock.innerHTML = `<span class="rmt-drop-cats-lbl">Drop into category:</span>`
     + cats.map((c) => `<span class="rmt-drop-cat-chip" data-cat-id="${escapeHtml(c.id)}" data-cat-label="${escapeHtml(c.label)}">${escapeHtml(c.label)}</span>`).join('');
-  const strip = body.querySelector('.rmt-pinned-strip');
-  if (strip && strip.nextSibling) body.insertBefore(dock, strip.nextSibling);
-  else body.prepend(dock);
+  body.appendChild(dock);
   return dock;
 }
 
@@ -1651,20 +1649,23 @@ export function initLibraryBrowserAndPins(): void {
     }
   });
 
-  // Render/update the compact pinned strip right under .library-toolbar inside .library-body.
+  // Mount the pinned quick strip inside the scrollable .icons-wrapper right above
+  // .icons-container so it sits beneath the floating toolbar at rest and scrolls away
+  // cleanly with the rest of the module categories.
   let syncedBarHeightForStrip = false;
   const mountStrip = () => {
-    const body = document.querySelector<HTMLElement>('.second-top-bar > .library-body');
-    if (!body) return;
-    let strip = body.querySelector<HTMLElement>('.rmt-pinned-strip');
+    const wrapper = document.querySelector<HTMLElement>('.second-top-bar .icons-wrapper');
+    const container = wrapper?.querySelector<HTMLElement>(':scope > .icons-container');
+    if (!wrapper || !container) return;
+    // Remove any copy mounted outside .icons-wrapper (e.g. from HMR).
+    document.querySelectorAll<HTMLElement>('.library-body > .rmt-pinned-strip').forEach((old) => old.remove());
+    let strip = wrapper.querySelector<HTMLElement>(':scope > .rmt-pinned-strip');
     const created = !strip;
     if (!strip) {
       strip = document.createElement('div');
       strip.className = 'rmt-pinned-strip';
       strip.setAttribute('aria-label', 'Pinned library shortcuts');
-      const toolbar = body.querySelector('.library-toolbar');
-      if (toolbar && toolbar.nextSibling) body.insertBefore(strip, toolbar.nextSibling);
-      else body.prepend(strip);
+      wrapper.insertBefore(strip, container);
     }
     const pins = loadPinnedTiles();
     strip.innerHTML = `<span class="rmt-pin-label" title="Drag onto a workspace note or into any category below; drag sideways onto another pin to reorder; click to insert onto selected note">Pinned</span>`

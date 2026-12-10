@@ -49,45 +49,32 @@
   .rmt-hide-xs { display: none; }
 }
 
-/* ---- Pinned top-bar quick strip (floats translucent over the scrolling icons grid) ---- */
+/* ---- Pinned quick strip (scrolls away cleanly under the floating toolbar) ---- */
 .rmt-pinned-strip {
-  position: absolute;
-  top: 42px;
-  left: 0;
-  right: 0;
-  z-index: 25;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 8px 6px;
+  padding: 2px 8px 4px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
   background: transparent;
-  pointer-events: none;
   -webkit-overflow-scrolling: touch;
 }
 .rmt-pinned-strip::-webkit-scrollbar { display: none; }
-@media (pointer: coarse) {
-  .rmt-pinned-strip { padding-left: 18px; padding-right: 18px; }
-}
 .rmt-pin-label {
-  pointer-events: auto;
   font-size: 9.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--rmt-accent, #ffa800);
-  background: rgba(var(--rmt-bg-rgb, 20, 22, 28), 0.58);
+  background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.1);
   border: 1px solid rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.3);
-  backdrop-filter: blur(2.5px);
-  -webkit-backdrop-filter: blur(2.5px);
   padding: 3px 7px;
   border-radius: 999px;
   flex-shrink: 0;
 }
 .rmt-pin-pill {
-  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -97,8 +84,6 @@
   border: 1px solid rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.3);
   border-left: 3px solid var(--pin-accent, var(--v3-accent));
   background: rgba(var(--rmt-bg-rgb, 20, 22, 28), 0.68);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
   color: var(--rmt-text-primary, #f3f4f6);
   font-size: 11px;
   font-weight: 600;
@@ -154,7 +139,7 @@
 /* ---- Quick category drop dock shown while dragging from inline search ---- */
 .rmt-drop-cats-dock {
   position: absolute;
-  top: 76px;
+  top: 42px;
   left: 0;
   right: 0;
   display: flex;
@@ -162,12 +147,12 @@
   gap: 6px;
   padding: 5px 10px;
   overflow-x: auto;
-  background: rgba(var(--rmt-bg-rgb, 18, 21, 28), 0.8);
+  background: rgba(var(--rmt-bg-rgb, 18, 21, 28), 0.86);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   border-top: 1px solid rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.25);
   border-bottom: 1px solid rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.45);
-  z-index: 26;
+  z-index: 28;
 }
 .rmt-drop-cats-lbl {
   font-size: 10px;

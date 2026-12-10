@@ -1670,9 +1670,10 @@ if (canvasEl) {
         if (!glWorkspace || !glWorkspace.camera || !glWorkspace.containerEl) return null;
         const rect = glWorkspace.containerEl.getBoundingClientRect();
         const s = glWorkspace.camera.scale || 1;
-        // Match WebGL2 renderer horizontal unit scale (200 * xScaleFactor world units per second).
+        const centerAnchorWU = glWorkspace.renderer?._cfgCenterAnchor?.() ?? 10;
+        // Match WebGL2 renderer unit scale (200 * xScaleFactor px/s) and vertical center anchor (+10 WU).
         const worldX = timeSec * 200 * xScaleFactor;
-        const worldY = frequencyToY(Math.max(1e-3, freqHz));
+        const worldY = frequencyToY(Math.max(1e-3, freqHz)) + centerAnchorWU;
         return {
             x: rect.left + glWorkspace.camera.tx + worldX * s,
             y: rect.top + glWorkspace.camera.ty + worldY * s,
@@ -1682,7 +1683,8 @@ if (canvasEl) {
     function projectPreviewRects(notes: Array<{ startSec: number; durSec: number; freqHz: number; color: string; overflows: boolean }>) {
         if (!glWorkspace || !glWorkspace.camera || !glWorkspace.containerEl) return null;
         const s = glWorkspace.camera.scale || 1;
-        const heightH = Math.max(8, (settingsStore.get('appearance')?.note?.heightWU ?? 22) * s);
+        const heightWU = glWorkspace.renderer?._cfgNoteH?.() ?? settingsStore.get('appearance')?.note?.heightWU ?? 22;
+        const heightH = Math.max(4, heightWU * s);
         const out = [];
         for (const n of notes) {
             const p0 = worldToScreenCoords(n.startSec, n.freqHz);
