@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="index, follow">
+  <meta name="description" content="Privacy Policy for RMT Compose (rmt.world) and the optional Community Library Hub (hub.rmt.world).">
+  <link rel="canonical" href="https://rmt.world/privacy.html">
+  <title>Privacy Policy — RMT Compose (Relative Music Theory)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; margin: 0; color: #111; background: #fafafa; }
+    main { max-width: 860px; margin: 40px auto; padding: 0 16px 40px; background: #fff; border: 1px solid #eee; border-radius: 8px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+    header { padding: 24px 20px 0; }
+    h1 { font-size: 1.6rem; margin: 0 0 8px; }
+    .meta { color: #555; font-size: .95rem; margin: 0 0 16px; }
+    section { padding: 0 20px; }
+    h2 { margin-top: 28px; font-size: 1.2rem; border-bottom: 1px solid #eee; padding-bottom: 6px; }
+    ul { padding-left: 20px; }
+    code { background: #f6f8fa; border: 1px solid #eee; border-radius: 6px; padding: 2px 6px; font-size: .9em; }
+    footer { padding: 20px; color: #666; font-size: .9rem; border-top: 1px solid #eee; margin-top: 28px; }
+    a { color: #0b5ed7; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Privacy Policy</h1>
+      <p class="meta">RMT Compose (<a href="https://rmt.world/">rmt.world</a>) · Last updated: December 10, 2026 · Maintainer: Cyril Monkewitz</p>
+    </header>
+
+    <section>
+      <p>RMT Compose is a free, open-source music composition studio that runs locally in your web browser. You do not need an account to compose, play audio, import or export files, or save modules locally.</p>
+    </section>
+
+    <section>
+      <h2>1. Data that stays on your device</h2>
+      <ul>
+        <li>Your scores, undo history, autosave snapshots, settings, pinned tiles, and items saved to <strong>My Library</strong> stay inside your browser's local storage (<code>IndexedDB</code>, <code>localStorage</code>, and <code>sessionStorage</code>).</li>
+        <li>Audio synthesis, offline WAV/stem export, MIDI/Scala import, and local SFZ/SF2 sample loading execute completely on your device; those files are never uploaded to a server.</li>
+        <li>Opening the app makes no requests to the Community Library Hub until you explicitly open the <strong>Community</strong> tab, open <strong>Publish to Community…</strong>, or confirm a shared <code>?m=</code> link.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>2. Optional Community Library Hub (<code>hub.rmt.world</code>)</h2>
+      <p>If you choose to sign in to publish, star, or report modules:</p>
+      <ul>
+        <li><strong>Google or GitHub sign-in:</strong> Authentication uses OAuth with minimal profile scope (<code>openid profile</code> for Google; <code>read:user</code> for GitHub). RMT Compose stores only your provider name (<code>google</code> or <code>github</code>), provider account identifier, generated public handle, and public display name. RMT Compose does <strong>not</strong> request or store your email address, password, contacts, files, or OAuth access token.</li>
+        <li><strong>Essential cookies:</strong> Only two strictly necessary first-party cookies (<code>HttpOnly; Secure; SameSite=Lax</code>) are used for authentication — <code>__Host-rmt_hub_oauth_state</code> (expires in 10 minutes to prevent login CSRF) and <code>rmt_hub_session</code> (expires in 14 days; only its SHA-256 hash is stored server-side). There are no advertising or cross-site tracking cookies.</li>
+        <li><strong>Published submissions &amp; moderation:</strong> When you publish a module, its canonicalized symbolic score JSON (math expressions only — no scripts or audio files), title, description, tags, chosen open license, stars, and any abuse/DMCA reports or moderation log entries are stored on Cloudflare D1 (and optionally Cloudflare R2).</li>
+        <li><strong>Abuse protection:</strong> Temporary rate-limit counters (keyed by IP address for sign-in starts and by account ID for uploads, stars, and reports) are stored to prevent abuse and pruned after expiration. Publishing is protected by Cloudflare Turnstile (<code>challenges.cloudflare.com</code>).</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>3. Infrastructure &amp; third-party services</h2>
+      <ul>
+        <li><strong>Vercel:</strong> Hosts the static web application (<code>rmt.world</code>) and documentation (<code>docs.rmt.world</code>), processing standard HTTP access metadata.</li>
+        <li><strong>Cloudflare:</strong> Provides DNS for <code>rmt.world</code>, hosts the Community Library Hub API (<code>hub.rmt.world</code>) via Workers and D1, and supplies Turnstile verification during module upload. Worker invocation logging is disabled and query strings are redacted in observability settings.</li>
+        <li><strong>Google Fonts:</strong> The web app stylesheet fetches font files from Google Fonts to render interface typography.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>4. Data retention, sharing &amp; deletion</h2>
+      <ul>
+        <li>Personal data is never sold, rented, or used for advertising.</li>
+        <li>Signing out deletes your active server-side session immediately; expired sessions and OAuth state entries are cleaned up automatically.</li>
+        <li>Public modules you publish under CC0 or Creative Commons licenses remain publicly accessible unless unlisted or removed. To request deletion of your account record or removal of a module (including copyright/DMCA notices), use the in-app <strong>Report</strong> action or open a request on the <a href="https://github.com/3merillon/rmt-compose-poc/issues">GitHub issue tracker</a>.</li>
+      </ul>
+    </section>
+
+    <footer>
+      <p><a href="https://rmt.world/">← Back to RMT Compose</a> · <a href="/license.html">MIT License</a> · <a href="https://docs.rmt.world/">Documentation</a></p>
+    </footer>
+  </main>
+</body>
+</html>
