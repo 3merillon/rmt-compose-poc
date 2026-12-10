@@ -5,8 +5,16 @@ export interface LibraryItem {
   file: string;
   name: string;
   ratio?: string;
+  expr?: string;
   cents?: number;
   family?: string;
+  primeLimit?: number | null;
+  oddLimit?: number | null;
+  tenneyHeight?: number | null;
+  stepClass?: string;
+  quality?: string;
+  polarity?: 'otonal' | 'utonal' | 'balanced';
+  systems?: string[];
   tags?: string[];
 }
 
