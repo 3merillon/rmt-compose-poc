@@ -24,7 +24,17 @@ const DB_NAME = 'rmt-compose';
 const DB_VERSION = 1;
 const STORE = 'autosave';
 const MODULE_KEY = 'module';
+const CHUNK_PREFIX = 'module:chunk:';
 const UNLOADABLE_KEY = 'unloadable';
+/** Threshold above which autosaves split into 1 MiB IndexedDB slices, bypassing single-value browser caps. */
+const CHUNK_THRESHOLD_CHARS = 4 * 1024 * 1024;
+const CHUNK_SIZE_CHARS = 1024 * 1024;
+interface ChunkManifest { __rmtChunked: 1; gen: number; count: number; totalLen: number }
+function isChunkManifest(v: unknown): v is ChunkManifest {
+  return !!v && typeof v === 'object' && (v as ChunkManifest).__rmtChunked === 1
+    && typeof (v as ChunkManifest).gen === 'number'
+    && typeof (v as ChunkManifest).count === 'number';
+}
 /** Where the autosave lived before, and where a script may still put a module to open. */
 export const LEGACY_KEY = 'rmt:moduleSnapshot:v1';
 
@@ -65,9 +75,75 @@ function request<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => ID
     if (mode === 'readwrite' && typeof tx.commit === 'function') { try { tx.commit(); } catch {} }
   }));
 }
-const idbPut = (key: string, value: string) => request('readwrite', (s) => s.put(value, key));
+const idbPut = (key: string, value: unknown) => request('readwrite', (s) => s.put(value, key));
 const idbGet = (key: string) => request<unknown>('readonly', (s) => s.get(key));
 const idbDelete = (key: string) => request('readwrite', (s) => s.delete(key));
+
+async function idbPutModuleText(text: string): Promise<void> {
+  const db = await openDb();
+  const prev = await idbGet(MODULE_KEY).catch(() => null);
+  const nextGen = isChunkManifest(prev) ? prev.gen + 1 : 1;
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    if (text.length <= CHUNK_THRESHOLD_CHARS) {
+      store.put(text, MODULE_KEY);
+    } else {
+      const count = Math.ceil(text.length / CHUNK_SIZE_CHARS);
+      for (let i = 0; i < count; i++) {
+        store.put(text.slice(i * CHUNK_SIZE_CHARS, (i + 1) * CHUNK_SIZE_CHARS), `${CHUNK_PREFIX}${nextGen}:${i}`);
+      }
+      const manifest: ChunkManifest = { __rmtChunked: 1, gen: nextGen, count, totalLen: text.length };
+      store.put(manifest, MODULE_KEY);
+    }
+    if (isChunkManifest(prev)) {
+      for (let i = 0; i < prev.count; i++) {
+        store.delete(`${CHUNK_PREFIX}${prev.gen}:${i}`);
+      }
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB chunked write aborted'));
+    if (typeof tx.commit === 'function') { try { tx.commit(); } catch {} }
+  });
+}
+
+async function idbGetModuleText(): Promise<string | null> {
+  const value = await idbGet(MODULE_KEY);
+  if (typeof value === 'string') return value;
+  if (!isChunkManifest(value)) return null;
+  const db = await openDb();
+  return new Promise<string | null>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readonly');
+    const store = tx.objectStore(STORE);
+    const parts = new Array<string>(value.count);
+    let missing = false;
+    for (let i = 0; i < value.count; i++) {
+      const req = store.get(`${CHUNK_PREFIX}${value.gen}:${i}`);
+      req.onsuccess = () => {
+        if (typeof req.result === 'string') parts[i] = req.result;
+        else missing = true;
+      };
+    }
+    tx.oncomplete = () => resolve(missing ? null : parts.join(''));
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDeleteModuleText(): Promise<void> {
+  const prev = await idbGet(MODULE_KEY).catch(() => null);
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    store.delete(MODULE_KEY);
+    if (isChunkManifest(prev)) {
+      for (let i = 0; i < prev.count; i++) store.delete(`${CHUNK_PREFIX}${prev.gen}:${i}`);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
 
 // Whether localStorage holds a module under LEGACY_KEY that IndexedDB has not replaced
 let legacyPresent = false;
@@ -98,7 +174,7 @@ function write(text: string, context?: string) {
   if (held) { settle(); return; }
   lastStarted = text;
   inFlight++;
-  idbPut(MODULE_KEY, text)
+  idbPutModuleText(text)
     .then(dropLegacy, (e) => {
       // The old store, as a fallback, so that the session is not lost
       try {
@@ -176,7 +252,7 @@ export async function loadSavedModuleText() {
     return { text, source: 'localStorage' as const };
   }
   try {
-    const value = await idbGet(MODULE_KEY);
+    const value = await idbGetModuleText();
     if (typeof value === 'string') {
       lastStarted = value;
       return { text: value, source: 'indexedDB' as const };
@@ -193,7 +269,7 @@ export async function readSavedModuleText() {
     try { return localStorage.getItem(LEGACY_KEY); } catch { return null; }
   }
   try {
-    const value = await idbGet(MODULE_KEY);
+    const value = await idbGetModuleText();
     return typeof value === 'string' ? value : null;
   } catch {
     try { return localStorage.getItem(LEGACY_KEY); } catch { return null; }
@@ -213,7 +289,7 @@ export async function clearSavedModule({ hold = false } = {}) {
   lastStarted = null;
   legacyPresent = false;
   try { localStorage.removeItem(LEGACY_KEY); } catch {}
-  try { await idbDelete(MODULE_KEY); } catch {}
+  try { await idbDeleteModuleText(); } catch {}
   settle();
 }
 
@@ -227,7 +303,7 @@ export async function replaceSavedModule(text: string) {
   scheduled = false;
   scheduleGen++;
   try {
-    await idbPut(MODULE_KEY, text);
+    await idbPutModuleText(text);
     legacyPresent = true; // the localStorage copy, if any, would open first: remove it
     dropLegacy();
   } catch (e) {

@@ -4,6 +4,11 @@
  */
 import { initLibraryBrowserAndPins } from './library/browser-modal.ts';
 import { initCommunityPublishAndSandbox } from './library/publish-modal.ts';
+import { initQuickComposer } from './editor/quick-composer.ts';
+import { initCommandPalette } from './editor/transforms-palette.ts';
+import { initVoicesAndLanes } from './editor/voices-and-lanes.ts';
+import { initMobileDockAndPwa } from './editor/mobile-ux.ts';
+import { initRmtCoreWasm } from './wasm/core-bridge.ts';
 import { eventBus } from './utils/event-bus.ts';
 
 function closeMainMenu(): void {
@@ -15,6 +20,12 @@ function closeMainMenu(): void {
 export function initV3Features(): void {
   initLibraryBrowserAndPins();
   initCommunityPublishAndSandbox();
+  initQuickComposer();
+  initCommandPalette();
+  initVoicesAndLanes();
+  initMobileDockAndPwa();
+  // Warm single-init Rust/WASM core lazily in the background.
+  setTimeout(() => { void initRmtCoreWasm(); }, 500);
 
   document.getElementById('libraryTopBtn')?.addEventListener('click', () => {
     eventBus.emit('library:openBrowser', {});

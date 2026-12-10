@@ -1,0 +1,17 @@
+{
+  "name": "RMT Compose — Universal Relational Music Studio",
+  "short_name": "RMT Compose",
+  "description": "Write music in exact pitch and time relationships with pure intonation, parametric harmony, studio DSP rendering, and DAW interoperability.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#14161c",
+  "theme_color": "#15171c",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "48x48 64x64",
+      "type": "image/x-icon"
+    }
+  ]
+}
