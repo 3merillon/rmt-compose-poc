@@ -1,9 +1,9 @@
 {
   "name": "rmt-compose-poc",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
-  "description": "Relative Music Theory Compose - Proof of Concept",
-  "homepage": "https://www.rmt.world/",
+  "description": "Relative Music Theory Compose — Universal Relational Music Studio",
+  "homepage": "https://rmt.world/",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -19,7 +19,8 @@
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs",
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && vue-tsc -p docs/tsconfig.json"
+    "typecheck:worker": "tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext --allowImportingTsExtensions --noUnusedLocals worker/src/index.ts worker/src/validator.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && npm run typecheck:worker && vue-tsc -p docs/tsconfig.json"
   },
   "dependencies": {
     "fraction.js": "^5.3.4"

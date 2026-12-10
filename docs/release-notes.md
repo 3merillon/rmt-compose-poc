@@ -1,4 +1,19 @@
-# What’s new in RMT Compose v2
+# Release Notes
+
+## What’s new in RMT Compose v3 (3.0.0)
+
+Release **3.0.0** promotes RMT Compose from a proof of concept into a full relational Just Intonation and microtonal web studio. Read the full [RMT Compose v3 Studio Guide](/v3-guide) for details.
+
+1. **Parametric Harmony & Interval Library (`L`).** Browse 249 classified intervals, 60 chord shapes (close, drop-2, bass + triad, and voice-led inversions), and 118 cadences and progressions compiled live in 5-limit JI, 7-limit JI, genuine 3-limit Pythagorean, or exact `2^(k/12)` 12-TET — with tonic-anchored vs. pure-chain comma tracking and a scrollable pinned quick strip above the module bar.
+2. **Backward harmonic drop anchoring.** Anchor modules to finish before or land directly on a future target note using the evaluated final pitch ratio, with a drop-time overflow dialog when notes arrive earlier than `base.t`.
+3. **Studio Mixer & Rust/WASM DSP audio (`M`).** Play and audition 6 built-in phase-accurate Rust DSP AudioWorklet instruments (including delay-compensated Karplus–Strong plucked strings), load local SFZ/SF2 instruments, mix with per-channel sends and global reverb/delay/tilt/limiter, and bounce deterministic 16/24/32-bit stereo WAV mixes or multi-track WAV stem ZIPs.
+4. **Universal DAW & tuning interoperability.** Import MIDI/MPE (with SMPTE, multi-tempo maps, MPE channel 10 retention, and drift-free micro-timing) and Scala `.scl` scales; export MIDI, MPE, MIDI 2.0 UMP (`SMF2CLIP` Pitch 7.9), Scala `.scl`/`.kbm`, AnaMark `.tun`, MTS SysEx `.syx`, `.dawproject`, tied polyphonic MusicXML 4.0, and `.rmt.zip`.
+5. **Community Hub, read-only Sandbox Preview, and moderation.** Share verified modules through a zero-trust canonical pipeline backed by Cloudflare Workers and D1 (with optional R2 blobs and Turnstile), preview external links safely without risking autosaved work, and review reports from the built-in Mod Queue.
+6. **Command Palette (`Ctrl/Cmd + K`), lanes, transforms, and mobile PWA.** Quickly trigger score transforms and panels from one palette, inspect Expression & Tempo lanes above the mobile touch dock, enjoy smooth DPR-aware WebGL2 canvas resizing, and install as an offline-resilient PWA.
+
+---
+
+## What’s new in RMT Compose v2 (2.0.0)
 
 You can tune a note to a resolution that has yet to sound. In bar 5 of the opening canon, the green bass takes its A from the following E in the red theme. Change that E and listen to the A move with it. The new score, editor and playback controls let you hear the consequence of that choice, carry it into another piece and export the tuning to MIDI.
 

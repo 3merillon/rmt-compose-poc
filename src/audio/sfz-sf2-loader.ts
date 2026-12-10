@@ -111,21 +111,16 @@ export function parseSfzText(text: string): SfzRegion[] {
     }
     const eq = tok.indexOf('=');
     if (eq <= 0) continue;
-    const rawKey = tok.slice(0, eq).toLowerCase();
-    const rawVal = tok.slice(eq + 1).trim();
-    // Split chained opcodes on the same line (except `sample=` / `default_path=` which may contain spaces).
-    if (rawKey === 'sample' || rawKey === 'default_path') {
-      if (rawKey === 'default_path') defaultPath = rawVal;
-      else if (section === '<region>' && curRegion) curRegion.sample = rawVal;
-      continue;
-    }
+    // Split chained opcodes on the same line while preserving spaces inside `sample=` / `default_path=` filenames.
     const pairs = tok.trim().split(/\s+(?=[a-z0-9_]+=)/i);
     for (const pair of pairs) {
       const i = pair.indexOf('=');
       if (i <= 0) continue;
       const k = pair.slice(0, i).toLowerCase();
       const v = pair.slice(i + 1).trim();
-      if (section === '<global>') globalOps[k] = v;
+      if (k === 'default_path') {
+        defaultPath = v;
+      } else if (section === '<global>') globalOps[k] = v;
       else if (section === '<master>') masterOps[k] = v;
       else if (section === '<group>') groupOps[k] = v;
       else if (section === '<region>' && curRegion) curRegion[k] = v;

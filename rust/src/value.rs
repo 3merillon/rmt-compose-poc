@@ -83,15 +83,14 @@ impl SymbolicPower {
 
         let mut result = self.coefficient.clone();
         for p in &self.powers {
-            // exp.d() is 1, so this is an integer power
-            let int_exp = p.exponent.s() * (p.exponent.n() as i32);
-            if int_exp >= 0 {
-                let base_pow = (p.base as i64).pow(int_exp as u32);
-                result = result.mul(&Fraction::new(base_pow as i32, 1));
-            } else {
-                let base_pow = (p.base as i64).pow((-int_exp) as u32);
-                result = result.div(&Fraction::new(base_pow as i32, 1));
+            // exp.d() is 1, so this is an integer power — compute in arbitrary-precision BigRational to avoid i32/i64 overflow.
+            let int_exp = p.exponent.as_big_rational().numer().to_i64()?;
+            if int_exp.unsigned_abs() > 4096 {
+                return None;
             }
+            let base_frac = Fraction::new_raw(p.base as i64, 1);
+            let term_pow = rational_int_power(&base_frac, int_exp);
+            result = result.mul(&term_pow);
         }
         Some(result)
     }
@@ -483,8 +482,13 @@ fn try_rational_power(base: &Fraction, exp: &Fraction) -> Option<Fraction> {
         return Some(rational_int_power(base, exp_num));
     }
 
-    // Fractional exponent: check for perfect n-th root
-    // base^(p/q) = (base^p)^(1/q)
+    // Fractional exponent (already reduced): take the exact n-th root first to preserve exactness without premature overflow.
+    if exp_num.unsigned_abs() > 4096 {
+        return None;
+    }
+    if let Some(root) = try_perfect_nth_root(base, exp_den as u64) {
+        return Some(rational_int_power(&root, exp_num));
+    }
     let base_powered = rational_int_power(base, exp_num);
     try_perfect_nth_root(&base_powered, exp_den as u64)
 }
@@ -1102,5 +1106,16 @@ mod tests {
 
         let expected = 5.0 * 2.0_f64.powf(1.0 / 12.0);
         assert!((result.to_f64() - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_symbolic_large_integer_collapse_does_not_overflow_i32() {
+        let sqrt2 = Value::rational(2, 1).pow(&Value::rational(1, 2));
+        let p62 = sqrt2.pow(&Value::rational(62, 1));
+        assert_eq!(p62.to_fraction().as_big_rational().to_string(), "2147483648");
+
+        let semi = Value::rational(2, 1).pow(&Value::rational(1, 12));
+        let p480 = semi.pow(&Value::rational(480, 1));
+        assert_eq!(p480.to_fraction().as_big_rational().to_string(), "1099511627776");
     }
 }

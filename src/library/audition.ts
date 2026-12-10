@@ -7,6 +7,7 @@ import { isMeasureNote } from '../note.ts';
 import type { InputScore } from '../model-types.ts';
 import { audioEngine } from '../player/audio-engine.ts';
 import { settingsStore } from '../settings/settings-store.ts';
+import { checkScoreExactBudget } from './remote-client.ts';
 import * as X from '../value/exact.ts';
 
 interface ActiveVoiceHandle {
@@ -146,6 +147,10 @@ export async function auditionScore(
     },
     notes: score.notes,
   };
+  const budget = checkScoreExactBudget(clone);
+  if (!budget.ok) {
+    throw new Error(`Cannot audition unsafe module: ${budget.error}`);
+  }
   const prevInfo = console.info;
   console.info = () => {};
   let mod: Module;

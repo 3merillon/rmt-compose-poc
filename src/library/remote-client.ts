@@ -9,10 +9,215 @@
  */
 import { Module } from '../module.ts';
 import { EXPRESSION_VARS, isMeasureNote } from '../note.ts';
-import { isInputScore, isRecord, type InputScore, type ScoreNote } from '../model-types.ts';
+import { isInputScore, isRecord, type InputScore, type ModuleAnchors, type ScoreMixState, type ScoreNote } from '../model-types.ts';
 import { validateExpressionSyntax } from '../utils/safe-expression-validator.ts';
 import { compiler, decompiler } from '../expression-compiler.ts';
+import { DSLLexer } from '../dsl/lexer.ts';
+import { parse as parseDsl } from '../dsl/parser.ts';
+import { NodeType, type AstNode } from '../dsl/ast.ts';
 import * as X from '../value/exact.ts';
+
+export const HUB_MAX_EXACT_BITS = 2048;
+export const HUB_MAX_EXACT_POW_ABS = 1024;
+const HUB_MAX_RAT_DEN = 10_000_000n;
+const FORBIDDEN_MIX_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SAFE_RULE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const SAFE_PRESET_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const ALLOWED_IR_PRESETS = new Set(['chamber', 'studio', 'recital', 'hall', 'cathedral', 'plate', 'algorithmic']);
+
+function bigAbs(n: bigint): bigint { return n < 0n ? -n : n; }
+function bigGcd(a: bigint, b: bigint): bigint {
+  let x = bigAbs(a), y = bigAbs(b);
+  while (y !== 0n) { const t = x % y; x = y; y = t; }
+  return x === 0n ? 1n : x;
+}
+function bigBitLen(n: bigint): number {
+  const a = bigAbs(n);
+  return a === 0n ? 0 : a.toString(2).length;
+}
+interface BudgetRat { n: bigint; d: bigint }
+interface BudgetVal { val: number; baseBits: number; rat: BudgetRat | null; approx: boolean }
+function makeBudgetRat(n: bigint, d: bigint): BudgetRat {
+  if (d === 0n) throw new Error('Division by zero in expression.');
+  const sign = d < 0n ? -1n : 1n;
+  const sn = n * sign, sd = d * sign;
+  const g = bigGcd(sn, sd);
+  const rn = sn / g, rd = sd / g;
+  if (bigBitLen(rn) + bigBitLen(rd) > HUB_MAX_EXACT_BITS) {
+    throw new Error(`Expression exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
+  }
+  return { n: rn, d: rd };
+}
+function collectAstRefs(node: AstNode, out: number[]): void {
+  if (node.type === NodeType.NoteReference) {
+    const nid = node.noteId === 'base' ? 0 : node.noteId;
+    const vi = EXPRESSION_VARS.indexOf(node.property);
+    if (vi >= 0) {
+      const packed = nid * 8 + vi;
+      if (!out.includes(packed)) out.push(packed);
+    }
+    return;
+  }
+  if (node.type === NodeType.UnaryOp) { collectAstRefs(node.operand, out); return; }
+  if (node.type === NodeType.BinaryOp) { collectAstRefs(node.left, out); collectAstRefs(node.right, out); }
+}
+function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, depth = 0): BudgetVal {
+  if (depth > 64) throw new Error('Expression nesting too deep.');
+  switch (node.type) {
+    case NodeType.NumberLiteral: {
+      const rat = makeBudgetRat(node.numerator, node.denominator);
+      return { val: node.value, baseBits: Math.max(1, bigBitLen(rat.n), bigBitLen(rat.d)), rat, approx: false };
+    }
+    case NodeType.FractionLiteral: {
+      const rat = makeBudgetRat(node.numerator, node.denominator);
+      return { val: Number(rat.n) / Number(rat.d), baseBits: Math.max(1, bigBitLen(rat.n), bigBitLen(rat.d)), rat, approx: false };
+    }
+    case NodeType.Approximate: {
+      const inner = evalBudgetAst(node.literal, lookup, depth + 1);
+      return { val: inner.val, baseBits: 1, rat: null, approx: true };
+    }
+    case NodeType.NoteReference: {
+      const nid = node.noteId === 'base' ? 0 : node.noteId;
+      const vi = EXPRESSION_VARS.indexOf(node.property);
+      return lookup(nid * 8 + Math.max(0, vi));
+    }
+    case NodeType.UnaryOp: {
+      const c = evalBudgetAst(node.operand, lookup, depth + 1);
+      return { val: -c.val, baseBits: c.baseBits, rat: c.rat ? { n: -c.rat.n, d: c.rat.d } : null, approx: c.approx };
+    }
+    case NodeType.BinaryOp: {
+      const l = evalBudgetAst(node.left, lookup, depth + 1);
+      const r = evalBudgetAst(node.right, lookup, depth + 1);
+      const approx = l.approx || r.approx;
+      if (node.operator === '+') {
+        const rat = !approx && l.rat && r.rat ? makeBudgetRat(l.rat.n * r.rat.d + r.rat.n * l.rat.d, l.rat.d * r.rat.d) : null;
+        return { val: l.val + r.val, baseBits: rat ? Math.max(1, bigBitLen(rat.n), bigBitLen(rat.d)) : Math.max(l.baseBits, r.baseBits), rat, approx };
+      }
+      if (node.operator === '-') {
+        const rat = !approx && l.rat && r.rat ? makeBudgetRat(l.rat.n * r.rat.d - r.rat.n * l.rat.d, l.rat.d * r.rat.d) : null;
+        return { val: l.val - r.val, baseBits: rat ? Math.max(1, bigBitLen(rat.n), bigBitLen(rat.d)) : Math.max(l.baseBits, r.baseBits), rat, approx };
+      }
+      if (node.operator === '*') {
+        const rat = !approx && l.rat && r.rat ? makeBudgetRat(l.rat.n * r.rat.n, l.rat.d * r.rat.d) : null;
+        return { val: l.val * r.val, baseBits: rat ? Math.max(1, bigBitLen(rat.n), bigBitLen(rat.d)) : Math.max(l.baseBits, r.baseBits), rat, approx };
+      }
+      if (node.operator === '/') {
+        if (r.val === 0) return { val: NaN, baseBits: 1, rat: null, approx: true };
+        const rat = !approx && l.rat && r.rat ? makeBudgetRat(l.rat.n * r.rat.d, l.rat.d * r.rat.n) : null;
+        return { val: l.val / r.val, baseBits: rat ? Math.max(1, bigBitLen(rat.n), bigBitLen(rat.d)) : Math.max(l.baseBits, r.baseBits), rat, approx };
+      }
+      if (!Number.isFinite(l.val) || !Number.isFinite(r.val) || Math.abs(r.val) > HUB_MAX_EXACT_POW_ABS) {
+        throw new Error(`Exponent magnitude exceeds safe limit (${HUB_MAX_EXACT_POW_ABS}).`);
+      }
+      const intQuot = Math.floor(Math.abs(r.val));
+      if (!approx) {
+        if (r.rat && (r.rat.d > HUB_MAX_RAT_DEN || bigAbs(r.rat.n) > HUB_MAX_RAT_DEN * BigInt(HUB_MAX_EXACT_POW_ABS))) {
+          throw new Error('Rational exponent exceeds precision budget.');
+        }
+        const nontrivialBase = l.rat ? (bigAbs(l.rat.n) > 1n || l.rat.d > 1n) : (Math.abs(l.val) !== 0 && Math.abs(l.val) !== 1);
+        if (nontrivialBase && intQuot * l.baseBits > HUB_MAX_EXACT_BITS) {
+          throw new Error(`Exponentiation exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
+        }
+      }
+      let outVal: number;
+      if (l.val < 0 && r.rat && r.rat.d % 2n === 1n) {
+        outVal = (bigAbs(r.rat.n) % 2n === 1n ? -1 : 1) * Math.pow(-l.val, r.val);
+      } else {
+        outVal = Math.pow(l.val, r.val);
+      }
+      let outRat: BudgetRat | null = null;
+      let outBaseBits = l.baseBits;
+      if (!approx && l.rat && r.rat && r.rat.d === 1n) {
+        const e = r.rat.n;
+        if (e === 0n) { outRat = { n: 1n, d: 1n }; outBaseBits = 1; }
+        else {
+          const ae = bigAbs(e);
+          const bn = e > 0n ? l.rat.n : l.rat.d;
+          const bd = e > 0n ? l.rat.d : l.rat.n;
+          outRat = makeBudgetRat(bn ** ae, bd ** ae);
+          outBaseBits = Math.max(1, bigBitLen(outRat.n), bigBitLen(outRat.d));
+        }
+      }
+      return { val: outVal, baseBits: outBaseBits, rat: outRat, approx: approx || r.rat === null };
+    }
+  }
+}
+
+/** Reject dependency cycles and exponential BigInt growth BEFORE touching exact `Module` evaluation (H2). */
+export function checkScoreExactBudget(score: InputScore): { ok: true } | { ok: false; error: string } {
+  const nodes = new Map<number, { refs: number[]; ast: AstNode }>();
+  let repeatAst: AstNode | null = null;
+  try {
+    const addExpr = (noteId: number, vi: number, raw: unknown) => {
+      if (raw === undefined || raw === null || raw === '') return;
+      const str = String(raw).trim();
+      if (!str) return;
+      if (str.length > HUB_MAX_EXPR_LEN) throw new Error(`Expression exceeds ${HUB_MAX_EXPR_LEN} characters.`);
+      const ast = parseDsl(new DSLLexer(str).tokenize());
+      const refs: number[] = [];
+      collectAstRefs(ast, refs);
+      nodes.set(noteId * 8 + vi, { refs, ast });
+    };
+    EXPRESSION_VARS.forEach((k, vi) => addExpr(0, vi, score.baseNote[k]));
+    if (typeof score.baseNote.repeat === 'string' && score.baseNote.repeat.trim()) {
+      repeatAst = parseDsl(new DSLLexer(score.baseNote.repeat.trim()).tokenize());
+    }
+    for (const raw of score.notes) {
+      if (!isRecord(raw)) continue;
+      const id = Number(raw.id);
+      if (!Number.isInteger(id) || id < 1 || id > 0xFFFFFF) continue;
+      EXPRESSION_VARS.forEach((k, vi) => addExpr(id, vi, raw[k]));
+    }
+    const indeg = new Map<number, number>();
+    const revAdj = new Map<number, number[]>();
+    for (const [key, info] of nodes) {
+      let deg = 0;
+      for (const dep of info.refs) {
+        if (dep === key) return { ok: false, error: 'Self-referential dependency cycle detected.' };
+        if (!nodes.has(dep)) continue;
+        deg++;
+        const list = revAdj.get(dep);
+        if (list) list.push(key);
+        else revAdj.set(dep, [key]);
+      }
+      indeg.set(key, deg);
+    }
+    const queue: number[] = [];
+    for (const [k, d] of indeg) if (d === 0) queue.push(k);
+    const order: number[] = [];
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
+      order.push(cur);
+      const nexts = revAdj.get(cur);
+      if (!nexts) continue;
+      for (const nx of nexts) {
+        const nd = (indeg.get(nx) ?? 1) - 1;
+        indeg.set(nx, nd);
+        if (nd === 0) queue.push(nx);
+      }
+    }
+    if (order.length !== nodes.size) return { ok: false, error: 'Dependency cycle detected — cyclic modules cannot be evaluated.' };
+    const values = new Map<number, BudgetVal>();
+    const def = (packed: number): BudgetVal => {
+      const v = packed % 8;
+      if (v === 2) return { val: 440, baseBits: 9, rat: { n: 440n, d: 1n }, approx: false };
+      if (v === 1 || v === 3) return { val: 1, baseBits: 1, rat: { n: 1n, d: 1n }, approx: false };
+      return { val: 0, baseBits: 1, rat: { n: 0n, d: 1n }, approx: false };
+    };
+    for (const key of order) {
+      const res = evalBudgetAst(nodes.get(key)!.ast, (dep) => values.get(dep) ?? def(dep));
+      if (!Number.isFinite(res.val)) return { ok: false, error: 'Expression evaluates to a non-finite number.' };
+      values.set(key, res);
+    }
+    if (repeatAst) {
+      const rr = evalBudgetAst(repeatAst, (dep) => values.get(dep) ?? def(dep));
+      if (!Number.isFinite(rr.val) || rr.val <= 0) return { ok: false, error: 'baseNote.repeat must be finite and positive.' };
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : 'Expression exceeds safety budget.' };
+  }
+}
 
 export const HUB_MAX_BYTES = 2 * 1024 * 1024;    // 2 MiB raw UTF-8
 export const HUB_MAX_NOTES = 25_000;
@@ -182,6 +387,31 @@ function normalizeSafeRgba(raw: unknown): string | undefined {
     const a = rgba[4] != null ? Math.min(1, Math.max(0, Number(rgba[4]))) : 1;
     return `rgba(${r},${g},${b},${Math.round(a * 1000) / 1000})`;
   }
+  const hsl = s.match(/^hsla?\(\s*(-?\d+(?:\.\d+)?)\s*(?:deg)?\s*(?:,|\s)\s*(\d+(?:\.\d+)?)%\s*(?:,|\s)\s*(\d+(?:\.\d+)?)%(?:\s*(?:,|\/)\s*(0|1|0?\.\d+|\d+(?:\.\d+)?)%?)?\s*\)$/i);
+  if (hsl) {
+    const h = ((Number(hsl[1]) % 360) + 360) % 360;
+    const sat = Math.max(0, Math.min(100, Number(hsl[2]))) / 100;
+    const lig = Math.max(0, Math.min(100, Number(hsl[3]))) / 100;
+    let a = 1;
+    if (hsl[4] != null) {
+      a = Number(hsl[4]);
+      if (s.includes('%', s.lastIndexOf(hsl[4]))) a /= 100;
+      a = Math.min(1, Math.max(0, a));
+    }
+    if (Number.isFinite(h) && Number.isFinite(sat) && Number.isFinite(lig) && Number.isFinite(a)) {
+      const c = (1 - Math.abs(2 * lig - 1)) * sat;
+      const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+      const m = lig - c / 2;
+      let r = 0, g = 0, b = 0;
+      if (h < 60) { r = c; g = x; }
+      else if (h < 120) { r = x; g = c; }
+      else if (h < 180) { g = c; b = x; }
+      else if (h < 240) { g = x; b = c; }
+      else if (h < 300) { r = x; b = c; }
+      else { r = c; b = x; }
+      return `rgba(${Math.round((r + m) * 255)},${Math.round((g + m) * 255)},${Math.round((b + m) * 255)},${Math.round(a * 1000) / 1000})`;
+    }
+  }
   const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
   if (hex) {
     const h = hex[1].length === 3
@@ -193,6 +423,73 @@ function normalizeSafeRgba(raw: unknown): string | undefined {
     return `rgba(${r},${g},${b},1)`;
   }
   return undefined;
+}
+
+function clampMixFinite(raw: unknown, lo: number, hi: number): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.round(Math.max(lo, Math.min(hi, raw)) * 10_000) / 10_000;
+}
+
+function sanitizeClientAnchors(raw: unknown): ModuleAnchors | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: ModuleAnchors = {};
+  for (const key of ['endTimeNoteId', 'landOnNoteId', 'endPitchNoteId'] as const) {
+    const v = raw[key];
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0xFFFFFF) out[key] = v;
+  }
+  if (typeof raw.resolvesToBase === 'boolean') out.resolvesToBase = raw.resolvesToBase;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeClientMix(raw: unknown): ScoreMixState | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: ScoreMixState = {};
+  if (typeof raw.preset === 'string' && SAFE_PRESET_RE.test(raw.preset.trim())) out.preset = raw.preset.trim();
+  if (typeof raw.irPreset === 'string' && ALLOWED_IR_PRESETS.has(raw.irPreset)) {
+    out.irPreset = raw.irPreset as ScoreMixState['irPreset'];
+  }
+  const rev = clampMixFinite(raw.reverbWet, 0, 1); if (rev !== undefined) out.reverbWet = rev;
+  const dt = clampMixFinite(raw.delayTimeSec, 0.01, 2.0); if (dt !== undefined) out.delayTimeSec = dt;
+  const df = clampMixFinite(raw.delayFeedback, 0, 0.92); if (df !== undefined) out.delayFeedback = df;
+  const dw = clampMixFinite(raw.delayWet, 0, 1); if (dw !== undefined) out.delayWet = dw;
+  const tilt = clampMixFinite(raw.masterTiltDb, -6, 6); if (tilt !== undefined) out.masterTiltDb = tilt;
+  const glue = clampMixFinite(raw.masterGlue, 0, 1); if (glue !== undefined) out.masterGlue = glue;
+  const ceil = clampMixFinite(raw.masterCeilingDb, -6, -0.1); if (ceil !== undefined) out.masterCeilingDb = ceil;
+  if (isRecord(raw.channels)) {
+    const chans: NonNullable<ScoreMixState['channels']> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.channels)) {
+      if (count >= 32) break;
+      const key = k.trim().toLowerCase();
+      if (!key || FORBIDDEN_MIX_KEYS.has(key) || !SAFE_INSTRUMENT_RE.test(key) || !isRecord(v)) continue;
+      const co: Record<string, unknown> = {};
+      const gain = clampMixFinite(v.gain, 0, 2); if (gain !== undefined) co.gain = gain;
+      if (typeof v.mute === 'boolean') co.mute = v.mute;
+      if (typeof v.solo === 'boolean') co.solo = v.solo;
+      const pan = clampMixFinite(v.pan, -1, 1); if (pan !== undefined) co.pan = pan;
+      const width = clampMixFinite(v.width, 0, 2); if (width !== undefined) co.width = width;
+      const eqL = clampMixFinite(v.eqLowDb, -12, 12); if (eqL !== undefined) co.eqLowDb = eqL;
+      const eqLM = clampMixFinite(v.eqLowMidDb, -12, 12); if (eqLM !== undefined) co.eqLowMidDb = eqLM;
+      const eqHM = clampMixFinite(v.eqHighMidDb, -12, 12); if (eqHM !== undefined) co.eqHighMidDb = eqHM;
+      const eqH = clampMixFinite(v.eqHighDb, -12, 12); if (eqH !== undefined) co.eqHighDb = eqH;
+      const comp = clampMixFinite(v.compAmount, 0, 1); if (comp !== undefined) co.compAmount = comp;
+      const rs = clampMixFinite(v.reverbSend, 0, 1); if (rs !== undefined) co.reverbSend = rs;
+      const ds = clampMixFinite(v.delaySend, 0, 1); if (ds !== undefined) co.delaySend = ds;
+      if (v.purityMode === 'pure' || v.purityMode === 'expressive') co.purityMode = v.purityMode;
+      const hc = clampMixFinite(v.humanizeCents, 0, 15); if (hc !== undefined) co.humanizeCents = hc;
+      const hm = clampMixFinite(v.humanizeMs, 0, 25); if (hm !== undefined) co.humanizeMs = hm;
+      const vd = clampMixFinite(v.vibratoDepthCents, 0, 100); if (vd !== undefined) co.vibratoDepthCents = vd;
+      const vr = clampMixFinite(v.vibratoRateHz, 0.1, 20); if (vr !== undefined) co.vibratoRateHz = vr;
+      if (v.engine === 'auto' || v.engine === 'worklet' || v.engine === 'webaudio') co.engine = v.engine;
+      if (typeof v.synthPreset === 'string' && SAFE_PRESET_RE.test(v.synthPreset.trim())) co.synthPreset = v.synthPreset.trim();
+      if (Object.keys(co).length > 0) {
+        chans[key] = co;
+        count++;
+      }
+    }
+    if (count > 0) out.channels = chans;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 const SAFE_INSTRUMENT_RE = /^[a-z0-9][a-z0-9 _-]{0,47}$/i;
@@ -311,6 +608,26 @@ export async function runModuleSafetyPreflight(
   }
 
   const canonicalScore: InputScore = { baseNote: cleanBase, notes: cleanNotes };
+  if (typeof data.instrumentRule === 'string' && SAFE_RULE_RE.test(data.instrumentRule.trim())) {
+    canonicalScore.instrumentRule = data.instrumentRule.trim();
+  }
+  const cleanAnchors = sanitizeClientAnchors(data.anchors);
+  if (cleanAnchors) canonicalScore.anchors = cleanAnchors;
+  const cleanMix = sanitizeClientMix(data.mix);
+  if (cleanMix) canonicalScore.mix = cleanMix;
+
+  const keptTopKeys = new Set(['baseNote', 'notes', 'instrumentRule', 'anchors', 'mix']);
+  const rawRecord = data as unknown as Record<string, unknown>;
+  const strippedTopKeys = Object.keys(rawRecord).filter((k) => !keptTopKeys.has(k) && rawRecord[k] !== undefined);
+  if (strippedTopKeys.length > 0) {
+    warnings.push(`Non-canonical top-level field(s) omitted for safety: ${strippedTopKeys.join(', ')}.`);
+  }
+
+  // Sub-millisecond exact BigInt bit-growth + cycle guard BEFORE Module.evaluateModule() (H2).
+  const budgetCheck = checkScoreExactBudget(canonicalScore);
+  if (!budgetCheck.ok) {
+    return { ok: false, errors: [budgetCheck.error], warnings, byteLength: inspected.byteLength };
+  }
 
   // Evaluate cleanly to reject dependency cycles and compute acoustic safety stats.
   const evalErrors: string[] = [];
@@ -467,10 +784,10 @@ export const remoteLibraryClient = {
   getModuleVersion: async (slug: string, version?: number) => {
     const vPath = version != null ? `/v/${version}` : '/latest';
     const meta = await hubFetch<{ module: HubModuleSummary; score: InputScore }>(`/modules/${encodeURIComponent(slug)}${vPath}`);
-    // Client-side defense in depth: re-verify even signed hub payloads before entering workspace.
+    // Client-side defense in depth: re-verify even signed hub payloads and return the canonical sanitized score.
     const check = await runModuleSafetyPreflight(meta.score, { canonicalizeExpressions: false });
-    if (!check.ok) throw new Error(`Blocked unsafe community module: ${check.errors[0]}`);
-    return meta;
+    if (!check.ok || !check.canonicalScore) throw new Error(`Blocked unsafe community module: ${check.errors[0] ?? 'Validation failed.'}`);
+    return { module: meta.module, score: check.canonicalScore };
   },
   publishModule: (payload: {
     title: string;

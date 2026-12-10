@@ -1,8 +1,10 @@
 //! Deterministic fuel-capped v2 DSL syntax verifier, canonical re-serializer,
 //! variable-level cycle detector, and v2 bytecode verifier.
 //!
-//! Designed so both the browser client and the Cloudflare Workers edge verifier
-//! run identical zero-trust checks with hard CPU/recursion/memory caps.
+//! Currently shipped inside the `rmt_core` WASM bundle for `.rmtb` export tooling
+//! and offline parity experiments; live production validation runs in TypeScript
+//! (`src/library/remote-client.ts` on the client and `worker/src/validator.ts` on
+//! Cloudflare Workers).
 
 use std::collections::{HashMap, VecDeque};
 use wasm_bindgen::prelude::*;

@@ -90,7 +90,7 @@ function syncSandboxBanner(): void {
     document.body.appendChild(bannerEl);
   }
   bannerEl.innerHTML = `
-    <span>Sandbox Preview: <strong>${escapeHtml(sb.title)}</strong> by @${escapeHtml(sb.author)} (v${sb.version} · ${escapeHtml(sb.license)}) — your piece is untouched.</span>
+    <span>Sandbox Preview (read-only): <strong>${escapeHtml(sb.title)}</strong> by @${escapeHtml(sb.author)} (v${Number(sb.version) || 1} · ${escapeHtml(sb.license)}) — your piece is untouched.</span>
     <div class="rmt-sandbox-actions">
       <button type="button" class="rmt-btn-accent" data-sb="copy">Copy to Workspace</button>
       <button type="button" class="rmt-btn-sec" data-sb="exit">Return to My Piece</button>
@@ -158,8 +158,20 @@ async function openPublishModal(): Promise<void> {
   let activeSiteKey = '';
   let turnstileToken = '';
 
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || closed) return;
+    const modals = document.querySelectorAll<HTMLElement>('.rmt-modal-backdrop.open');
+    if (modals.length > 0 && modals[modals.length - 1] !== overlay) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    close();
+  };
+  document.addEventListener('keydown', onKeyDown, true);
+
   const close = () => {
+    if (closed) return;
     closed = true;
+    document.removeEventListener('keydown', onKeyDown, true);
     if (turnstileWidgetId !== null) {
       try { getWindowTurnstile()?.remove(turnstileWidgetId); } catch {}
       turnstileWidgetId = null;
@@ -362,12 +374,22 @@ export function initCommunityPublishAndSandbox(): void {
   });
 
   // Support shareable read-only URLs: ?m=<slug> or ?m=<slug>@v<n>
-  const mParam = new URLSearchParams(location.search).get('m');
+  const url = new URL(location.href);
+  const mParam = url.searchParams.get('m');
   if (mParam && remoteLibraryClient.isConfigured()) {
     const match = mParam.match(/^([a-z0-9-]{2,64})(?:@v(\d+))?$/i);
+    // Strip ?m= right away so reloading later never re-opens the shared link unexpectedly.
+    url.searchParams.delete('m');
+    try { history.replaceState(history.state, '', url.pathname + url.search + url.hash); } catch {}
     if (match) {
+      const slug = match[1];
+      const version = match[2] ? Number(match[2]) : undefined;
+      const label = version ? `${slug} (v${version})` : slug;
       setTimeout(() => {
-        eventBus.emit('hub:openModule', { slug: match[1], version: match[2] ? Number(match[2]) : undefined });
+        if (!window.confirm(`Open shared community module "${label}" in read-only Sandbox Preview? Your current piece stays saved and untouched.`)) {
+          return;
+        }
+        eventBus.emit('hub:openModule', { slug, version });
       }, 400);
     }
   }

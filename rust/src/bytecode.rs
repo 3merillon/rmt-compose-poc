@@ -14,6 +14,7 @@ pub enum Op {
     LoadRef = 0x02,        // Push note reference: [noteId_hi, noteId_lo, varIndex]
     LoadBase = 0x03,       // Push baseNote variable: [varIndex]
     LoadConstBig = 0x04,   // Push BigInt Fraction: [sign(1), num_len(2), num_bytes(n), den_len(2), den_bytes(n)]
+    LoadRefWide = 0x05,    // Push wide note reference (id > 65535): [noteId (4 bytes BE), varIndex]
 
     // Arithmetic operations
     Add = 0x10,            // Pop 2, push sum
@@ -22,6 +23,7 @@ pub enum Op {
     Div = 0x13,            // Pop 2, push quotient
     Neg = 0x14,            // Pop 1, push negation
     Pow = 0x15,            // Pop 2 (base, exponent), push base^exponent (may corrupt to irrational)
+    Approx = 0x16,         // Pop 1, mark approximate (`~261.63`)
 
     // Module lookup operations
     FindTempo = 0x20,      // Pop noteRef, push tempo lookup result
@@ -41,12 +43,14 @@ impl Op {
             0x02 => Some(Op::LoadRef),
             0x03 => Some(Op::LoadBase),
             0x04 => Some(Op::LoadConstBig),
+            0x05 => Some(Op::LoadRefWide),
             0x10 => Some(Op::Add),
             0x11 => Some(Op::Sub),
             0x12 => Some(Op::Mul),
             0x13 => Some(Op::Div),
             0x14 => Some(Op::Neg),
             0x15 => Some(Op::Pow),
+            0x16 => Some(Op::Approx),
             0x20 => Some(Op::FindTempo),
             0x21 => Some(Op::FindMeasure),
             0x22 => Some(Op::FindInstrument),

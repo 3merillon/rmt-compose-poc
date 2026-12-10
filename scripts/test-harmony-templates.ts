@@ -52,8 +52,8 @@ for (const prog of PROGRESSION_CATALOG) {
         assert.ok(f && X.toNumber(f) > 0, `${prog.id} note ${n.id} invalid freq`);
         assert.ok(d && X.toNumber(d) > 0, `${prog.id} note ${n.id} invalid dur`);
       }
-      // Closed progressions ending on degree '1' in tonic-anchored mode must resolve back to exact base.f!
-      if (commaMode === 'tonic-anchored' && prog.resolution === 'closed' && prog.steps[prog.steps.length - 1].d === '1' && tuning !== 'tet-12') {
+      // Closed progressions ending on degree '1' in tonic-anchored mode must resolve back to exact base.f across ALL tunings (incl. 12-TET, M7)!
+      if (commaMode === 'tonic-anchored' && prog.resolution === 'closed' && prog.steps[prog.steps.length - 1].d === '1') {
         const lastId = (res.score.anchors as { landOnNoteId: number }).landOnNoteId;
         const lastF = mod.notes[lastId].getExactVariable('frequency')!;
         assert.ok(X.equals(lastF, baseF), `${prog.id} (${tuning}): expected exact tonic 1/1 return, got ${X.toText(X.div(lastF, baseF))}`);
@@ -85,7 +85,67 @@ const modTet = await Module.loadFromJSON(iiVITet.score);
 modTet.evaluateModule();
 assert.ok(X.isIrrational(modTet.notes[1].getExactVariable('frequency')), '12-TET ii root should be exact irrational 2^(1/6)');
 
-console.log(`  ✓ ${chordBuilds} chord variants verified cleanly across all 4 tunings`);
+// Verify 12-TET & Bohlen-Pierce chord inversions and bass-triad voicings (H4).
+const isThreeSmooth = (v: bigint): boolean => {
+  let x = v < 0n ? -v : v;
+  if (x === 0n) return false;
+  while (x % 2n === 0n) x /= 2n;
+  while (x % 3n === 0n) x /= 3n;
+  return x === 1n;
+};
+const VOICINGS = ['close', 'drop-2', 'bass-triad'] as const;
+let voicingChecks = 0;
+for (const shape of CHORD_SHAPES) {
+  if (shape.tet12) {
+    for (const voicing of VOICINGS) {
+      for (let inv = 0; inv < Math.min(4, shape.tet12.length); inv++) {
+        const res = compileChordScore(shape, { tuning: 'tet-12', voicing, inversion: inv });
+        const mod = await Module.loadFromJSON(res.score);
+        mod.evaluateModule();
+        const baseHz = X.toNumber(mod.baseNote.getExactVariable('frequency')!);
+        const octs = new Array<number>(shape.tet12.length).fill(0);
+        if (voicing === 'drop-2' && shape.tet12.length >= 3) octs[shape.tet12.length - 2] -= 1;
+        else if (voicing === 'bass-triad') octs[0] -= 1;
+        for (let i = 0; i < inv; i++) octs[i] += 1;
+        for (let i = 0; i < shape.tet12.length; i++) {
+          const gotCents = 1200 * Math.log2(X.toNumber(mod.notes[i + 1].getExactVariable('frequency')!) / baseHz);
+          const wantCents = (shape.tet12[i] + octs[i] * 12) * 100;
+          assert.ok(Math.abs(gotCents - wantCents) < 1e-4, `${shape.id} tet-12 ${voicing} inv=${inv} note ${i + 1}: got ${gotCents.toFixed(2)}¢ want ${wantCents}¢`);
+        }
+        voicingChecks++;
+      }
+    }
+    // Verify pyth-3 produces strictly 3-limit ratios for all 12-tone shapes (M9).
+    const pyth = compileChordScore(shape, { tuning: 'pyth-3', voicing: 'close', inversion: 0 });
+    assert.equal(pyth.isMicrotonalFallback, false, `${shape.id} pyth-3 should not be a fallback`);
+    const pMod = await Module.loadFromJSON(pyth.score);
+    pMod.evaluateModule();
+    const pBase = pMod.baseNote.getExactVariable('frequency')!;
+    for (let i = 0; i < shape.tet12.length; i++) {
+      const rel = X.div(pMod.notes[i + 1].getExactVariable('frequency')!, pBase);
+      assert.ok(!X.isIrrational(rel) && !X.isApprox(rel), `${shape.id} pyth-3 note ${i + 1} must be exact rational`);
+      assert.ok(isThreeSmooth(rel.n) && isThreeSmooth(rel.d), `${shape.id} pyth-3 note ${i + 1} expected 3-limit, got ${rel.n}/${rel.d}`);
+    }
+  } else if (shape.bp13) {
+    const res = compileChordScore(shape, { tuning: 'tet-12', voicing: 'close', inversion: 1 });
+    const mod = await Module.loadFromJSON(res.score);
+    mod.evaluateModule();
+    const baseHz = X.toNumber(mod.baseNote.getExactVariable('frequency')!);
+    const stepCents = 1200 * Math.log2(3) / 13;
+    for (let i = 0; i < shape.bp13.length; i++) {
+      const gotCents = 1200 * Math.log2(X.toNumber(mod.notes[i + 1].getExactVariable('frequency')!) / baseHz);
+      const wantCents = (shape.bp13[i] + (i === 0 ? 13 : 0)) * stepCents;
+      assert.ok(Math.abs(gotCents - wantCents) < 1e-4, `${shape.id} bp-13 inv=1 note ${i + 1}: got ${gotCents.toFixed(2)}¢ want ${wantCents.toFixed(2)}¢`);
+    }
+    voicingChecks++;
+  }
+}
+for (const prog of PROGRESSION_CATALOG) {
+  const numCount = prog.numerals.split(/[–—]/).length;
+  assert.equal(numCount, prog.steps.length, `${prog.id}: numeral count (${numCount}) != step count (${prog.steps.length}) [${prog.numerals}]`);
+}
+
+console.log(`  ✓ ${chordBuilds} chord variants + ${voicingChecks} 12-TET/BP voicings + 3-limit Pythagorean checks passed`);
 console.log(`  ✓ ${progBuilds} progression variants verified cleanly across all 4 tunings × 2 comma modes`);
 console.log(`  ✓ Syntonic comma pump (80/81 = ${pumpPure.driftCents}¢) and enharmonic diesis (125/128 = ${medPure.driftCents}¢) verified exact`);
 console.log('All harmony template checks passed.');

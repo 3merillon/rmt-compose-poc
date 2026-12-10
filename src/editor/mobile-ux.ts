@@ -126,9 +126,10 @@ export function initMobileDockAndPwa(): void {
   }
 
   // Register PWA service worker safely in production/https or localhost.
+  // Because this module is lazy-imported, `load` may already have fired by the time it executes.
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
-    }, { once: true });
+    const reg = () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); };
+    if (document.readyState === 'complete') reg();
+    else window.addEventListener('load', reg, { once: true });
   }
 }

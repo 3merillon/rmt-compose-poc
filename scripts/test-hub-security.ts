@@ -225,6 +225,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
         bind: () => stmt,
         first: async <T,>() => {
           if (sql.includes('FROM sessions')) return adminRow as unknown as T;
+          if (sql.includes('RETURNING count')) return { count: 1 } as unknown as T;
           return null;
         },
         all: async <T,>() => ({ results: [] as T[] }),
@@ -272,6 +273,143 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   }), env);
   assert.equal(badDecision.status, 400);
   console.log('  ✓ 13. /health exposes capability flags and malformed JSON returns HTTP 400 (never 500)');
+}
+
+// 14. H2: Rejects exact BigInt blowup `(10001/10000)^16000` (and chained powers) on BOTH edge and client in < 200 ms
+{
+  const bomb = {
+    baseNote: { frequency: '263', startTime: '0', duration: '1/2' },
+    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f * (10001/10000)^16000' }],
+  };
+  const t0 = performance.now();
+  const edgeRes = validateAndCanonicalizeScore(JSON.stringify(bomb));
+  const clientRes = await runModuleSafetyPreflight(bomb);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(edgeRes.ok, false, 'Edge must reject BigInt bomb');
+  assert.equal(clientRes.ok, false, 'Client preflight must reject BigInt bomb');
+  assert.ok(elapsedMs < 200, `BigInt bomb check took too long: ${elapsedMs.toFixed(1)} ms`);
+  console.log(`  ✓ 14. H2 BigInt exponent bomb rejected by both edge and client in ${elapsedMs.toFixed(1)} ms`);
+}
+
+// 15. Grammar parity between Worker validator and client DSL (`.5`, `5.`, `# comment`, `~-3`, `(-8)^(1/3)`, `-2^2 + 104`)
+{
+  const wrap = (expr: string) => JSON.stringify({
+    baseNote: { frequency: '263', startTime: '0', duration: '1/2' },
+    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: expr }],
+  });
+  assert.equal(validateAndCanonicalizeScore(wrap('.5 * 200')).ok, false, 'Leading dot .5 must be rejected');
+  assert.equal(validateAndCanonicalizeScore(wrap('5. * 20')).ok, false, 'Trailing dot 5. must be rejected');
+  assert.equal(validateAndCanonicalizeScore(wrap('base.f * (3/2) # fifth')).ok, true, '# line comment must be accepted');
+  assert.equal(validateAndCanonicalizeScore(wrap('~-3 + 223')).ok, true, '~-3 approximate literal must be accepted');
+  const cube = validateAndCanonicalizeScore(wrap('(-8)^(1/3) + 222'));
+  assert.equal(cube.ok, true, '(-8)^(1/3) odd root must be accepted');
+  if (cube.ok) assert.equal(cube.stats.minHz, 220);
+  const prec = validateAndCanonicalizeScore(wrap('-2^2 + 104'));
+  assert.equal(prec.ok, true, '-2^2 + 104 must parse');
+  if (prec.ok) assert.equal(prec.stats.minHz, 100, '-2^2 + 104 must equal 100 Hz (not 108)');
+  console.log('  ✓ 15. Worker expression grammar matches client DSL (.5, 5., #, ~-3, odd roots, unary - vs ^)');
+}
+
+// 16. M4 canonical fraction reduction (`1/1` vs `1` produce identical canonical JSON) & M6 hsl/hsla + mix clamping
+{
+  const a = validateAndCanonicalizeScore(JSON.stringify({
+    baseNote: { frequency: '263', startTime: '0', duration: '1' },
+    notes: [{ id: 1, startTime: 'base.t', duration: '1', frequency: 'base.f * (3/2)', color: 'hsla(120, 100%, 50%, 0.5)' }],
+    instrumentRule: 'start-time-v1',
+    anchors: { landOnNoteId: 1, resolvesToBase: true },
+    mix: { preset: 'hall', reverbWet: 0.4, masterCeilingDb: 99, bogus: '<script>' },
+  }));
+  const b = validateAndCanonicalizeScore(JSON.stringify({
+    baseNote: { frequency: '263', startTime: '0', duration: '1/1' },
+    notes: [{ id: 1, startTime: 'base.t', duration: '(2/2)', frequency: 'base.f * (6/4)', color: 'rgba(0, 255, 0, 0.5)' }],
+    instrumentRule: 'start-time-v1',
+    anchors: { landOnNoteId: 1, resolvesToBase: true },
+    mix: { preset: 'hall', reverbWet: 0.4, masterCeilingDb: -0.1 },
+  }));
+  assert.equal(a.ok && b.ok, true);
+  if (a.ok && b.ok) {
+    assert.equal(a.canonicalJson, b.canonicalJson, 'Equivalent ratios & hsla/rgba colors must canonicalize identically');
+    const parsed = JSON.parse(a.canonicalJson) as { mix: { masterCeilingDb: number; bogus?: unknown }; anchors: { landOnNoteId: number } };
+    assert.equal(parsed.mix.masterCeilingDb, -0.1);
+    assert.equal(parsed.mix.bogus, undefined);
+    assert.equal(parsed.anchors.landOnNoteId, 1);
+  }
+  console.log('  ✓ 16. canonical reduction (1/1 === 1), hsla normalization, and whitelisted clamped anchors/mix verified');
+}
+
+// 17. H3 atomic rate-limit SQL, M1 OAuth state cookie binding, M3 bad query params + 6000-deep JSON with CORS, half-configured Turnstile
+{
+  const executedSql: string[] = [];
+  const boundArgs: unknown[][] = [];
+  const fakeDb: WorkerEnv['DB'] = {
+    prepare: (sql: string) => {
+      executedSql.push(sql);
+      const stmt: ReturnType<WorkerEnv['DB']['prepare']> = {
+        bind: (...args: unknown[]) => { boundArgs.push(args); return stmt; },
+        first: async <T,>() => {
+          if (sql.includes('FROM sessions')) return { id: 'u1', handle: 'mod', display_name: 'Mod', role: 'user', suspended: 0, csrf_token: 'csrf-token-1234567890' } as unknown as T;
+          if (sql.includes('RETURNING count')) return { count: 1 } as unknown as T;
+          if (sql.includes('COUNT(*)')) return { total: 0 } as unknown as T;
+          return null;
+        },
+        all: async <T,>() => ({ results: [] as T[] }),
+        run: async () => ({ success: true }),
+      };
+      return stmt;
+    },
+  };
+  const env: WorkerEnv = {
+    DB: fakeDb,
+    ALLOWED_ORIGIN: 'https://rmt.world',
+    PUBLIC_APP_URL: 'https://rmt.world',
+    MAX_UPLOADS_PER_HOUR: '10',
+    TRUST_APPROVAL_THRESHOLD: '3',
+    GITHUB_CLIENT_ID: 'cid',
+    GITHUB_CLIENT_SECRET: 'csec',
+  };
+
+  // M1: /auth/github sets __Host- state cookie; callback without matching cookie fails with 400
+  const startResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/auth/github'), env);
+  assert.equal(startResp.status, 302);
+  const setCookie = startResp.headers.get('Set-Cookie') || '';
+  assert.ok(setCookie.startsWith('__Host-rmt_hub_oauth_state='), `Expected __Host- state cookie, got ${setCookie}`);
+  const cbNoCookie = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/auth/callback/github?code=abc&state=' + 'a'.repeat(48)), env);
+  assert.equal(cbNoCookie.status, 400);
+
+  // H3: single atomic INSERT ... ON CONFLICT DO UPDATE ... RETURNING count
+  assert.ok(executedSql.some((s) => /INSERT INTO rate_limits[\s\S]*ON CONFLICT\(bucket_key\) DO UPDATE[\s\S]*RETURNING count/i.test(s)), 'Expected atomic rate-limit upsert');
+
+  // M3: non-integer / infinite limit & offset clamped to safe integers
+  const listResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules?limit=1.5&offset=Infinity', { headers: { Origin: 'https://rmt.world' } }), env);
+  assert.equal(listResp.status, 200);
+  assert.equal(listResp.headers.get('Access-Control-Allow-Origin'), 'https://rmt.world');
+  const limitBind = boundArgs.find((a) => a.length === 2 && a[0] === 1 && a[1] === 0);
+  assert.ok(limitBind, 'Expected limit=1.5, offset=Infinity to clamp to (1, 0)');
+
+  // M3: 6000-deep JSON payload rejected cleanly with 400 + CORS headers (no stack overflow)
+  const deepBody = '{"score":' + '['.repeat(6000) + ']'.repeat(6000) + '}';
+  const deepResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: 'rmt_hub_session=' + 'b'.repeat(64),
+      'X-CSRF-Token': 'csrf-token-1234567890',
+      'Content-Type': 'application/json',
+    },
+    body: deepBody,
+  }), env);
+  assert.equal(deepResp.status, 400);
+  assert.equal(deepResp.headers.get('Access-Control-Allow-Origin'), 'https://rmt.world');
+
+  // OPTIONS advertises Access-Control-Max-Age
+  const optResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules', { method: 'OPTIONS', headers: { Origin: 'https://rmt.world' } }), env);
+  assert.equal(optResp.status, 204);
+  assert.equal(optResp.headers.get('Access-Control-Max-Age'), '86400');
+
+  // Half-configured Turnstile returns 503 on /health
+  const halfHealth = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), { ...env, TURNSTILE_SECRET: 'dummy-test-value', TURNSTILE_SITE_KEY: '' });
+  assert.equal(halfHealth.status, 503);
+  console.log('  ✓ 17. H3 atomic rate-limit, M1 OAuth cookie binding, M3 clamping/deep-JSON CORS, Max-Age, and Turnstile half-config verified');
 }
 
 console.log('\nAll community hub security tests passed.');

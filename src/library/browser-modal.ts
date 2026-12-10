@@ -361,7 +361,19 @@ function openReportDialog(cm: HubModuleSummary): void {
       </div>
     </section>
   `;
-  const close = () => overlay.remove();
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    overlay.remove();
+  };
+  const onKey = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape' || !overlay.isConnected) return;
+    const modals = document.querySelectorAll<HTMLElement>('.rmt-modal-backdrop.open');
+    if (modals.length > 0 && modals[modals.length - 1] !== overlay) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    close();
+  };
+  document.addEventListener('keydown', onKey, true);
   overlay.addEventListener('click', (ev) => {
     if (ev.target === overlay || (ev.target as HTMLElement).closest('[data-close]')) close();
   });
@@ -391,11 +403,11 @@ function renderModQueueHtml(): string {
       <div class="rmt-mod-row">
         <div class="rmt-mod-meta">
           <strong>${escapeHtml(item.title)}</strong>
-          <code>${escapeHtml(item.slug)} · ${escapeHtml(item.kind)} · ${escapeHtml(item.license)} · ${item.note_count} notes · by @${escapeHtml(item.author_handle)}</code>
+          <code>${escapeHtml(item.slug)} · ${escapeHtml(item.kind)} · ${escapeHtml(item.license)} · ${Number(item.note_count) || 0} notes · by @${escapeHtml(item.author_handle)}</code>
           ${item.description ? `<div>${escapeHtml(item.description)}</div>` : ''}
         </div>
         <div class="rmt-mod-actions">
-          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-preview="${escapeHtml(item.slug)}" data-mod-ver="${item.latest_version}">Preview Sandbox</button>
+          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-preview="${escapeHtml(item.slug)}" data-mod-ver="${Number(item.latest_version) || 1}">Preview Sandbox</button>
           <button type="button" class="rmt-btn-accent rmt-btn-xs" data-mod-dec="approve" data-mod-id="${escapeHtml(item.id)}">Approve</button>
           <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-dec="unlist" data-mod-id="${escapeHtml(item.id)}">Unlist</button>
           <button type="button" class="rmt-btn-danger rmt-btn-xs" data-mod-dec="remove" data-mod-id="${escapeHtml(item.id)}">Remove</button>
@@ -414,7 +426,7 @@ function renderModQueueHtml(): string {
           ${rep.details ? `<div>${escapeHtml(rep.details)}</div>` : ''}
         </div>
         <div class="rmt-mod-actions">
-          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-preview="${escapeHtml(rep.module_slug)}" data-mod-ver="${rep.module_version}">Preview Sandbox</button>
+          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-preview="${escapeHtml(rep.module_slug)}" data-mod-ver="${Number(rep.module_version) || 1}">Preview Sandbox</button>
           <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-dismiss="${escapeHtml(rep.id)}">Dismiss Report</button>
           <button type="button" class="rmt-btn-danger rmt-btn-xs" data-mod-dec="remove" data-mod-id="${escapeHtml(rep.module_id)}">Remove Module</button>
           <button type="button" class="rmt-btn-danger rmt-btn-xs" data-mod-dec="ban_hash" data-mod-id="${escapeHtml(rep.module_id)}">Ban SHA-256</button>
@@ -563,7 +575,7 @@ function buildCards(tabOverride?: BrowserTab): UnifiedCard[] {
         pinId: `pin:hub:${cm.slug}@v${cm.latestVersion}`,
         kind: 'community',
         title: cm.title,
-        subtitle: `by @${cm.authorHandle} · ${cm.noteCount} notes · ★${cm.starsCount}`,
+        subtitle: `by @${cm.authorHandle} · ${Number(cm.noteCount) || 0} notes · ★${Number(cm.starsCount) || 0}`,
         badge: cm.license.replace('-1.0', '').replace('-4.0', ''),
         accent: 'rgba(56,189,248,0.85)',
         searchText: `${cm.title} ${cm.description} ${cm.authorHandle} ${cm.tags.join(' ')}`.toLowerCase(),
@@ -576,23 +588,30 @@ function buildCards(tabOverride?: BrowserTab): UnifiedCard[] {
   return cards;
 }
 
+function normalizeSearchDash(raw: string): string {
+  return raw.toLowerCase().replace(/\s*[–—−-]\s*/g, '-');
+}
+
 function filterAndSort(cards: UnifiedCard[]): UnifiedCard[] {
-  const q = searchQuery.trim().toLowerCase();
+  const q = normalizeSearchDash(searchQuery.trim());
   const rangeMatch = q.match(/^(\d+(?:\.\d+)?)\s*(?:\.\.|-)\s*(\d+(?:\.\d+)?)c?$/);
   const approxCentsMatch = !rangeMatch ? q.match(/^~?(\d+(?:\.\d+)?)c$/) : null;
   const terms = (!rangeMatch && !approxCentsMatch && q) ? q.split(/\s+/).filter(Boolean) : [];
 
   const filtered = cards.filter((c) => {
-    if (rangeMatch && c.cents != null) {
+    if (rangeMatch) {
+      if (c.cents == null) return false;
       const lo = Number(rangeMatch[1]);
       const hi = Number(rangeMatch[2]);
       if (c.cents < Math.min(lo, hi) || c.cents > Math.max(lo, hi)) return false;
-    } else if (approxCentsMatch && c.cents != null) {
+    } else if (approxCentsMatch) {
+      if (c.cents == null) return false;
       const target = Number(approxCentsMatch[1]);
       if (Math.abs(c.cents - target) > 18) return false;
     } else if (terms.length > 0) {
+      const hay = normalizeSearchDash(c.searchText);
       for (const t of terms) {
-        if (!c.searchText.includes(t)) return false;
+        if (!hay.includes(t)) return false;
       }
     }
     if (activeTab === 'intervals') {
@@ -1091,7 +1110,7 @@ function renderFooter(): void {
     <div class="rmt-lib-foot-actions">
       <button type="button" class="rmt-btn-sec" data-foot="play">${playing ? '■ Stop' : '▶ Audition'}</button>
       <button type="button" class="rmt-btn-sec" data-foot="pin">${pinned ? 'Unpin' : '📌 Pin to Bar'}</button>
-      ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="star">${starredSlugs.has(card.community.slug) ? '★' : '☆'} ${card.community.starsCount}</button>` : ''}
+      ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="star">${starredSlugs.has(card.community.slug) ? '★' : '☆'} ${Number(card.community.starsCount) || 0}</button>` : ''}
       ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="copy-link">Copy Link</button>` : ''}
       ${card.community ? `<button type="button" class="rmt-btn-danger" data-foot="report">Report</button>` : ''}
       ${canOpenFull ? `<button type="button" class="rmt-btn-sec" data-foot="open">${card.kind === 'community' ? 'Preview Sandbox' : 'Open Piece'}</button>` : ''}
@@ -1653,6 +1672,7 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('pointerup', onUp, true);
       window.removeEventListener('pointercancel', onCancel, true);
+      el.removeEventListener('lostpointercapture', onCancel);
       window.removeEventListener('keydown', onKey, true);
       try { if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId); } catch {}
       el.classList.remove('dragging');
@@ -1691,6 +1711,10 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
 
     const onMove = (mv: PointerEvent) => {
       if (finished || mv.pointerId !== pointerId) return;
+      if (mv.pointerType === 'mouse' && mv.buttons === 0) {
+        onCancel(mv);
+        return;
+      }
       const dx = mv.clientX - sx;
       const dy = mv.clientY - sy;
       if (!dragging) {
@@ -1837,12 +1861,13 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
     window.addEventListener('pointermove', onMove, true);
     window.addEventListener('pointerup', onUp, true);
     window.addEventListener('pointercancel', onCancel, true);
+    el.addEventListener('lostpointercapture', onCancel);
     window.addEventListener('keydown', onKey, true);
   });
 }
 
 function searchFullLibraryForInline(rawQuery: string, limit = 24): { total: number; items: UnifiedCard[] } {
-  const q = rawQuery.trim().toLowerCase();
+  const q = normalizeSearchDash(rawQuery.trim());
   if (!q) return { total: 0, items: [] };
   const rangeMatch = q.match(/^(\d+(?:\.\d+)?)\s*(?:\.\.|-)\s*(\d+(?:\.\d+)?)c?$/);
   const approxCentsMatch = !rangeMatch ? q.match(/^~?(\d+(?:\.\d+)?)c$/) : null;
@@ -1858,7 +1883,8 @@ function searchFullLibraryForInline(rawQuery: string, limit = 24): { total: numb
     if (approxCentsMatch) {
       return c.cents != null && Math.abs(c.cents - Number(approxCentsMatch[1])) <= 18;
     }
-    return terms.every((t) => c.searchText.includes(t));
+    const hay = normalizeSearchDash(c.searchText);
+    return terms.every((t) => hay.includes(t));
   });
   if (!rangeMatch && !approxCentsMatch) {
     const rank = (c: UnifiedCard): number => {
@@ -1978,6 +2004,8 @@ export function initLibraryBrowserAndPins(): void {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isOpen) {
+      // Yield to any dialog modal (report, publish, mixer, export, MIDI wizard) stacked above the Library.
+      if (document.querySelector('.rmt-modal-backdrop.open')) return;
       e.preventDefault();
       e.stopPropagation();
       closeLibraryBrowser();

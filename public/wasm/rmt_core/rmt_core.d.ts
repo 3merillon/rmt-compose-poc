@@ -390,8 +390,6 @@ export interface InitOutput {
     readonly hasDependencyCycleFlat: (a: number, b: number) => number;
     readonly canonicalizeV2Expression: (a: number, b: number, c: number) => [number, number, number, number];
     readonly verifyV2Bytecode: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly encodeRmtbText: (a: number, b: number) => [number, number];
-    readonly decodeRmtbText: (a: number, b: number) => [number, number, number, number];
     readonly __wbg_dependencygraph_free: (a: number, b: number) => void;
     readonly dependencygraph_new: () => number;
     readonly dependencygraph_noteCount: (a: number) => number;
@@ -409,6 +407,8 @@ export interface InitOutput {
     readonly dependencygraph_hasDependencyPath: (a: number, b: number, c: number) => number;
     readonly dependencygraph_getStats: (a: number) => any;
     readonly dependencygraph_syncFromJs: (a: number, b: any) => [number, number];
+    readonly encodeRmtbText: (a: number, b: number) => [number, number];
+    readonly decodeRmtbText: (a: number, b: number) => [number, number, number, number];
     readonly version: () => [number, number];
     readonly init: () => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

@@ -1,11 +1,11 @@
 ---
 title: Keyboard Shortcuts
-description: Every key and modifier RMT Compose responds to — the undo/redo chords, four scoped Escapes, and the Shift and long-press gestures.
+description: Every key and modifier RMT Compose v3 responds to — global shortcuts (undo/redo, Library Browser, Studio Mixer, Command Palette), layered Escape handling, and Shift/long-press gestures.
 ---
 
 # Keyboard Shortcuts
 
-RMT Compose is pointer-first. The only global keyboard shortcuts are **undo and redo**. Everything else on this page is either scoped to one panel, or is a modifier that changes what a click does.
+RMT Compose is pointer-first, with a small set of global shortcuts for history and v3 studio panels. Everything else is either scoped to one panel or acts as a pointer modifier.
 
 ## Global shortcuts
 
@@ -14,20 +14,25 @@ RMT Compose is pointer-first. The only global keyboard shortcuts are **undo and 
 | `Ctrl + Z` / `Cmd + Z` | Undo |
 | `Ctrl + Y` / `Cmd + Y` | Redo |
 | `Ctrl + Shift + Z` / `Cmd + Shift + Z` | Redo |
+| `L` | Toggle the **Library Browser** |
+| `M` | Toggle the **Studio Mixer & Bounce** window |
+| `Ctrl + K` / `Cmd + K` | Open the **Transforms & Command Palette** |
 
-All of them are ignored while focus is on an input (including a slider), a textarea, or editable content — so typing an expression into the note widget never triggers them.
+All of them are ignored while focus is on an input (including a slider), a textarea, a select element, or editable content — so typing an expression into the note widget never triggers them.
 
-The module bar's toolbar carries the same pair as buttons (`Undo (Ctrl+Z)` / `Redo (Ctrl+Y)`), as does the "+" menu. All of them drive one shared history.
+The module bar's toolbar carries **Undo (`Ctrl+Z`)** / **Redo (`Ctrl+Y`)** buttons, as does the "+" menu. All of them drive one shared history.
 
 ## Escape
 
-`Escape` is not global. It does something only when the thing it closes is in front of you:
+`Escape` closes whichever floating layer is currently on top without dismissing panels underneath:
 
-| Where | What Escape does |
+| Topmost layer | What Escape does |
 |---|---|
+| An active **dialog modal** (Studio Mixer, Publish to Community, Report module, MIDI import wizard, Export bridge, or confirmation) | Closes or cancels only that topmost dialog, leaving the Library Browser open behind it if present. |
+| **Library Browser** (with no modal stacked above it) | Closes the Library Browser drawer. |
 | Focus inside the **Settings panel** | Closes the panel from a panel button. In a text, number or select field it blurs the field. Use the panel’s **×** to close it after focus leaves the panel. |
 | Focus inside the **group widget** | Clears the multi-note selection. The same as its **×** (*Clear selection*). |
-| A shared confirmation, such as group **Delete all**, is open | Cancels it. **Cancel** initially has focus. In a note-widget dialog such as **Clean Slate**, click **Cancel**. |
+| Active **anchor pick** or **module tile drag** | Cancels picking or dragging cleanly without mutating the score. |
 | Focus in the **module-bar search field** | Closes the search field. |
 
 There is no global "Escape to deselect". To clear a selection, click empty canvas or use the group widget's **×**.

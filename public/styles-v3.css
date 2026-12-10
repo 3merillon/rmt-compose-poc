@@ -385,11 +385,12 @@ html.rmt-resizing *::after {
   color: var(--v3-muted);
 }
 .rmt-pin-unpin {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   background: transparent;
   border: none;
   border-radius: 0;
@@ -403,6 +404,11 @@ html.rmt-resizing *::after {
   cursor: pointer;
   transform-origin: 50% 50%;
   transition: transform 0.15s ease, text-shadow 0.15s ease;
+}
+.rmt-pin-unpin::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
 }
 .rmt-pin-unpin:hover {
   transform: scale(1.25);
@@ -1122,6 +1128,7 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
 .rmt-dock-item.active { background: rgba(255, 168, 0, 0.22); border-color: var(--v3-accent); color: var(--v3-accent); }
 @media (max-width: 820px), (pointer: coarse) {
   .rmt-mobile-dock { display: flex; }
+  .rmt-lanes-drawer { bottom: calc(54px + env(safe-area-inset-bottom, 0px)); padding-bottom: 0; }
 }
 
 /* ---- Expression & Tempo Lanes Bottom Drawer ---- */
@@ -1157,6 +1164,7 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
 /* ---- Studio Mixer Channel Strips (Phase 4) ---- */
 .rmt-mixer-strips {
   display: flex;
+  flex-shrink: 0;
   gap: 10px;
   overflow-x: auto;
   padding-bottom: 6px;

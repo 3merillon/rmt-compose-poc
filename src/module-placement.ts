@@ -73,6 +73,7 @@ export interface ModulePlacementAnalysis {
   finalRootNoteId: number | null;
   noteCount: number;
   nonLinearTiming: boolean;
+  timeShiftInvariant?: boolean;
   silhouettes: NoteSilhouette[];
 }
 
@@ -346,9 +347,9 @@ function summarizeProbe(entries: Map<number, ProbeEntry>, anchors: ModuleAnchors
       }
     }
   }
-  const endPitchRatio = anchors?.resolvesToBase === true
-    ? (ONE as ExactValue)
-    : (finalRoot?.freq ?? (ONE as ExactValue));
+  // Always honor the actual evaluated final root pitch so open progressions and
+  // pure-chain comma-drifting phrases land on the exact target pitch (M8).
+  const endPitchRatio = finalRoot?.freq ?? (ONE as ExactValue);
 
   return {
     minT,
@@ -368,16 +369,24 @@ export async function analyzeModulePlacement(
   }
   const anchors = parseAnchors(moduleData.anchors);
   const recvDurText = X.toText(receivingBaseDur) || '1';
-  const [p1, p2, p3, pRecv] = await Promise.all([
+  const [p1, p2, p3, pRecv, pShift] = await Promise.all([
     evaluateWithBase(moduleData, '0', '1', '1'),
     evaluateWithBase(moduleData, '0', '2', '1'),
     evaluateWithBase(moduleData, '0', '3', '1'),
     evaluateWithBase(moduleData, '0', recvDurText, '1'),
+    evaluateWithBase(moduleData, '10', '1', '1'),
   ]);
   const s1 = summarizeProbe(p1.entries, anchors);
   const s2 = summarizeProbe(p2.entries, anchors);
   const s3 = summarizeProbe(p3.entries, anchors);
   const sR = summarizeProbe(pRecv.entries, anchors);
+  const sShift = summarizeProbe(pShift.entries, anchors);
+  const shiftTen = new Fraction(10);
+  const timeShiftInvariant = p1.entries.size === 0 || (
+    X.equals(X.sub(sShift.minT, s1.minT), shiftTen) &&
+    X.equals(X.sub(sShift.maxEnd, s1.maxEnd), shiftTen) &&
+    X.equals(X.sub(sShift.finalAnchorT, s1.finalAnchorT), shiftTen)
+  );
 
   const minTR = linearTimeFromProbes(s1.minT, s2.minT, s3.minT, sR.minT);
   const maxEndR = linearTimeFromProbes(s1.maxEnd, s2.maxEnd, s3.maxEnd, sR.maxEnd);
@@ -423,6 +432,7 @@ export async function analyzeModulePlacement(
     spanVal: spanRecv,
     finalAnchorVal: faRecv,
     finalAnchorOffsetVal: faoRecv,
+    timeShiftInvariant,
     endPitchRatio: s1.endPitchRatio,
     finalRootNoteId: sR.finalRootNoteId,
     noteCount: pRecv.entries.size,
@@ -650,15 +660,49 @@ export async function planModulePlacement(
 
   const analysis = await analyzeModulePlacement(moduleData, baseDurVal);
   const backward = isBackwardDropMode(mode);
+  if (backward && analysis.timeShiftInvariant === false) {
+    return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot place backward: module start times are not anchored relative to base.t.');
+  }
 
   const prevInfo = console.info;
+  const prevErr = console.error;
+  const evalErrs: string[] = [];
   console.info = () => {};
+  console.error = (...args: unknown[]) => evalErrs.push(args.map(String).join(' '));
   let importedModule: Module;
   try {
     importedModule = await Module.loadFromJSON(moduleData);
     importedModule.evaluateModule();
+  } catch (e) {
+    return emptyFailure(mode, pitchAnchor, targetNoteId, `Invalid module: ${e instanceof Error ? e.message : String(e)}`);
   } finally {
     console.info = prevInfo;
+    console.error = prevErr;
+  }
+  if (evalErrs.some((m) => /cycle/i.test(m))) {
+    return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot place module: dependency cycle detected.');
+  }
+  // Reject dangling references to note IDs absent from the incoming module so they never bind onto unrelated host notes.
+  let missingRefId: number | null = null;
+  for (const key of Object.keys(importedModule.notes)) {
+    const nid = Number(key);
+    if (nid === 0) continue;
+    const note = importedModule.notes[nid];
+    for (const vName of ['startTime', 'duration', 'frequency', 'amplitude', 'attack', 'release'] as const) {
+      const src = note?.getExpressionSource(vName);
+      if (!src) continue;
+      rewriteNoteReferences(src, (refId) => {
+        if (refId !== 0 && !importedModule.notes[refId] && missingRefId === null) {
+          missingRefId = refId;
+        }
+        return refId;
+      });
+      if (missingRefId !== null) break;
+    }
+    if (missingRefId !== null) break;
+  }
+  if (missingRefId !== null) {
+    return emptyFailure(mode, pitchAnchor, targetNoteId, `Cannot place module: references unknown note id [${missingRefId}].`);
   }
 
   let requiredLeadExpr = '0';

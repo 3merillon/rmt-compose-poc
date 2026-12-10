@@ -119,9 +119,46 @@ export function colonRatioForChord(shape: ChordShapeDef, tuning: TuningProfile =
   return reduced.length <= 24 ? reduced : `${pairs.length} notes`;
 }
 
+const PYTH_FROM_SEMI: readonly RatioPair[] = [
+  [1, 1],
+  [256, 243],
+  [9, 8],
+  [32, 27],
+  [81, 64],
+  [4, 3],
+  [729, 512],
+  [3, 2],
+  [128, 81],
+  [27, 16],
+  [16, 9],
+  [243, 128],
+];
+
+function semiToPythPair(semi: number): RatioPair {
+  const oct = Math.floor(semi / 12);
+  const pc = ((semi % 12) + 12) % 12;
+  const r = shiftOctR(mkR(PYTH_FROM_SEMI[pc][0], PYTH_FROM_SEMI[pc][1]), oct);
+  return [Number(r.n), Number(r.d)];
+}
+
+/** Replace wolf 5-limit fifths/fourths (40/27, 27/20) with pure 3/2 or 4/3 when chaining adjacent roots without an explicit `step.pure`. */
+function inferPureChainStep(anchoredStep: BigRatio): BigRatio {
+  let octShift = 0;
+  let folded = anchoredStep;
+  while (ratioToNumber(folded) >= 2) { folded = shiftOctR(folded, -1); octShift++; }
+  while (ratioToNumber(folded) < 1) { folded = shiftOctR(folded, 1); octShift--; }
+  if (folded.n === 40n && folded.d === 27n) return shiftOctR(mkR(3, 2), octShift);
+  if (folded.n === 27n && folded.d === 20n) return shiftOctR(mkR(4, 3), octShift);
+  if (folded.n === 64n && folded.d === 45n) return anchoredStep;
+  return anchoredStep;
+}
+
 function pickChordRatios(shape: ChordShapeDef, tuning: TuningProfile): readonly RatioPair[] {
   if (tuning === 'ji-7' && shape.ji7) return shape.ji7;
-  if (tuning === 'pyth-3' && shape.pyth3) return shape.pyth3;
+  if (tuning === 'pyth-3') {
+    if (shape.pyth3) return shape.pyth3;
+    if (shape.tet12) return shape.tet12.map(semiToPythPair);
+  }
   return shape.ji5;
 }
 
@@ -169,9 +206,13 @@ export function compileChordScore(shape: ChordShapeDef, params: CompileHarmonyPa
     const id = i + 1;
     let freq: string;
     if (useTet) {
-      freq = radicalExpr(2, shape.tet12![i] + octs[i] * 12, 12, i === 0 ? 'base' : '[1]');
+      const rootSemi = shape.tet12![0] + octs[0] * 12;
+      const targetSemi = shape.tet12![i] + octs[i] * 12;
+      freq = radicalExpr(2, i === 0 ? rootSemi : targetSemi - rootSemi, 12, i === 0 ? 'base' : '[1]');
     } else if (useBp) {
-      freq = radicalExpr(3, shape.bp13![i] + octs[i] * 13, 13, i === 0 ? 'base' : '[1]');
+      const rootStep = shape.bp13![0] + octs[0] * 13;
+      const targetStep = shape.bp13![i] + octs[i] * 13;
+      freq = radicalExpr(3, i === 0 ? rootStep : targetStep - rootStep, 13, i === 0 ? 'base' : '[1]');
     } else {
       const pair = pickChordRatios(shape, tuning)[i];
       const baseR = shiftOctR(mkR(pair[0], pair[1]), octs[i]);
@@ -202,7 +243,7 @@ export function compileChordScore(shape: ChordShapeDef, params: CompileHarmonyPa
       },
     },
     ratioLabel: colonRatioForChord(shape, useTet ? 'tet-12' : tuning),
-    isMicrotonalFallback: tuning === 'tet-12' && !useTet && !useBp,
+    isMicrotonalFallback: (tuning === 'tet-12' && !useTet && !useBp) || (tuning === 'pyth-3' && !shape.pyth3 && !shape.tet12),
   };
 }
 
@@ -251,9 +292,10 @@ export function compileProgressionScore(
     let currentRootLog2: number;
     let absRatio = prevAbsRatio;
 
-    if (useTet) {
+    // Always keep the root chain on the 12-TET lattice when tuning === 'tet-12' so microtonal chord
+    // substitutions never corrupt tonic return or desync prevAbsSemi (M7).
+    if (tuning === 'tet-12') {
       const degSemi = DEGREES[step.d].semitones;
-      const targetLog2 = degSemi / 12;
       // Fold root octave near tonic [0, 1) (keeps root-position I on 0 = base).
       const oct = degSemi === 0 ? 0 : (degSemi >= 9 ? -1 : 0);
       const foldedSemi = degSemi + oct * 12;
@@ -261,7 +303,6 @@ export function compileProgressionScore(
       rootFreqExpr = radicalExpr(2, deltaSemi, 12, prevRootRef);
       prevAbsSemi = foldedSemi;
       currentRootLog2 = foldedSemi / 12;
-      void targetLog2;
       rootChainLabels.push(degSemi === 0 ? '1/1' : `2^(${degSemi}/12)`);
     } else {
       let stepRatio: BigRatio;
@@ -270,8 +311,20 @@ export function compileProgressionScore(
         // Keep opening tonic at 1/1; fold high opening degrees cleanly.
         if (ratioToNumber(absRatio) >= 1.68) absRatio = shiftOctR(absRatio, -1);
         stepRatio = absRatio;
-      } else if (commaMode === 'pure-chain' && step.pure) {
-        stepRatio = mkR(step.pure[0], step.pure[1]);
+      } else if (commaMode === 'pure-chain') {
+        if (step.pure) {
+          stepRatio = mkR(step.pure[0], step.pure[1]);
+        } else {
+          let targetAnchored = pickDegreeRatio(step.d, tuning);
+          if (step.d !== '1' && ratioToNumber(targetAnchored) >= 1.68) {
+            targetAnchored = shiftOctR(targetAnchored, -1);
+          }
+          const prevAnchored = pickDegreeRatio(prog.steps[idx - 1].d, tuning);
+          const prevFolded = (prog.steps[idx - 1].d !== '1' && ratioToNumber(prevAnchored) >= 1.68)
+            ? shiftOctR(prevAnchored, -1)
+            : prevAnchored;
+          stepRatio = inferPureChainStep(divR(targetAnchored, prevFolded));
+        }
         absRatio = mulR(prevAbsRatio, stepRatio);
         // Keep bass line inside a comfortable ~1.1-octave window around tonic.
         while (ratioToNumber(absRatio) > 1.62) {
@@ -309,7 +362,7 @@ export function compileProgressionScore(
       if (t === 0) {
         freq = rootFreqExpr;
       } else if (useTet) {
-        const baseSemi = shape.tet12![t];
+        const baseSemi = shape.tet12![t] - shape.tet12![0];
         let oct = 0;
         if (voicing === 'voice-led') {
           oct = nearestOctaveShift(currentRootLog2 + baseSemi / 12, prevUpperCenterLog2);

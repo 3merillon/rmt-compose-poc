@@ -207,7 +207,12 @@ export function openMidiImportWizard(): void {
     overlay.querySelector('[data-play="stop"]')?.addEventListener('click', () => stopAudition());
     overlay.querySelector('[data-open-ws]')?.addEventListener('click', async () => {
       if (!result) return;
-      await getPlayerBridge()?.loadScoreObject(result.score, filename || 'MIDI Import');
+      const bridge = getPlayerBridge();
+      const existingCount = Object.keys(bridge?.getModule()?.notes ?? {}).filter((k) => k !== '0').length;
+      if (existingCount > 0 && !window.confirm(`Replace your current workspace (${existingCount} notes) with "${filename || 'MIDI Import'}"?`)) {
+        return;
+      }
+      await bridge?.loadScoreObject(result.score, filename || 'MIDI Import');
       close();
     });
     overlay.querySelector('[data-save-lib]')?.addEventListener('click', async () => {
@@ -227,6 +232,16 @@ export function openMidiImportWizard(): void {
   };
 
   overlay.addEventListener('click', (e) => { if (e.target === overlay || (e.target as HTMLElement).closest('[data-close]')) close(); });
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || !overlay.isConnected) return;
+    const modals = document.querySelectorAll<HTMLElement>('.rmt-modal-backdrop.open');
+    if (modals.length > 0 && modals[modals.length - 1] !== overlay) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    document.removeEventListener('keydown', onKey, true);
+    close();
+  };
+  document.addEventListener('keydown', onKey, true);
   render();
 }
 

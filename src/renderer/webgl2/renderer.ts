@@ -2262,6 +2262,14 @@ export class RendererAdapter {
   _resizeCanvasToDisplaySize(knownRect?: DOMRect) {
     if (!this.canvas) return;
     const rect = knownRect || this._cachedCanvasRect || this.canvas.getBoundingClientRect();
+    const liveDpr = (typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio
+      : 1;
+    if (liveDpr !== this.devicePixelRatio) {
+      this.devicePixelRatio = liveDpr;
+      this._viewEpoch = (this._viewEpoch || 0) + 1;
+      this.needsRedraw = true;
+    }
     const dpr = this.devicePixelRatio || 1;
     const w = Math.max(1, Math.floor(rect.width  * dpr));
     const h = Math.max(1, Math.floor(rect.height * dpr));

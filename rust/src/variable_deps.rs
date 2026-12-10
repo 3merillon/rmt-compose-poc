@@ -82,6 +82,22 @@ pub fn expression_refs(bytecode: &[u8]) -> Vec<VarRef> {
                 pc += 3;
             }
 
+            Some(Op::LoadRefWide) => {
+                if pc + 5 > len {
+                    return refs;
+                }
+                let note_id = u32::from_be_bytes([
+                    bytecode[pc],
+                    bytecode[pc + 1],
+                    bytecode[pc + 2],
+                    bytecode[pc + 3],
+                ]);
+                if let Some(var) = Var::from_byte(bytecode[pc + 4]) {
+                    add(pack(note_id, var));
+                }
+                pc += 5;
+            }
+
             Some(Op::LoadBase) => {
                 if pc + 1 > len {
                     return refs;

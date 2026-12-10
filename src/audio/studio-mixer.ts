@@ -626,11 +626,20 @@ export function initStudioAudioAndMixer(): void {
 
   eventBus.on('mixer:toggle', (opts) => toggleStudioMixer(opts?.open));
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modalEl) {
+      const modals = document.querySelectorAll<HTMLElement>('.rmt-modal-backdrop.open');
+      if (modals.length === 0 || modals[modals.length - 1] === modalEl) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toggleStudioMixer(false);
+        return;
+      }
+    }
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) return;
     if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       toggleStudioMixer();
     }
-  });
+  }, true);
 }

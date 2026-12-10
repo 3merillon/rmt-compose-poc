@@ -530,7 +530,7 @@ document.addEventListener('DOMContentLoaded', async function() {
                 console.warn('Wake Lock API not available in this browser.');
             }
         } catch (err) {
-            console.error('Could not obtain wake lock:', err);
+            console.debug('Could not obtain wake lock:', err);
         }
     }
   
@@ -543,13 +543,16 @@ document.addEventListener('DOMContentLoaded', async function() {
                 wakeLock = null;
             }
             // Persist current module snapshot when tab becomes hidden to ensure reliability
-            // (written now, not after a frame: a hidden tab may be discarded)
-            try {
-              const text = liveModuleText();
-              if (text != null) saveModuleTextNow(text, 'visibilitychange');
-            } catch (e) {
-              // A silent failure here means the autosave quietly stops
-              console.error('[RMT] Autosave failed (visibilitychange):', e);
+            // (written now, not after a frame: a hidden tab may be discarded).
+            // Never overwrite the user's piece while previewing a community module in the sandbox.
+            if (!sandboxState) {
+              try {
+                const text = liveModuleText();
+                if (text != null) saveModuleTextNow(text, 'visibilitychange');
+              } catch (e) {
+                // A silent failure here means the autosave quietly stops
+                console.error('[RMT] Autosave failed (visibilitychange):', e);
+              }
             }
         }
     });
@@ -1538,6 +1541,11 @@ if (canvasEl) {
         moduleData: unknown,
         opts: { clientX?: number; clientY?: number; mode?: DropMode; pitchAnchor?: BackwardPitchAnchor; omitFinalRoot?: boolean; label?: string } = {},
     ) {
+        if (sandboxState) {
+            notify('Sandbox preview is read-only — click "Copy to Workspace" to edit.', 'info', 2600);
+            clearActivePreview();
+            return;
+        }
         if (overflowPromptActive) return;
         if (isPlaying) {
             pause();
@@ -4658,6 +4666,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       // Persist latest module snapshot on every history capture. Reuse the shared
       // pre-serialized string when the emitter provided one (Phase 8 dedupe).
       eventBus.on('history:capture', ({ snapshot, snapshotStr }) => {
+        if (sandboxState) return;
         try {
           const s = (typeof snapshotStr === 'string') ? snapshotStr : JSON.stringify(snapshot);
           // Written after the frame that shows the edit (src/store/autosave.js)
@@ -4680,6 +4689,10 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       // snapshot. The caller owns those, so a group move can do them ONCE for the
       // whole batch and land as a single undo entry.
       function commitNoteStartGL(n: Note, newStartSec: number, { followEnd = false } = {}) {
+          if (sandboxState) {
+            notify('Sandbox preview is read-only — click "Copy to Workspace" to edit.', 'info', 2600);
+            return;
+          }
           if (!n || typeof newStartSec !== 'number' || !isFinite(newStartSec)) return;
           const noteId = n.id;
 
@@ -5371,6 +5384,7 @@ function captureSnapshot(label = 'Change', tracked: boolean | number[] = false) 
 // Persist snapshot on page unload to guarantee persistence without tab switching
 try {
   window.addEventListener('beforeunload', () => {
+    if (sandboxState) return;
     try {
       const text = liveModuleText();
       if (text != null) saveModuleTextNow(text, 'beforeunload');
@@ -5469,7 +5483,7 @@ try {
             myModule._historyVersion = version;
           }
         }
-        if (text != null) saveModuleText(text, 'post-restore');
+        if (text != null && !sandboxState) saveModuleText(text, 'post-restore');
       } catch (e) {
         console.error('[RMT] Autosave failed (post-restore):', e);
       }
@@ -5485,7 +5499,9 @@ try {
 } catch {}
 
 // === RMT v3 Runtime Bridge & Read-Only Sandbox Loader ===
+const SANDBOX_BACKUP_KEY = 'rmt:v3:sandboxBackup';
 let sandboxState: SandboxState | null = null;
+let sandboxSourceJson: string | null = null;
 let voiceHidden = new Set<string>();
 let voiceMuted = new Set<string>();
 let voiceSolo = new Set<string>();
@@ -5528,14 +5544,23 @@ async function loadScoreObjectInternal(
   sandbox?: Omit<SandboxState, 'savedWorkspaceJson'>,
 ) {
   try { eventBus.emit('player:requestPause'); } catch {}
-  if (sandbox && !sandboxState) {
-    const prevSnap = moduleSnapshot(myModule);
-    sandboxState = {
-      ...sandbox,
-      savedWorkspaceJson: prevSnap.snapshotStr ?? JSON.stringify(prevSnap.snapshot),
-    };
-  } else if (!sandbox) {
+  if (sandbox) {
+    if (!sandboxState) {
+      const prevSnap = moduleSnapshot(myModule);
+      const savedWorkspaceJson = prevSnap.snapshotStr ?? JSON.stringify(prevSnap.snapshot);
+      // Flush the user's real piece immediately before replacing the live module in memory.
+      try { saveModuleTextNow(savedWorkspaceJson, 'pre-sandbox'); } catch {}
+      try { sessionStorage.setItem(SANDBOX_BACKUP_KEY, savedWorkspaceJson); } catch {}
+      sandboxState = { ...sandbox, savedWorkspaceJson };
+    } else {
+      // Opening a second preview keeps the original workspace backup while refreshing banner metadata.
+      sandboxState = { ...sandbox, savedWorkspaceJson: sandboxState.savedWorkspaceJson };
+    }
+    try { sandboxSourceJson = JSON.stringify(score); } catch { sandboxSourceJson = null; }
+  } else {
     sandboxState = null;
+    sandboxSourceJson = null;
+    try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
   }
   const newModule = await Module.loadFromJSON(score as Parameters<typeof Module.loadFromJSON>[0]);
   if (isRecord(score)) {
@@ -5596,6 +5621,20 @@ registerPlayerBridge({
   },
   commitScoreChange: (label: string, dirtyIds?: number[]) => {
     if (!myModule) return;
+    if (sandboxState) {
+      notify('Sandbox preview is read-only — click "Copy to Workspace" to edit.', 'info', 2600);
+      if (sandboxSourceJson) {
+        const meta: Omit<SandboxState, 'savedWorkspaceJson'> = {
+          slug: sandboxState.slug,
+          version: sandboxState.version,
+          title: sandboxState.title,
+          author: sandboxState.author,
+          license: sandboxState.license,
+        };
+        try { void loadScoreObjectInternal(JSON.parse(sandboxSourceJson), meta.title, meta); } catch {}
+      }
+      return;
+    }
     if (dirtyIds && dirtyIds.length > 0) myModule.markNotesDirtyBatch(dirtyIds);
     else myModule.markNotesDirtyBatch(Object.keys(myModule.notes).map(Number));
     myModule._timingSummary = undefined;
@@ -5648,18 +5687,32 @@ registerPlayerBridge({
   getSandboxState: () => sandboxState,
   exitSandbox: async (keepCopy: boolean) => {
     const prev = sandboxState;
-    sandboxState = null;
     if (!prev) return;
     if (keepCopy) {
-      const snap = moduleSnapshot(myModule);
-      const txt = snap.snapshotStr ?? JSON.stringify(snap.snapshot);
-      saveModuleText(txt, 'sandbox-copy');
+      const ok = typeof window === 'undefined' || window.confirm(`Replace your current workspace piece with a copy of "${prev.title}"? (Undo will remain available during this session.)`);
+      if (!ok) return;
+      const sourceText = sandboxSourceJson ?? (() => {
+        const snap = moduleSnapshot(myModule);
+        return snap.snapshotStr ?? JSON.stringify(snap.snapshot);
+      })();
+      sandboxState = null;
+      sandboxSourceJson = null;
+      try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
+      saveModuleTextNow(sourceText, 'sandbox-copy');
       captureSnapshot(`Copy ${prev.title}`);
       notify(`Copied "${prev.title}" into your workspace`, 'success');
       eventBus.emit('score:mutated', { reason: 'sandbox-copy' });
     } else {
-      await loadScoreObjectInternal(JSON.parse(prev.savedWorkspaceJson), 'Previous workspace');
-      saveModuleText(prev.savedWorkspaceJson, 'sandbox-exit');
+      let savedJson = prev.savedWorkspaceJson;
+      try {
+        const stored = sessionStorage.getItem(SANDBOX_BACKUP_KEY);
+        if (!savedJson && stored) savedJson = stored;
+      } catch {}
+      sandboxState = null;
+      sandboxSourceJson = null;
+      try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
+      await loadScoreObjectInternal(JSON.parse(savedJson), 'Previous workspace');
+      saveModuleTextNow(savedJson, 'sandbox-exit');
     }
   },
   getScaleFactors: () => ({ x: xScaleFactor, y: yScaleFactor }),

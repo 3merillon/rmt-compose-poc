@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
   <meta name="theme-color" content="#15171c">
   <link rel="manifest" href="/manifest.webmanifest">
-  <title>Relative Music Theory — RMT Compose | Free Just Intonation &amp; Microtonal DAW</title>
+  <title>Relative Music Theory — RMT Compose DAW</title>
 
   <!-- SEO Meta Tags -->
-  <meta name="description" content="Compose with Relative Music Theory (RMT) in your browser. Free open-source Just Intonation and microtonal studio featuring exact pitch ratios, 249 intervals, 60 chords, 118 chord progressions, Rust/WASM audio rendering, and WAV, MIDI/MPE, Scala, DAWproject, and MusicXML export.">
+  <meta name="description" content="Free browser DAW for Relative Music Theory: compose in exact pitch ratios with 249 intervals, 118 progressions, Rust/WASM audio, and WAV/MIDI/Scala export.">
   <meta name="keywords" content="Relative Music Theory, RMT Compose, RMT music, just intonation DAW, ratio-based music composition, microtonal composer, pure intervals, exact frequency ratios, chord progression library just intonation, 5-limit just intonation, 7-limit, Pythagorean tuning, Bohlen-Pierce, Scala export, MPE, MIDI 2.0">
   <meta name="author" content="Cyril Monkewitz">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
@@ -78,7 +78,7 @@
           "60 parametric chord shapes and 118 chord progressions compiled in 5-limit JI, 7-limit JI, Pythagorean, or 12-TET",
           "Forward and backward harmonic drop anchoring with exact comma drift tracking",
           "Rust/WASM DSP studio audio engine with AudioWorklet playback, SFZ/SF2 sampler, and deterministic WAV/stem ZIP export",
-          "Import and export for MIDI, MPE, MIDI 2.0 UMP, Scala (.scl/.kbm), AnaMark (.tun), MTS-ESP, DAWproject, and MusicXML",
+          "Import and export for MIDI, MPE, MIDI 2.0 UMP, Scala (.scl/.kbm), AnaMark (.tun), MTS SysEx, DAWproject, and MusicXML",
           "Zero-trust verified local and community module library"
         ],
         "offers": {
@@ -98,52 +98,6 @@
         "alternateName": "RMT",
         "description": "A mathematical framework for music composition in which every note defines its pitch, onset time, and duration as exact symbolic relationships—such as rational ratios (3/2, 5/4, 7/4) or exact roots (2^(k/12))—referenced directly to other notes rather than fixed 12-tone equal-tempered slots.",
         "url": "https://docs.rmt.world/relative-music-theory.html"
-      },
-      {
-        "@type": "FAQPage",
-        "@id": "https://rmt.world/#faq",
-        "mainEntity": [
-          {
-            "@type": "Question",
-            "name": "What is Relative Music Theory (RMT)?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Relative Music Theory (RMT) represents every note in a composition through exact symbolic dependencies on other notes—for pitch (frequency ratios such as 3/2, 5/4, or 2^(7/12)), start time, and duration—instead of locking notes to a fixed absolute grid. Updating one anchor note immediately retunes or retimes every dependent voice with zero rounding drift."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "How is RMT Compose different from 12-TET piano-roll DAWs?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Traditional piano-roll DAWs quantize harmony to 12 equal semitones per octave and represent time separately from tuning. RMT Compose stores a live dependency graph evaluated with exact arithmetic, allowing pure Just Intonation chords, adaptive tuning chains, comma exploration (such as the 81/80 syntonic comma), Bohlen-Pierce, custom EDOs, and 12-TET inside the same piece."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "What intervals, chords, and progressions are built into RMT Compose?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "The built-in Library Browser ships with 249 classified intervals (3-limit through higher prime limits, commas, Indian 22 shruti, Partch 43, maqam, Bohlen-Pierce, and equal temperaments), 60 parametric chord shapes, and 118 cadences and progressions that compile live into 5-limit JI, 7-limit JI, Pythagorean, or exact 12-TET expressions."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Which audio and DAW file formats can RMT Compose export and import?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "RMT Compose exports deterministic 16/24/32-bit studio WAV mixes and multi-track WAV stems via its Rust/WASM DSP engine, plus standard MIDI, MPE, MIDI 2.0 UMP, Scala (.scl/.kbm), AnaMark (.tun), MTS SysEx, DAWproject, and MusicXML. You can also import MIDI/MPE performances, Scala tunings, and local SFZ/SF2 sample instruments."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Is RMT Compose free and open source?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Yes. RMT Compose is free to run in any modern WebGL2 and Web Audio browser on desktop or mobile and is released under the MIT License."
-            }
-          }
-        ]
       }
     ]
   }

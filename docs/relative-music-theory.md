@@ -60,9 +60,27 @@ Relative Music Theory is not restricted to 5-limit Western harmony. Any ratio or
 
 Dependencies in RMT are checked per `(note, variable)` rather than strictly chronologically. A note in bar 1 can match the pitch of a note arriving in bar 5 (`[future].f * 4/5`) while still taking its rhythm forward from the preceding beat. In RMT Compose you can also drop an entire cadence or reusable module backward so that it ends right before—or lands straight onto—a target note.
 
+## Frequently Asked Questions
+
+### What is Relative Music Theory (RMT)?
+Relative Music Theory (RMT) represents every note in a composition through exact symbolic dependencies on other notes—for pitch (frequency ratios such as `3/2`, `5/4`, or `2^(7/12)`), start time, and duration—instead of locking notes to a fixed absolute grid. Updating one anchor note immediately retunes or retimes every dependent voice with zero rounding drift.
+
+### How is RMT Compose different from 12-TET piano-roll DAWs?
+Traditional piano-roll DAWs quantize harmony to 12 equal semitones per octave and represent time separately from tuning. RMT Compose stores a live dependency graph evaluated with exact arithmetic, allowing pure Just Intonation chords, adaptive tuning chains, comma exploration (such as the `81/80` syntonic comma), Bohlen–Pierce, custom EDOs, and 12-TET inside the same piece.
+
+### What intervals, chords, and progressions are built into RMT Compose?
+The built-in Library Browser ships with 249 classified intervals (3-limit through higher prime limits, commas, Indian 22 shruti, Partch 43, maqam, Bohlen–Pierce, and equal temperaments), 60 parametric chord shapes, and 118 cadences and progressions that compile live into 5-limit JI, 7-limit JI, Pythagorean, or exact 12-TET expressions.
+
+### Which audio and DAW file formats can RMT Compose export and import?
+RMT Compose exports deterministic 16/24/32-bit studio WAV mixes and multi-track WAV stems via its Rust/WASM DSP engine, plus standard MIDI, MPE, MIDI 2.0 UMP (`SMF2CLIP`), Scala (`.scl`/`.kbm`), AnaMark (`.tun`), MTS SysEx (`.syx`), DAWproject, and MusicXML 4.0. You can also import MIDI/MPE performances, Scala tunings, and local SFZ/SF2 sample instruments.
+
+### Is RMT Compose free and open source?
+Yes. RMT Compose is free to run in any modern WebGL2 and Web Audio browser on desktop or mobile and is released under the MIT License.
+
 ## Explore Further in RMT Compose
 
 - [Launch RMT Compose](https://rmt.world/) directly in your browser (free, MIT-licensed).
+- [RMT Compose v3 Studio Guide](/v3-guide) — explore the Library Browser, Studio Mixer, backward drops, DAW bridge, and Community Hub.
 - [Getting Started](/getting-started/) — hear and edit the startup eight-bar canon.
 - [Core Concepts](/getting-started/concepts) — how `BaseNote` and relative expressions work in practice.
 - [Pure Ratios](/user-guide/tuning/ratios) and [Equal Temperament](/user-guide/tuning/equal-temperament) — tuning guides inside the studio.

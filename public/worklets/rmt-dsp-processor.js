@@ -19,6 +19,7 @@ class RmtDspProcessor extends AudioWorkletProcessor {
         this.port.postMessage({ type: 'error', message: String(err) });
       });
     }
+    this.reportedFault = false;
     this.port.onmessage = (e) => {
       if (!this.ready) {
         if (this.queue.length < 512) this.queue.push(e.data);
@@ -28,42 +29,53 @@ class RmtDspProcessor extends AudioWorkletProcessor {
     };
   }
 
+  reportFault(err) {
+    if (this.reportedFault) return;
+    this.reportedFault = true;
+    this.ready = false;
+    try { this.port.postMessage({ type: 'error', message: `Studio DSP fault: ${String(err)}` }); } catch {}
+  }
+
   handleMessage(m) {
     const ex = this.exports;
     if (!ex || !m) return;
-    switch (m.type) {
-      case 'noteOn':
-        ex.dsp_note_on(
-          m.id | 0,
-          m.program | 0,
-          Number(m.freq) || 263,
-          Number(m.gain) || 0.25,
-          Number(m.pan) || 0,
-          Number(m.brightness ?? 0.75),
-          Number(m.attack ?? 0.005),
-          Number(m.release ?? 0.22),
-          Number(m.revSend ?? 0.25),
-          Number(m.dlySend ?? 0),
-          Number(m.vibDepth ?? 0),
-          Number(m.vibRate ?? 5.2),
-          Number(m.spectralPeriod ?? 2.0),
-        );
-        break;
-      case 'noteOff':
-        ex.dsp_note_off(m.id | 0);
-        break;
-      case 'space':
-        ex.dsp_set_space(m.preset | 0, Number(m.wet) || 0);
-        break;
-      case 'delay':
-        ex.dsp_set_delay(Number(m.timeSec) || 0.32, Number(m.feedback) || 0.28, Number(m.wet) || 0);
-        break;
-      case 'master':
-        ex.dsp_set_master(Number(m.gain ?? 0.9), Number(m.tiltDb ?? 0), Number(m.ceiling ?? 0.89125), Number(m.symAmount ?? 0.045));
-        break;
-      case 'panic':
-        ex.dsp_panic();
-        break;
+    try {
+      switch (m.type) {
+        case 'noteOn':
+          ex.dsp_note_on(
+            m.id | 0,
+            m.program | 0,
+            Number(m.freq) || 263,
+            Number(m.gain) || 0.25,
+            Number(m.pan) || 0,
+            Number(m.brightness ?? 0.75),
+            Number(m.attack ?? 0.005),
+            Number(m.release ?? 0.22),
+            Number(m.revSend ?? 0.25),
+            Number(m.dlySend ?? 0),
+            Number(m.vibDepth ?? 0),
+            Number(m.vibRate ?? 5.2),
+            Number(m.spectralPeriod ?? 2.0),
+          );
+          break;
+        case 'noteOff':
+          ex.dsp_note_off(m.id | 0);
+          break;
+        case 'space':
+          ex.dsp_set_space(m.preset | 0, Number(m.wet) || 0);
+          break;
+        case 'delay':
+          ex.dsp_set_delay(Number(m.timeSec) || 0.32, Number(m.feedback) || 0.28, Number(m.wet) || 0);
+          break;
+        case 'master':
+          ex.dsp_set_master(Number(m.gain ?? 0.9), Number(m.tiltDb ?? 0), Number(m.ceiling ?? 0.89125), Number(m.symAmount ?? 0.045));
+          break;
+        case 'panic':
+          ex.dsp_panic();
+          break;
+      }
+    } catch (err) {
+      this.reportFault(err);
     }
   }
 
@@ -77,17 +89,23 @@ class RmtDspProcessor extends AudioWorkletProcessor {
       if (outR !== outL) outR.fill(0);
       return true;
     }
-    const frames = outL.length;
-    const ex = this.exports;
-    ex.dsp_render(frames);
-    const mem = ex.memory.buffer;
-    const ptrL = ex.dsp_out_l_ptr();
-    const ptrR = ex.dsp_out_r_ptr();
-    outL.set(new Float32Array(mem, ptrL, frames));
-    if (outR !== outL) outR.set(new Float32Array(mem, ptrR, frames));
-    if (++this.meterCounter >= 18) {
-      this.meterCounter = 0;
-      this.port.postMessage({ type: 'meter', peak: ex.dsp_meter_peak(), rms: ex.dsp_meter_rms() });
+    try {
+      const frames = outL.length;
+      const ex = this.exports;
+      ex.dsp_render(frames);
+      const mem = ex.memory.buffer;
+      const ptrL = ex.dsp_out_l_ptr();
+      const ptrR = ex.dsp_out_r_ptr();
+      outL.set(new Float32Array(mem, ptrL, frames));
+      if (outR !== outL) outR.set(new Float32Array(mem, ptrR, frames));
+      if (++this.meterCounter >= 18) {
+        this.meterCounter = 0;
+        this.port.postMessage({ type: 'meter', peak: ex.dsp_meter_peak(), rms: ex.dsp_meter_rms() });
+      }
+    } catch (err) {
+      outL.fill(0);
+      if (outR !== outL) outR.fill(0);
+      this.reportFault(err);
     }
     return true;
   }

@@ -169,6 +169,23 @@ pub fn interpret<S: ValueSource>(
                 push(stack, load(source, note_id, var, log))?;
             }
 
+            Op::LoadRefWide => {
+                if pc + 5 > length {
+                    return Err("Unexpected end of bytecode in LOAD_REF_WIDE".to_string());
+                }
+                let note_id = u32::from_be_bytes([
+                    bytecode[pc],
+                    bytecode[pc + 1],
+                    bytecode[pc + 2],
+                    bytecode[pc + 3],
+                ]);
+                let var_index = bytecode[pc + 4];
+                pc += 5;
+                let var = Var::from_byte(var_index)
+                    .ok_or_else(|| format!("Invalid variable index: {}", var_index))?;
+                push(stack, load(source, note_id, var, log))?;
+            }
+
             Op::LoadBase => {
                 if pc + 1 > length {
                     return Err("Unexpected end of bytecode in LOAD_BASE".to_string());
@@ -220,6 +237,11 @@ pub fn interpret<S: ValueSource>(
                 let exponent = pop(stack)?;
                 let base = pop(stack)?;
                 push(stack, base.pow(&exponent))?;
+            }
+
+            Op::Approx => {
+                let v = pop(stack)?;
+                push(stack, Value::Irrational(v.to_f64()))?;
             }
 
             Op::FindTempo => {

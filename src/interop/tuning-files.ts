@@ -39,16 +39,31 @@ export function parseScalaScl(text: string): ParsedScalaScale {
       const expr = `2^(${scaled}/1200000)`;
       steps.push({ raw: token, expr, cents: c });
     } else if (token.includes('/')) {
-      const [ns, ds] = token.split('/');
-      const n = BigInt(ns);
-      const d = BigInt(ds);
+      const parts = token.split('/');
+      if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+        throw new Error(`Invalid ratio "${token}" on Scala step line ${i + 3} (expected positive integers like 3/2).`);
+      }
+      let n: bigint;
+      let d: bigint;
+      try {
+        n = BigInt(parts[0]);
+        d = BigInt(parts[1]);
+      } catch {
+        throw new Error(`Invalid ratio "${token}" on Scala step line ${i + 3}.`);
+      }
       if (n <= 0n || d <= 0n) throw new Error(`Invalid ratio "${token}" on line ${i + 3}.`);
       const cents = 1200 * Math.log2(Number(n) / Number(d));
+      if (!Number.isFinite(cents)) throw new Error(`Ratio "${token}" on line ${i + 3} is out of representable range.`);
       steps.push({ raw: `${n}/${d}`, expr: `(${n}/${d})`, cents });
     } else {
+      if (!/^\d+$/.test(token)) {
+        throw new Error(`Invalid integer pitch "${token}" on Scala step line ${i + 3} (expected cents with a decimal point, a/b ratio, or positive integer).`);
+      }
       const n = BigInt(token);
-      if (n <= 0n) throw new Error(`Invalid integer ratio "${token}".`);
-      steps.push({ raw: `${n}/1`, expr: `${n}`, cents: 1200 * Math.log2(Number(n)) });
+      if (n <= 0n) throw new Error(`Invalid integer ratio "${token}" on line ${i + 3}.`);
+      const cents = 1200 * Math.log2(Number(n));
+      if (!Number.isFinite(cents)) throw new Error(`Integer ratio "${token}" on line ${i + 3} is out of representable range.`);
+      steps.push({ raw: `${n}/1`, expr: `${n}`, cents });
     }
   }
   const period = steps[steps.length - 1] ?? { expr: '2', cents: 1200 };

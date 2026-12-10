@@ -205,7 +205,10 @@ for (const [rel, abs] of uploadFiles.entries()) {
   const cmdArgs = ['wrangler', 'r2', 'object', 'put', key, '--file', abs, '--content-type', mime, '--cache-control', cacheControl, '--remote'];
   if (doUpload) {
     console.log(`Uploading packs/${packId}/${rel}...`);
-    execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', cmdArgs, { stdio: 'inherit' });
+    execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', cmdArgs, {
+      stdio: 'inherit',
+      shell: process.platform === 'win32',
+    });
   } else {
     console.log(`  npx ${cmdArgs.map((s) => (/\s/.test(s) ? `"${s}"` : s)).join(' ')}`);
   }

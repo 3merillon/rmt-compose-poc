@@ -160,9 +160,41 @@ pub struct DspEngine {
     out_r: [f32; MAX_BLOCK],
 }
 
+#[inline]
+fn finite_clamp_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+}
+
+#[inline]
+fn finite_clamp_f64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+}
+
+/// Phase-delay compensated Karplus-Strong delay period (in samples) for the
+/// 1-pole loop low-pass filter `H(z) = damp / (1 - (1 - damp) * z^-1)`.
+#[inline]
+fn ks_compensated_period(sr: f64, freq: f64, brightness: f32) -> f64 {
+    let damp = (0.22 + 0.55 * brightness) as f64;
+    let a = 1.0 - damp;
+    let omega = TAU * freq / sr;
+    let lp_delay = if omega > 1.0e-6 {
+        (a * omega.sin()).atan2(1.0 - a * omega.cos()) / omega
+    } else {
+        a / (1.0 - a)
+    };
+    let mut period = (sr / freq - lp_delay).clamp(4.0, (WG_MAX - 3) as f64);
+    if omega > 1.0e-4 {
+        // Compensate the residual phase error of linear fractional-delay interpolation at high frequencies.
+        let frac = period - period.floor();
+        let lin_delay = (frac * omega.sin()).atan2((1.0 - frac) + frac * omega.cos()) / omega;
+        period = (period - (lin_delay - frac)).clamp(4.0, (WG_MAX - 3) as f64);
+    }
+    period
+}
+
 impl DspEngine {
     pub fn new(sample_rate: f64) -> Self {
-        let sr = sample_rate.clamp(8_000.0, 192_000.0);
+        let sr = finite_clamp_f64(sample_rate, 8_000.0, 192_000.0, 48_000.0);
         let scale = (sr / 48_000.0).clamp(0.25, 2.5);
         Self {
             sr,
@@ -229,20 +261,21 @@ impl DspEngine {
         };
         self.rev_feedback = fb;
         self.rev_damp = damp;
-        self.rev_wet = wet.clamp(0.0, 1.0);
+        self.rev_wet = finite_clamp_f32(wet, 0.0, 1.0, self.rev_wet);
     }
 
     pub fn set_delay(&mut self, time_sec: f32, feedback: f32, wet: f32) {
-        self.dly_samples = ((self.sr * (time_sec.clamp(0.02, 0.95) as f64)) as usize).clamp(32, MAX_DELAY - 1);
-        self.dly_feedback = feedback.clamp(0.0, 0.85);
-        self.dly_wet = wet.clamp(0.0, 1.0);
+        let t = finite_clamp_f32(time_sec, 0.02, 0.95, 0.32) as f64;
+        self.dly_samples = ((self.sr * t) as usize).clamp(32, MAX_DELAY - 1);
+        self.dly_feedback = finite_clamp_f32(feedback, 0.0, 0.85, self.dly_feedback);
+        self.dly_wet = finite_clamp_f32(wet, 0.0, 1.0, self.dly_wet);
     }
 
     pub fn set_master(&mut self, gain: f32, tilt_db: f32, ceiling_linear: f32, sym_amount: f32) {
-        self.master_gain = gain.clamp(0.0, 2.0);
-        self.tilt_db = tilt_db.clamp(-6.0, 6.0);
-        self.ceiling = ceiling_linear.clamp(0.1, 0.999);
-        self.sym_amount = sym_amount.clamp(0.0, 0.18);
+        self.master_gain = finite_clamp_f32(gain, 0.0, 2.0, self.master_gain);
+        self.tilt_db = finite_clamp_f32(tilt_db, -6.0, 6.0, self.tilt_db);
+        self.ceiling = finite_clamp_f32(ceiling_linear, 0.1, 0.999, self.ceiling);
+        self.sym_amount = finite_clamp_f32(sym_amount, 0.0, 0.18, self.sym_amount);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -262,7 +295,7 @@ impl DspEngine {
         vib_rate_hz: f32,
         spectral_period: f64,
     ) {
-        if !freq.is_finite() || freq < 16.0 || freq > self.sr * 0.45 || gain <= 0.0 {
+        if !freq.is_finite() || freq < 16.0 || freq > self.sr * 0.45 || !gain.is_finite() || gain <= 0.0 {
             return;
         }
         // Pick first inactive slot, else steal quietest releasing voice, else quietest overall.
@@ -286,7 +319,8 @@ impl DspEngine {
             best
         });
 
-        let p = (pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * core::f32::consts::PI;
+        let p = (finite_clamp_f32(pan, -1.0, 1.0, 0.0) + 1.0) * 0.25 * core::f32::consts::PI;
+        let safe_brightness = finite_clamp_f32(brightness, 0.05, 1.0, 0.75);
         let (decay_sec, sustain, def_atk, def_rel) = match program {
             0 => (2.4_f32 * (261.6 / freq.clamp(40.0, 2000.0) as f32).powf(0.55), 0.08, 0.003, 0.24),
             1 => (0.28, 0.72, 0.008, 0.16),
@@ -301,7 +335,7 @@ impl DspEngine {
         if program == 5 {
             wg_slot = (self.next_wg % 24) as u8;
             self.next_wg = self.next_wg.wrapping_add(1);
-            let pi = ((self.sr / freq).clamp(4.0, (WG_MAX - 3) as f64)) as usize;
+            let pi = ks_compensated_period(self.sr, freq, safe_brightness) as usize;
             let seed_len = (pi + 1).min(WG_MAX - 1);
             let base = (wg_slot as usize) * WG_MAX;
             self.wg_bufs[base..base + WG_MAX].fill(0.0);
@@ -329,24 +363,24 @@ impl DspEngine {
             phase: 0.0,
             phase2: 0.0,
             phase3: 0.0,
-            gain: gain.clamp(0.0, 1.5),
+            gain: finite_clamp_f32(gain, 0.0, 1.5, 0.25),
             pan_l: p.cos(),
             pan_r: p.sin(),
-            brightness: brightness.clamp(0.05, 1.0),
-            attack_sec: if attack_sec > 0.0 { attack_sec.max(0.002) } else { def_atk },
+            brightness: safe_brightness,
+            attack_sec: if attack_sec.is_finite() && attack_sec > 0.0 { attack_sec.clamp(0.002, 10.0) } else { def_atk },
             decay_sec,
             sustain,
-            release_sec: if release_sec > 0.0 { release_sec.max(0.012) } else { def_rel },
+            release_sec: if release_sec.is_finite() && release_sec > 0.0 { release_sec.clamp(0.012, 20.0) } else { def_rel },
             env: 0.0,
             rel_start_env: 0.0,
             age_sec: 0.0,
             rel_sec: 0.0,
-            vib_depth_cents: vib_depth_cents.clamp(0.0, 100.0),
-            vib_rate_hz: vib_rate_hz.clamp(0.2, 16.0),
+            vib_depth_cents: finite_clamp_f32(vib_depth_cents, 0.0, 100.0, 0.0),
+            vib_rate_hz: finite_clamp_f32(vib_rate_hz, 0.2, 16.0, 5.2),
             vib_phase: 0.0,
-            rev_send: rev_send.clamp(0.0, 1.0),
-            dly_send: dly_send.clamp(0.0, 1.0),
-            spectral_period: spectral_period.clamp(1.25, 4.0),
+            rev_send: finite_clamp_f32(rev_send, 0.0, 1.0, 0.0),
+            dly_send: finite_clamp_f32(dly_send, 0.0, 1.0, 0.0),
+            spectral_period: finite_clamp_f64(spectral_period, 1.25, 4.0, 2.0),
             ic1eq: 0.0,
             ic2eq: 0.0,
             sym_y1: 0.0,
@@ -370,11 +404,28 @@ impl DspEngine {
     pub fn panic(&mut self) {
         for v in &mut self.voices {
             v.active = false;
+            v.env = 0.0;
+            v.wg_lp = 0.0;
+            v.ic1eq = 0.0;
+            v.ic2eq = 0.0;
+            v.sym_y1 = 0.0;
+            v.sym_y2 = 0.0;
         }
+        self.wg_bufs.fill(0.0);
         for line in &mut self.fdn { line.fill(0.0); }
+        self.fdn_lp = [0.0; 4];
         self.dly_l.fill(0.0);
         self.dly_r.fill(0.0);
         self.prev_bus_mono = 0.0;
+        self.tilt_lp_l = 0.0;
+        self.tilt_lp_r = 0.0;
+        self.dc_x_l = 0.0;
+        self.dc_y_l = 0.0;
+        self.dc_x_r = 0.0;
+        self.dc_y_r = 0.0;
+        self.lim_env = 1.0;
+        self.meter_peak = 0.0;
+        self.meter_rms = 0.0;
     }
 
     pub fn render_block(&mut self, frames: usize) {
@@ -505,8 +556,8 @@ impl DspEngine {
                         (s1 + s2 + s3) * v.env
                     }
                     _ => {
-                        // Tuned Karplus-Strong waveguide
-                        let period = (sr / f).clamp(4.0, (WG_MAX - 3) as f64);
+                        // Phase-delay compensated Karplus-Strong waveguide (H5)
+                        let period = ks_compensated_period(sr, f, v.brightness);
                         let pi = period as usize;
                         let frac = (period - pi as f64) as f32;
                         let base = (v.wg_slot as usize) * WG_MAX;
@@ -590,15 +641,19 @@ impl DspEngine {
             let mut or = (br + tilt_lin * ((br - self.tilt_lp_r) - self.tilt_lp_r)) * self.master_gain;
 
             // Brickwall ceiling limiter
+            let ceil = finite_clamp_f32(self.ceiling, 0.1, 0.999, 0.89125);
             let mag = ol.abs().max(or.abs());
-            let target_g = if mag > self.ceiling { self.ceiling / mag } else { 1.0 };
+            let target_g = if !mag.is_finite() { 1.0 } else if mag > ceil { ceil / mag } else { 1.0 };
+            if !self.lim_env.is_finite() {
+                self.lim_env = 1.0;
+            }
             if target_g < self.lim_env {
                 self.lim_env = target_g;
             } else {
                 self.lim_env += (target_g - self.lim_env) * 0.0018;
             }
-            ol = (ol * self.lim_env).clamp(-self.ceiling, self.ceiling);
-            or = (or * self.lim_env).clamp(-self.ceiling, self.ceiling);
+            ol = finite_clamp_f32(ol * self.lim_env, -ceil, ceil, 0.0);
+            or = finite_clamp_f32(or * self.lim_env, -ceil, ceil, 0.0);
 
             self.out_l[s] = ol;
             self.out_r[s] = or;
@@ -775,5 +830,71 @@ mod tests {
             }
             assert!(peak > 0.05 && peak <= 0.895, "program {} unexpected peak {}", prog, peak);
         }
+    }
+
+    #[test]
+    fn plucked_waveguide_pitch_is_accurate_across_registers() {
+        let sr = 48_000.0;
+        for &target_hz in &[440.0_f64, 1000.0_f64, 2000.0_f64] {
+            let mut e = DspEngine::new(sr);
+            e.set_space_preset(0, 0.0);
+            e.set_master(1.0, 0.0, 0.99, 0.0);
+            e.note_on(1, 5, target_hz, 0.5, 0.0, 0.75, 0.001, 0.5, 0.0, 0.0, 0.0, 5.0, 2.0);
+            let mut buf = Vec::with_capacity(8192);
+            for _ in 0..64 {
+                e.render_block(128);
+                buf.extend_from_slice(&e.out_l[..128]);
+            }
+            // Measure fundamental frequency accurately via dual-window phase derivative at target_hz (zero parabolic bias).
+            let dft_phase = |start: usize, len: usize| -> f64 {
+                let w = TAU * target_hz / sr;
+                let mut re = 0.0;
+                let mut im = 0.0;
+                for i in 0..len {
+                    let x = buf[start + i] as f64;
+                    let win_w = 0.5 - 0.5 * (TAU * (i as f64) / (len as f64)).cos();
+                    let ang = w * (i as f64);
+                    re += x * win_w * ang.cos();
+                    im -= x * win_w * ang.sin();
+                }
+                im.atan2(re)
+            };
+            let hop = 1024usize;
+            let len = 2048usize;
+            let p1 = dft_phase(2048, len);
+            let p2 = dft_phase(2048 + hop, len);
+            let expected_adv = (TAU * target_hz * (hop as f64) / sr).rem_euclid(TAU);
+            let mut dphi = (p2 - p1 - expected_adv).rem_euclid(TAU);
+            if dphi > core::f64::consts::PI { dphi -= TAU; }
+            let measured = target_hz + dphi * sr / (TAU * (hop as f64));
+            let cents_err = (1200.0 * (measured / target_hz).log2()).abs();
+            assert!(cents_err < 1.5, "plucked WG at {} Hz drifted {:.2} cents (got {:.2} Hz)", target_hz, cents_err, measured);
+        }
+    }
+
+    #[test]
+    fn nan_parameters_never_panic_or_poison_engine() {
+        let mut e = DspEngine::new(f64::NAN);
+        e.set_space_preset(2, f32::NAN);
+        e.set_delay(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+        e.set_master(f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+        e.note_on(1, 0, 440.0, 0.4, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f64::NAN);
+        e.render_block(128);
+        for &s in &e.out_l[..128] {
+            assert!(s.is_finite(), "non-finite sample after NaN params: {}", s);
+        }
+        e.panic();
+        assert_eq!(e.lim_env, 1.0);
+        assert_eq!(e.meter_peak, 0.0);
+        e.note_on(2, 0, 440.0, 0.4, 0.0, 0.75, 0.002, 0.2, 0.0, 0.0, 0.0, 5.0, 2.0);
+        let mut peak = 0.0f32;
+        for _ in 0..8 {
+            e.render_block(128);
+            for &s in &e.out_l[..128] {
+                assert!(s.is_finite());
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(peak > 0.05, "engine stayed silent after NaN + panic recovery");
     }
 }

@@ -68,9 +68,19 @@ export default defineConfig({
     const pageTitle = isHome
       ? 'Relative Music Theory (RMT) — RMT Compose Documentation'
       : `${rawTitle} | Relative Music Theory — RMT Compose`
-    const description = (pageData.frontmatter.description as string | undefined) || pageData.description || DEFAULT_DESCRIPTION
-
     const segments = pageData.relativePath.replace(/(^|\/)index\.md$/, '').replace(/\.md$/, '').split('/').filter(Boolean)
+    const sectionName = segments.length > 1
+      ? (SECTION_LABELS[segments[0]] ?? segments[0].replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()))
+      : 'Documentation'
+    const fmDesc = typeof pageData.frontmatter.description === 'string' ? pageData.frontmatter.description.trim() : ''
+    const rawDesc = typeof pageData.description === 'string' ? pageData.description.trim() : ''
+    const hasUniqueDesc = Boolean(fmDesc) || (Boolean(rawDesc) && rawDesc !== DEFAULT_DESCRIPTION)
+    const description = fmDesc || (hasUniqueDesc
+      ? rawDesc
+      : isHome
+        ? DEFAULT_DESCRIPTION
+        : `${rawTitle} — ${sectionName} guide for Relative Music Theory (RMT) and RMT Compose, the ratio-based Just Intonation and microtonal browser DAW.`)
+    pageData.description = description
     const breadcrumbItems: Array<{ '@type': string; position: number; name: string; item: string }> = [
       { '@type': 'ListItem', position: 1, name: 'Home', item: `${SITE_URL}/` },
     ]
@@ -127,6 +137,39 @@ export default defineConfig({
               '@type': 'BreadcrumbList',
               itemListElement: breadcrumbItems,
             },
+            ...(pageData.relativePath === 'relative-music-theory.md'
+              ? [{
+                  '@type': 'FAQPage',
+                  '@id': `${url}#faq`,
+                  mainEntity: [
+                    {
+                      '@type': 'Question',
+                      name: 'What is Relative Music Theory (RMT)?',
+                      acceptedAnswer: { '@type': 'Answer', text: 'Relative Music Theory (RMT) represents every note in a composition through exact symbolic dependencies on other notes—for pitch (frequency ratios such as 3/2, 5/4, or 2^(7/12)), start time, and duration—instead of locking notes to a fixed absolute grid.' },
+                    },
+                    {
+                      '@type': 'Question',
+                      name: 'How is RMT Compose different from 12-TET piano-roll DAWs?',
+                      acceptedAnswer: { '@type': 'Answer', text: 'Traditional piano-roll DAWs quantize harmony to 12 equal semitones per octave and represent time separately from tuning. RMT Compose stores a live dependency graph evaluated with exact arithmetic for pure Just Intonation, adaptive tuning chains, commas, Bohlen–Pierce, custom EDOs, and 12-TET.' },
+                    },
+                    {
+                      '@type': 'Question',
+                      name: 'What intervals, chords, and progressions are built into RMT Compose?',
+                      acceptedAnswer: { '@type': 'Answer', text: 'The Library Browser ships with 249 classified intervals, 60 parametric chord shapes, and 118 cadences and progressions compiled live into 5-limit JI, 7-limit JI, Pythagorean, or exact 12-TET expressions.' },
+                    },
+                    {
+                      '@type': 'Question',
+                      name: 'Which audio and DAW file formats can RMT Compose export and import?',
+                      acceptedAnswer: { '@type': 'Answer', text: 'RMT Compose exports 16/24/32-bit studio WAV mixes and multi-track WAV stems, MIDI, MPE, MIDI 2.0 UMP (SMF2CLIP), Scala (.scl/.kbm), AnaMark (.tun), MTS SysEx (.syx), DAWproject, and MusicXML 4.0, and imports MIDI/MPE, Scala tunings, and local SFZ/SF2 instruments.' },
+                    },
+                    {
+                      '@type': 'Question',
+                      name: 'Is RMT Compose free and open source?',
+                      acceptedAnswer: { '@type': 'Answer', text: 'Yes. RMT Compose is free to run in any modern WebGL2 and Web Audio browser on desktop or mobile and is released under the MIT License.' },
+                    },
+                  ],
+                }]
+              : []),
           ],
         }
 
@@ -165,7 +208,8 @@ export default defineConfig({
           items: [
             { text: 'Introduction', link: '/getting-started/' },
             { text: 'What is Relative Music Theory?', link: '/relative-music-theory' },
-            { text: 'What’s new in v2', link: '/release-notes' },
+            { text: 'v3 Studio Guide', link: '/v3-guide' },
+            { text: 'Release Notes (v3 & v2)', link: '/release-notes' },
             { text: 'Installation', link: '/getting-started/installation' },
             { text: 'First Composition', link: '/getting-started/first-composition' },
             { text: 'Core Concepts', link: '/getting-started/concepts' }

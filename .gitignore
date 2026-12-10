@@ -40,3 +40,6 @@ public/modules/perf/voices-*.json
 /rust-dsp/target/
 /worker/.wrangler/
 /worker/node_modules/
+
+# Local release article & media assets (not part of the web bundle)
+marketing/

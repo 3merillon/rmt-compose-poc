@@ -154,14 +154,43 @@ export function exportMusicXml(mod: Module, title = 'RMT Compose Score'): string
     `    <score-part id="P${i + 1}"><part-name>${xmlEsc(name)}</part-name></score-part>`,
   ).join('\n');
 
+  const measureTicks = div * 4;
+  interface XmlSeg {
+    e: (typeof instList)[number][1][number];
+    startTick: number;
+    endTick: number;
+    tieStart: boolean;
+    tieStop: boolean;
+  }
+
   const partsXml = instList.map(([, list], pi) => {
     const maxBeats = Math.max(4, list.reduce((m, e) => Math.max(m, e.startBeats + e.durBeats), 4));
     const measures = Math.min(256, Math.ceil(maxBeats / 4));
+    const perMeasure: XmlSeg[][] = Array.from({ length: measures }, () => []);
+    for (const e of list) {
+      const absStart = Math.max(0, Math.round(e.startBeats * div));
+      const absEnd = Math.min(measures * measureTicks, Math.max(absStart + 1, Math.round((e.startBeats + e.durBeats) * div)));
+      if (absStart >= measures * measureTicks || absEnd <= absStart) continue;
+      let cur = absStart;
+      while (cur < absEnd) {
+        const m = Math.floor(cur / measureTicks);
+        if (m >= measures) break;
+        const mEndAbs = (m + 1) * measureTicks;
+        const segEndAbs = Math.min(absEnd, mEndAbs);
+        perMeasure[m].push({
+          e,
+          startTick: cur - m * measureTicks,
+          endTick: segEndAbs - m * measureTicks,
+          tieStop: cur > absStart,
+          tieStart: segEndAbs < absEnd,
+        });
+        cur = segEndAbs;
+      }
+    }
+
     const mXml: string[] = [];
     for (let m = 0; m < measures; m++) {
-      const mStart = m * 4;
-      const mEnd = mStart + 4;
-      const items = list.filter((e) => e.startBeats >= mStart - 1e-4 && e.startBeats < mEnd - 1e-4);
+      const segs = perMeasure[m];
       const body: string[] = [];
       if (m === 0) {
         body.push(
@@ -169,34 +198,75 @@ export function exportMusicXml(mod: Module, title = 'RMT Compose Score'): string
           `      <direction placement="above"><sound tempo="${bpm.toFixed(2)}"/></direction>`,
         );
       }
-      if (items.length === 0) {
-        body.push(`      <note><rest/><duration>${div * 4}</duration><type>whole</type></note>`);
+      if (segs.length === 0) {
+        body.push(`      <note><rest/><duration>${measureTicks}</duration><voice>1</voice><type>whole</type></note>`);
       } else {
-        let cursor = 0;
-        let lastStartTick = -1;
-        for (const e of items) {
-          const st = Math.max(0, Math.round((e.startBeats - mStart) * div));
-          const du = Math.max(15, Math.min(div * 4 - st, Math.round(e.durBeats * div)));
-          const isChord = st === lastStartTick;
-          if (!isChord && st > cursor) {
-            body.push(`      <note><rest/><duration>${st - cursor}</duration></note>`);
+        segs.sort((a, b) => a.startTick - b.startTick || (b.endTick - b.startTick) - (a.endTick - a.startTick) || a.e.midiFloat - b.e.midiFloat);
+        const voices: Array<{ cursor: number; lastStart: number; lastDur: number; items: Array<XmlSeg & { isChord: boolean }> }> = [];
+        for (const seg of segs) {
+          const dur = seg.endTick - seg.startTick;
+          let placed = false;
+          for (const v of voices) {
+            if (v.lastStart === seg.startTick && v.lastDur === dur) {
+              v.items.push({ ...seg, isChord: true });
+              placed = true;
+              break;
+            }
           }
-          const qSemi = Math.round(e.midiFloat * 2) / 2;
-          const baseSemi = Math.floor(qSemi);
-          const qFrac = qSemi - baseSemi;
-          const [step, baseAlter] = STEP_MAP[((baseSemi % 12) + 12) % 12];
-          const alter = baseAlter + qFrac;
-          const octave = Math.floor(baseSemi / 12) - 1;
-          const centsRem = Math.round((e.midiFloat - e.key) * 100);
-          const lbl = `${e.ratioText} (${centsRem >= 0 ? '+' : ''}${centsRem}¢)`;
-          body.push(
-            `      <note>${isChord ? '<chord/>' : ''}<pitch><step>${step}</step>${alter !== 0 ? `<alter>${alter}</alter>` : ''}<octave>${octave}</octave></pitch><duration>${du}</duration><lyric number="1"><text>${xmlEsc(lbl)}</text></lyric></note>`,
-          );
-          if (!isChord) {
-            lastStartTick = st;
-            cursor = Math.max(cursor, st + du);
+          if (placed) continue;
+          for (const v of voices) {
+            if (v.cursor <= seg.startTick) {
+              v.items.push({ ...seg, isChord: false });
+              v.lastStart = seg.startTick;
+              v.lastDur = dur;
+              v.cursor = seg.endTick;
+              placed = true;
+              break;
+            }
+          }
+          if (!placed) {
+            voices.push({
+              cursor: seg.endTick,
+              lastStart: seg.startTick,
+              lastDur: dur,
+              items: [{ ...seg, isChord: false }],
+            });
           }
         }
+        voices.forEach((voice, vi) => {
+          const vNum = vi + 1;
+          if (vi > 0) {
+            body.push(`      <backup><duration>${measureTicks}</duration></backup>`);
+          }
+          let cursor = 0;
+          for (const seg of voice.items) {
+            const du = seg.endTick - seg.startTick;
+            if (!seg.isChord && seg.startTick > cursor) {
+              body.push(`      <note><rest/><duration>${seg.startTick - cursor}</duration><voice>${vNum}</voice></note>`);
+              cursor = seg.startTick;
+            }
+            const e = seg.e;
+            const qSemi = Math.round(e.midiFloat * 2) / 2;
+            const baseSemi = Math.floor(qSemi);
+            const qFrac = qSemi - baseSemi;
+            const [step, baseAlter] = STEP_MAP[((baseSemi % 12) + 12) % 12];
+            const alter = baseAlter + qFrac;
+            const octave = Math.floor(baseSemi / 12) - 1;
+            const centsRem = Math.round((e.midiFloat - e.key) * 100);
+            const lbl = `${e.ratioText} (${centsRem >= 0 ? '+' : ''}${centsRem}¢)`;
+            const tiesXml = `${seg.tieStop ? '<tie type="stop"/>' : ''}${seg.tieStart ? '<tie type="start"/>' : ''}`;
+            const tiedNotations = `${seg.tieStop ? '<tied type="stop"/>' : ''}${seg.tieStart ? '<tied type="start"/>' : ''}`;
+            const notationsXml = tiedNotations ? `<notations>${tiedNotations}</notations>` : '';
+            const lyricXml = !seg.tieStop ? `<lyric number="${vNum}"><text>${xmlEsc(lbl)}</text></lyric>` : '';
+            body.push(
+              `      <note>${seg.isChord ? '<chord/>' : ''}<pitch><step>${step}</step>${alter !== 0 ? `<alter>${alter}</alter>` : ''}<octave>${octave}</octave></pitch><duration>${du}</duration>${tiesXml}<voice>${vNum}</voice>${notationsXml}${lyricXml}</note>`,
+            );
+            if (!seg.isChord) cursor += du;
+          }
+          if (cursor < measureTicks) {
+            body.push(`      <note><rest/><duration>${measureTicks - cursor}</duration><voice>${vNum}</voice></note>`);
+          }
+        });
       }
       mXml.push(`    <measure number="${m + 1}">\n${body.join('\n')}\n    </measure>`);
     }
@@ -224,24 +294,48 @@ export function exportMusicXml(mod: Module, title = 'RMT Compose Score'): string
  */
 export function exportMidi2Ump(mod: Module, ppq = 960): Uint8Array {
   const { events } = extractEvents(mod);
-  interface Msg { tick: number; w0: number; w1: number }
+  interface Msg { tick: number; order: number; w0: number; w1: number }
   const instCh = new Map<string, number>();
+  // Per-channel active end tick for each 7-bit note index so microtonally distinct simultaneous
+  // pitches sharing the same quantized semitone (e.g. 1/1 and 81/80) never collide on index.
+  const activeUntil = new Map<number, Int32Array>();
+  const allocIndex = (ch: number, preferred: number, startTick: number, endTick: number): number => {
+    let table = activeUntil.get(ch);
+    if (!table) {
+      table = new Int32Array(128).fill(-1);
+      activeUntil.set(ch, table);
+    }
+    if (table[preferred] <= startTick) {
+      table[preferred] = endTick;
+      return preferred;
+    }
+    for (let d = 1; d < 128; d++) {
+      const up = preferred + d;
+      if (up < 128 && table[up] <= startTick) { table[up] = endTick; return up; }
+      const dn = preferred - d;
+      if (dn >= 0 && table[dn] <= startTick) { table[dn] = endTick; return dn; }
+    }
+    table[preferred] = endTick;
+    return preferred;
+  };
+  const sortedEvents = [...events].sort((a, b) => a.startBeats - b.startBeats || a.midiFloat - b.midiFloat);
   const msgs: Msg[] = [];
-  for (const e of events) {
+  for (const e of sortedEvents) {
     let ch = instCh.get(e.instrument);
     if (ch == null) { ch = instCh.size & 0x0F; instCh.set(e.instrument, ch); }
     const clamped = Math.max(0, Math.min(127.998, e.midiFloat));
-    const noteNum = Math.floor(clamped) & 0x7F;
-    const pitch79 = ((noteNum & 0x7F) << 9) | (Math.min(511, Math.round((clamped - noteNum) * 512)) & 0x1FF);
+    const baseNote = Math.floor(clamped) & 0x7F;
+    const pitch79 = ((baseNote & 0x7F) << 9) | (Math.min(511, Math.round((clamped - baseNote) * 512)) & 0x1FF);
     const vel16 = Math.max(1, Math.min(65535, Math.round(e.velocity01 * 65535)));
     const st = Math.max(0, Math.round(e.startBeats * ppq));
     const en = Math.max(st + 1, Math.round((e.startBeats + e.durBeats) * ppq));
-    // UMP MT=0x4, group=0, status=0x90|ch (Note On), index=noteNum, attrType=0x03 (Pitch 7.9)
-    msgs.push({ tick: st, w0: (0x40900003 | (ch << 16) | (noteNum << 8)) >>> 0, w1: ((vel16 << 16) | pitch79) >>> 0 });
-    // UMP Note Off (status=0x80|ch)
-    msgs.push({ tick: en, w0: (0x40800000 | (ch << 16) | (noteNum << 8)) >>> 0, w1: 0 });
+    const noteIdx = allocIndex(ch, baseNote, st, en);
+    // UMP MT=0x4, group=0, status=0x90|ch (Note On), index=noteIdx, attrType=0x03 (Pitch 7.9)
+    msgs.push({ tick: st, order: 1, w0: (0x40900003 | (ch << 16) | (noteIdx << 8)) >>> 0, w1: ((vel16 << 16) | pitch79) >>> 0 });
+    // UMP Note Off (status=0x80|ch, paired by noteIdx; ordered before simultaneous Note On)
+    msgs.push({ tick: en, order: 0, w0: (0x40800000 | (ch << 16) | (noteIdx << 8)) >>> 0, w1: 0 });
   }
-  msgs.sort((a, b) => a.tick - b.tick);
+  msgs.sort((a, b) => a.tick - b.tick || a.order - b.order);
 
   // Header "SMF2CLIP" (8 bytes) + DCS packet (4 bytes) + (DC delta word + 2-word MT4 UMP per event)
   const words: number[] = [

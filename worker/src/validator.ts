@@ -5,17 +5,20 @@
  * Security invariants:
  *   1. Bounded stream decoding rejects bodies exceeding MAX_UPLOAD_BYTES without
  *      buffering attacker-chosen gigabytes into Worker memory.
- *   2. Rejects JSON depth > 16 and forbidden prototype-pollution property names
+ *   2. Rejects JSON depth > MAX_JSON_DEPTH and forbidden prototype-pollution keys
  *      before and after parsing.
- *   3. Every DSL expression is strictly lexed/parsed against a closed arithmetic +
- *      note-reference grammar under a deterministic per-expression and whole-module
- *      fuel cap, then emitted back as canonical DSL text — raw uploaded strings,
- *      comments, HTML, and unknown JSON properties are physically discarded.
- *   4. Per-variable Kahn topological sort rejects self-references and dependency cycles.
- *   5. Colors are strictly normalized to `rgba(r,g,b,a)`; plain-text metadata is NFC-
- *      normalized with ASCII controls and Unicode bidi override chars stripped.
- *   6. Floating-point acoustic bounds pass checks finite pitch/start/duration values
- *      and computes noteCount, soundingCount, maxPolyphony, durationSec, minHz/maxHz.
+ *   3. Every DSL expression is strictly lexed/parsed against the exact closed
+ *      arithmetic + note-reference grammar of `src/dsl/` under a deterministic
+ *      per-expression and whole-module fuel cap, then emitted back as canonical
+ *      reduced DSL text — raw uploaded strings, comments, HTML, and unknown JSON
+ *      properties are physically discarded.
+ *   4. Per-variable Kahn topological sort rejects self-references and cycles.
+ *   5. Exact BigInt bit-growth tracking rejects exponential blowup expressions
+ *      such as `(10001/10000)^16000` in sub-millisecond time before clients ever
+ *      evaluate them with exact arithmetic.
+ *   6. Colors (rgb/rgba/hex/hsl/hsla) are strictly normalized to `rgba(r,g,b,a)`;
+ *      plain-text metadata is NFC-normalized with controls and bidi overrides stripped;
+ *      optional `instrumentRule`, `anchors`, and `mix` are strictly whitelisted and clamped.
  */
 
 export const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -27,14 +30,20 @@ export const MAX_TOTAL_FUEL = 1_500_000;
 export const MAX_AST_DEPTH = 48;
 export const MAX_NUMBER_DIGITS = 256;
 export const MAX_NOTE_ID = 0xFFFFFF;
+export const MAX_EXACT_BITS = 2048;
+export const MAX_EXACT_POW_ABS = 1024;
+const MAX_RAT_DEN = 10_000_000n;
+const MAX_MIX_CHANNELS = 32;
 
 const EXPR_FIELDS = ['startTime', 'duration', 'frequency', 'amplitude', 'attack', 'release'] as const;
-type ExprField = (typeof EXPR_FIELDS)[number];
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BIDI_CTRL_RE = /[\u202A-\u202E\u2066-\u2069\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const SAFE_INST_RE = /^[a-z0-9][a-z0-9 _-]{0,47}$/i;
+const SAFE_RULE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const SAFE_PRESET_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const SAFE_TIMESIG_RE = /^([1-9]\d?)\/(1|2|4|8|16|32)$/;
 const SAFE_ARTIC_RE = /^[a-z-]{1,20}$/;
+const ALLOWED_IR_PRESETS = new Set(['chamber', 'studio', 'recital', 'hall', 'cathedral', 'plate', 'algorithmic']);
 
 const PROP_CANON: Readonly<Record<string, readonly [string, number]>> = Object.freeze({
   t: ['t', 0], s: ['t', 0], start: ['t', 0], startTime: ['t', 0],
@@ -99,7 +108,7 @@ export async function readBoundedUtf8(stream: ReadableStream<Uint8Array> | null,
   }
 }
 
-function parseSafeJson(raw: string, maxBytes: number): { ok: true; value: unknown } | { ok: false; error: string } {
+export function parseSafeJson(raw: string, maxBytes: number, maxDepth = MAX_JSON_DEPTH): { ok: true; value: unknown } | { ok: false; error: string } {
   const len = new TextEncoder().encode(raw).byteLength;
   if (len > maxBytes) return { ok: false, error: `Payload exceeds ${maxBytes} bytes.` };
   if (/"(?:__proto__|constructor|prototype)"\s*:/.test(raw)) {
@@ -118,7 +127,7 @@ function parseSafeJson(raw: string, maxBytes: number): { ok: true; value: unknow
     }
     if (c === 34) { inStr = true; continue; }
     if (c === 123 || c === 91) {
-      if (++depth > MAX_JSON_DEPTH) return { ok: false, error: `JSON nesting exceeds depth ${MAX_JSON_DEPTH}.` };
+      if (++depth > maxDepth) return { ok: false, error: `JSON nesting exceeds depth ${maxDepth}.` };
     } else if (c === 125 || c === 93) {
       depth--;
     }
@@ -160,12 +169,92 @@ function spend(b: Budget): void {
   b.total--;
 }
 
-type AstNode =
+export type AstNode =
   | { t: 'num'; raw: string; val: number }
   | { t: 'ref'; id: number; prop: string; vIdx: number }
   | { t: 'unary'; op: '-' | '~'; child: AstNode }
   | { t: 'bin'; op: '+' | '-' | '*' | '/' | '^'; l: AstNode; r: AstNode }
   | { t: 'paren'; child: AstNode };
+
+function bigAbs(n: bigint): bigint {
+  return n < 0n ? -n : n;
+}
+
+function bigGcd(a: bigint, b: bigint): bigint {
+  let x = bigAbs(a);
+  let y = bigAbs(b);
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x === 0n ? 1n : x;
+}
+
+function bitLen(n: bigint): number {
+  const a = bigAbs(n);
+  return a === 0n ? 0 : a.toString(2).length;
+}
+
+function normalizeNumRaw(raw: string): string {
+  const dot = raw.indexOf('.');
+  if (dot < 0) return raw.replace(/^0+(?=\d)/, '');
+  const intPart = raw.slice(0, dot).replace(/^0+(?=\d)/, '');
+  const fracPart = raw.slice(dot + 1).replace(/0+$/, '');
+  return fracPart.length > 0 ? `${intPart}.${fracPart}` : intPart;
+}
+
+function isIntNumNode(n: AstNode): n is { t: 'num'; raw: string; val: number } {
+  return n.t === 'num' && !n.raw.includes('.');
+}
+
+function isApproxLiteralAst(n: AstNode): boolean {
+  if (n.t === 'num') return true;
+  if (n.t === 'unary' && n.op === '-') return isApproxLiteralAst(n.child);
+  if (n.t === 'paren') return isApproxLiteralAst(n.child);
+  if (n.t === 'bin' && n.op === '/') {
+    const isSignedInt = (x: AstNode): boolean => isIntNumNode(x) || (x.t === 'unary' && x.op === '-' && isIntNumNode(x.child));
+    return isSignedInt(n.l) && isSignedInt(n.r);
+  }
+  return false;
+}
+
+function foldCanonicalAst(node: AstNode): AstNode {
+  if (node.t === 'num') {
+    const raw = normalizeNumRaw(node.raw);
+    return { t: 'num', raw, val: Number(raw) };
+  }
+  if (node.t === 'ref') return node;
+  if (node.t === 'unary') {
+    const child = foldCanonicalAst(node.child);
+    if (node.op === '-' && child.t === 'num' && child.raw === '0') return child;
+    return { t: 'unary', op: node.op, child };
+  }
+  if (node.t === 'paren') {
+    const child = foldCanonicalAst(node.child);
+    if (child.t === 'num') return child;
+    return { t: 'paren', child };
+  }
+  const l = foldCanonicalAst(node.l);
+  const r = foldCanonicalAst(node.r);
+  if (node.op === '/' && isIntNumNode(l) && isIntNumNode(r)) {
+    const num = BigInt(l.raw);
+    const den = BigInt(r.raw);
+    if (den > 0n) {
+      const g = bigGcd(num, den);
+      const rn = (num / g).toString();
+      const rd = (den / g).toString();
+      if (rd === '1') return { t: 'num', raw: rn, val: Number(rn) };
+      return {
+        t: 'bin',
+        op: '/',
+        l: { t: 'num', raw: rn, val: Number(rn) },
+        r: { t: 'num', raw: rd, val: Number(rd) },
+      };
+    }
+  }
+  return { t: 'bin', op: node.op, l, r };
+}
 
 export function canonicalizeExpressionFuelCapped(src: string, budget: Budget): { canonical: string; refs: number[]; ast: AstNode } {
   if (src.length === 0) throw new Error('Empty expression.');
@@ -178,22 +267,32 @@ export function canonicalizeExpressionFuelCapped(src: string, budget: Budget): {
     spend(budget);
     const ch = src.charCodeAt(i);
     if (ch === 32 || ch === 9 || ch === 10 || ch === 13) { i++; continue; }
+    // `#` line comment — matches src/dsl/lexer.ts
+    if (ch === 35) {
+      while (i < src.length && src.charCodeAt(i) !== 10) i++;
+      continue;
+    }
     const s = src[i];
     if (s === '+' || s === '-' || s === '*' || s === '/' || s === '^' || s === '~') {
       toks.push({ k: 'op', v: s }); i++; continue;
     }
     if (s === '(') { toks.push({ k: 'lp' }); i++; continue; }
     if (s === ')') { toks.push({ k: 'rp' }); i++; continue; }
-    if ((ch >= 48 && ch <= 57) || ch === 46) {
+    // Match src/dsl/lexer.ts exactly: integer digits required before `.`, digits required after `.`.
+    if (ch >= 48 && ch <= 57) {
       const start = i;
-      let dots = 0;
       let digits = 0;
-      while (i < src.length && ((src.charCodeAt(i) >= 48 && src.charCodeAt(i) <= 57) || src.charCodeAt(i) === 46)) {
-        if (src.charCodeAt(i) === 46) { if (++dots > 1) throw new Error('Malformed number.'); }
-        else if (++digits > MAX_NUMBER_DIGITS) throw new Error('Numeric literal too long.');
+      while (i < src.length && src.charCodeAt(i) >= 48 && src.charCodeAt(i) <= 57) {
+        if (++digits > MAX_NUMBER_DIGITS) throw new Error('Numeric literal too long.');
         i++;
       }
-      if (digits === 0) throw new Error('Invalid decimal literal.');
+      if (i + 1 < src.length && src.charCodeAt(i) === 46 && src.charCodeAt(i + 1) >= 48 && src.charCodeAt(i + 1) <= 57) {
+        i++; // consume '.'
+        while (i < src.length && src.charCodeAt(i) >= 48 && src.charCodeAt(i) <= 57) {
+          if (++digits > MAX_NUMBER_DIGITS) throw new Error('Numeric literal too long.');
+          i++;
+        }
+      }
       const raw = src.slice(start, i);
       toks.push({ k: 'num', v: raw, n: Number(raw) });
       continue;
@@ -236,6 +335,8 @@ export function canonicalizeExpressionFuelCapped(src: string, budget: Budget): {
   const peek = () => toks[pos];
   const next = () => { spend(budget); return toks[pos++]; };
 
+  // Precedence matches src/dsl/parser.ts verbatim:
+  // additive -> multiplicative -> unary -> power -> primary (`-2^2` === `-(2^2)`).
   const parseAdd = (d: number): AstNode => {
     if (d > MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
     let left = parseMul(d + 1);
@@ -247,34 +348,54 @@ export function canonicalizeExpressionFuelCapped(src: string, budget: Budget): {
   };
   const parseMul = (d: number): AstNode => {
     if (d > MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
-    let left = parsePow(d + 1);
+    let left = parseUnary(d + 1);
     while (peek()?.k === 'op' && ((peek() as { v: string }).v === '*' || (peek() as { v: string }).v === '/')) {
       const op = (next() as { k: 'op'; v: '*' | '/' }).v;
-      left = { t: 'bin', op, l: left, r: parsePow(d + 1) };
+      left = { t: 'bin', op, l: left, r: parseUnary(d + 1) };
     }
     return left;
-  };
-  const parsePow = (d: number): AstNode => {
-    if (d > MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
-    const base = parseUnary(d + 1);
-    if (peek()?.k === 'op' && (peek() as { v: string }).v === '^') {
-      next();
-      return { t: 'bin', op: '^', l: base, r: parsePow(d + 1) };
-    }
-    return base;
   };
   const parseUnary = (d: number): AstNode => {
     if (d > MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
     const p = peek();
     if (p?.k === 'op' && p.v === '-') { next(); return { t: 'unary', op: '-', child: parseUnary(d + 1) }; }
-    if (p?.k === 'op' && p.v === '+') { next(); return parseUnary(d + 1); }
-    if (p?.k === 'op' && p.v === '~') { next(); return { t: 'unary', op: '~', child: parsePrimary(d + 1) }; }
-    return parsePrimary(d + 1);
+    return parsePow(d + 1);
+  };
+  const parsePow = (d: number): AstNode => {
+    if (d > MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
+    const base = parsePrimary(d + 1);
+    if (peek()?.k === 'op' && (peek() as { v: string }).v === '^') {
+      next();
+      return { t: 'bin', op: '^', l: base, r: parseUnary(d + 1) };
+    }
+    return base;
+  };
+  const parseApprox = (d: number): AstNode => {
+    if (d > MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
+    const p = peek();
+    if (!p) throw new Error('Expected numeric literal after "~".');
+    if (p.k === 'op' && p.v === '-') {
+      next();
+      const numTok = next();
+      if (!numTok || numTok.k !== 'num') throw new Error('Expected numeric literal after "~-".');
+      return { t: 'unary', op: '~', child: { t: 'unary', op: '-', child: { t: 'num', raw: numTok.v, val: numTok.n } } };
+    }
+    if (p.k === 'num') {
+      next();
+      return { t: 'unary', op: '~', child: { t: 'num', raw: p.v, val: p.n } };
+    }
+    if (p.k === 'lp') {
+      const grp = parsePrimary(d + 1);
+      if (!isApproxLiteralAst(grp)) throw new Error('"~" can only mark a numeric or fraction literal.');
+      return { t: 'unary', op: '~', child: grp };
+    }
+    throw new Error('Expected numeric literal after "~".');
   };
   const parsePrimary = (d: number): AstNode => {
     if (d > MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
     const p = next();
     if (!p) throw new Error('Unexpected end of expression.');
+    if (p.k === 'op' && p.v === '~') return parseApprox(d + 1);
     if (p.k === 'num') return { t: 'num', raw: p.v, val: p.n };
     if (p.k === 'ref') return { t: 'ref', id: p.id, prop: p.prop, vIdx: p.vIdx };
     if (p.k === 'lp') {
@@ -286,8 +407,9 @@ export function canonicalizeExpressionFuelCapped(src: string, budget: Budget): {
     throw new Error('Unexpected token in expression.');
   };
 
-  const ast = parseAdd(0);
+  const parsedAst = parseAdd(0);
   if (pos !== toks.length) throw new Error('Unexpected trailing token.');
+  const ast = foldCanonicalAst(parsedAst);
 
   const emit = (node: AstNode): string => {
     switch (node.t) {
@@ -303,7 +425,24 @@ export function canonicalizeExpressionFuelCapped(src: string, budget: Budget): {
   return { canonical: emit(ast), refs, ast };
 }
 
-function normalizeColor(raw: unknown): string | undefined {
+function hslToRgb(hDeg: number, sPct: number, lPct: number): [number, number, number] {
+  const h = ((hDeg % 360) + 360) % 360;
+  const s = Math.max(0, Math.min(100, sPct)) / 100;
+  const l = Math.max(0, Math.min(100, lPct)) / 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+
+export function normalizeColor(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const s = raw.trim();
   const m = s.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/i);
@@ -314,6 +453,22 @@ function normalizeColor(raw: unknown): string | undefined {
     const a = m[4] != null ? Math.min(1, Math.max(0, Number(m[4]))) : 1;
     return `rgba(${r},${g},${b},${Math.round(a * 1000) / 1000})`;
   }
+  const hsl = s.match(/^hsla?\(\s*(-?\d+(?:\.\d+)?)\s*(?:deg)?\s*(?:,|\s)\s*(\d+(?:\.\d+)?)%\s*(?:,|\s)\s*(\d+(?:\.\d+)?)%(?:\s*(?:,|\/)\s*(0|1|0?\.\d+|\d+(?:\.\d+)?)%?)?\s*\)$/i);
+  if (hsl) {
+    const h = Number(hsl[1]);
+    const sat = Number(hsl[2]);
+    const lig = Number(hsl[3]);
+    let a = 1;
+    if (hsl[4] != null) {
+      a = Number(hsl[4]);
+      if (s.includes('%', s.lastIndexOf(hsl[4]))) a /= 100;
+      a = Math.min(1, Math.max(0, a));
+    }
+    if (Number.isFinite(h) && Number.isFinite(sat) && Number.isFinite(lig) && Number.isFinite(a)) {
+      const [r, g, b] = hslToRgb(h, sat, lig);
+      return `rgba(${r},${g},${b},${Math.round(a * 1000) / 1000})`;
+    }
+  }
   const h = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
   if (h) {
     const x = h[1].length === 3 ? h[1].split('').map((c) => c + c).join('') : h[1];
@@ -322,27 +477,222 @@ function normalizeColor(raw: unknown): string | undefined {
   return undefined;
 }
 
-function evalAstApprox(node: AstNode, lookup: (packed: number) => number): number {
+interface Rat { n: bigint; d: bigint }
+interface CheckedVal {
+  val: number;
+  baseBits: number;
+  rat: Rat | null;
+  approx: boolean;
+}
+
+function makeRat(n: bigint, d: bigint): Rat {
+  if (d === 0n) throw new Error('Division by zero in expression.');
+  const sign = d < 0n ? -1n : 1n;
+  const sn = n * sign;
+  const sd = d * sign;
+  const g = bigGcd(sn, sd);
+  const rn = sn / g;
+  const rd = sd / g;
+  if (bitLen(rn) + bitLen(rd) > MAX_EXACT_BITS) {
+    throw new Error(`Expression exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
+  }
+  return { n: rn, d: rd };
+}
+
+function decimalToRat(raw: string): Rat {
+  const dot = raw.indexOf('.');
+  if (dot < 0) return makeRat(BigInt(raw), 1n);
+  const intPart = raw.slice(0, dot);
+  const fracPart = raw.slice(dot + 1);
+  if (fracPart.length > 600) throw new Error('Decimal literal exceeds exact precision budget.');
+  const den = 10n ** BigInt(fracPart.length);
+  const num = BigInt(intPart + fracPart);
+  return makeRat(num, den);
+}
+
+function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal): CheckedVal {
   switch (node.t) {
-    case 'num': return node.val;
-    case 'ref': return lookup(node.id * 8 + node.vIdx);
-    case 'unary': return node.op === '-' ? -evalAstApprox(node.child, lookup) : evalAstApprox(node.child, lookup);
-    case 'paren': return evalAstApprox(node.child, lookup);
+    case 'num': {
+      const rat = decimalToRat(node.raw);
+      return { val: node.val, baseBits: Math.max(1, bitLen(rat.n), bitLen(rat.d)), rat, approx: false };
+    }
+    case 'ref':
+      return lookup(node.id * 8 + node.vIdx);
+    case 'unary': {
+      const c = evalAstChecked(node.child, lookup);
+      if (node.op === '~') return { val: c.val, baseBits: 1, rat: null, approx: true };
+      return {
+        val: -c.val,
+        baseBits: c.baseBits,
+        rat: c.rat ? { n: -c.rat.n, d: c.rat.d } : null,
+        approx: c.approx,
+      };
+    }
+    case 'paren':
+      return evalAstChecked(node.child, lookup);
     case 'bin': {
-      const l = evalAstApprox(node.l, lookup);
-      const r = evalAstApprox(node.r, lookup);
-      if (node.op === '+') return l + r;
-      if (node.op === '-') return l - r;
-      if (node.op === '*') return l * r;
-      if (node.op === '/') return r === 0 ? NaN : l / r;
-      if (Math.abs(r) > 65536) return NaN;
-      return Math.pow(l, r);
+      const l = evalAstChecked(node.l, lookup);
+      const r = evalAstChecked(node.r, lookup);
+      const approx = l.approx || r.approx;
+      if (node.op === '+') {
+        const rat = !approx && l.rat && r.rat ? makeRat(l.rat.n * r.rat.d + r.rat.n * l.rat.d, l.rat.d * r.rat.d) : null;
+        return {
+          val: l.val + r.val,
+          baseBits: rat ? Math.max(1, bitLen(rat.n), bitLen(rat.d)) : Math.max(l.baseBits, r.baseBits),
+          rat,
+          approx,
+        };
+      }
+      if (node.op === '-') {
+        const rat = !approx && l.rat && r.rat ? makeRat(l.rat.n * r.rat.d - r.rat.n * l.rat.d, l.rat.d * r.rat.d) : null;
+        return {
+          val: l.val - r.val,
+          baseBits: rat ? Math.max(1, bitLen(rat.n), bitLen(rat.d)) : Math.max(l.baseBits, r.baseBits),
+          rat,
+          approx,
+        };
+      }
+      if (node.op === '*') {
+        const rat = !approx && l.rat && r.rat ? makeRat(l.rat.n * r.rat.n, l.rat.d * r.rat.d) : null;
+        return {
+          val: l.val * r.val,
+          baseBits: rat ? Math.max(1, bitLen(rat.n), bitLen(rat.d)) : Math.max(l.baseBits, r.baseBits),
+          rat,
+          approx,
+        };
+      }
+      if (node.op === '/') {
+        if (r.val === 0) return { val: NaN, baseBits: 1, rat: null, approx: true };
+        const rat = !approx && l.rat && r.rat ? makeRat(l.rat.n * r.rat.d, l.rat.d * r.rat.n) : null;
+        return {
+          val: l.val / r.val,
+          baseBits: rat ? Math.max(1, bitLen(rat.n), bitLen(rat.d)) : Math.max(l.baseBits, r.baseBits),
+          rat,
+          approx,
+        };
+      }
+      // Exponentiation (`^`): bound both float magnitude and exact BigInt bit expansion (H2).
+      if (!Number.isFinite(l.val) || !Number.isFinite(r.val) || Math.abs(r.val) > MAX_EXACT_POW_ABS) {
+        throw new Error(`Exponent magnitude exceeds safe limit (${MAX_EXACT_POW_ABS}).`);
+      }
+      const absR = Math.abs(r.val);
+      const intQuot = Math.floor(absR);
+      if (!approx) {
+        if (r.rat && (r.rat.d > MAX_RAT_DEN || bigAbs(r.rat.n) > MAX_RAT_DEN * BigInt(MAX_EXACT_POW_ABS))) {
+          throw new Error('Rational exponent exceeds precision budget.');
+        }
+        const nontrivialBase = l.rat ? (bigAbs(l.rat.n) > 1n || l.rat.d > 1n) : (Math.abs(l.val) !== 0 && Math.abs(l.val) !== 1);
+        if (nontrivialBase && intQuot * l.baseBits > MAX_EXACT_BITS) {
+          throw new Error(`Exponentiation exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
+        }
+      }
+      let outVal: number;
+      if (l.val < 0) {
+        if (r.rat && r.rat.d % 2n === 1n) {
+          const sign = bigAbs(r.rat.n) % 2n === 1n ? -1 : 1;
+          outVal = sign * Math.pow(-l.val, r.val);
+        } else {
+          outVal = Math.pow(l.val, r.val);
+        }
+      } else {
+        outVal = Math.pow(l.val, r.val);
+      }
+      let outRat: Rat | null = null;
+      let outBaseBits = l.baseBits;
+      if (!approx && l.rat && r.rat && r.rat.d === 1n) {
+        const e = r.rat.n;
+        if (e === 0n) {
+          outRat = { n: 1n, d: 1n };
+          outBaseBits = 1;
+        } else {
+          const ae = bigAbs(e);
+          const baseN = e > 0n ? l.rat.n : l.rat.d;
+          const baseD = e > 0n ? l.rat.d : l.rat.n;
+          if (baseD === 0n) throw new Error('Division by zero in negative power.');
+          const pn = baseN ** ae;
+          const pd = baseD ** ae;
+          outRat = makeRat(pn, pd);
+          outBaseBits = Math.max(1, bitLen(outRat.n), bitLen(outRat.d));
+        }
+      }
+      return { val: outVal, baseBits: outBaseBits, rat: outRat, approx: approx || r.rat === null };
     }
   }
 }
 
+function clampFinite(raw: unknown, lo: number, hi: number): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.round(Math.max(lo, Math.min(hi, raw)) * 10_000) / 10_000;
+}
+
+export function sanitizeAnchors(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of ['endTimeNoteId', 'landOnNoteId', 'endPitchNoteId'] as const) {
+    const v = src[key];
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= MAX_NOTE_ID) {
+      out[key] = v;
+    }
+  }
+  if (typeof src.resolvesToBase === 'boolean') out.resolvesToBase = src.resolvesToBase;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function sanitizeMix(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (typeof src.preset === 'string' && SAFE_PRESET_RE.test(src.preset.trim())) out.preset = src.preset.trim();
+  if (typeof src.irPreset === 'string' && ALLOWED_IR_PRESETS.has(src.irPreset)) out.irPreset = src.irPreset;
+  const rev = clampFinite(src.reverbWet, 0, 1); if (rev !== undefined) out.reverbWet = rev;
+  const dt = clampFinite(src.delayTimeSec, 0.01, 2.0); if (dt !== undefined) out.delayTimeSec = dt;
+  const df = clampFinite(src.delayFeedback, 0, 0.92); if (df !== undefined) out.delayFeedback = df;
+  const dw = clampFinite(src.delayWet, 0, 1); if (dw !== undefined) out.delayWet = dw;
+  const tilt = clampFinite(src.masterTiltDb, -6, 6); if (tilt !== undefined) out.masterTiltDb = tilt;
+  const glue = clampFinite(src.masterGlue, 0, 1); if (glue !== undefined) out.masterGlue = glue;
+  const ceil = clampFinite(src.masterCeilingDb, -6, -0.1); if (ceil !== undefined) out.masterCeilingDb = ceil;
+  if (src.channels && typeof src.channels === 'object' && !Array.isArray(src.channels)) {
+    const chansOut: Record<string, Record<string, unknown>> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(src.channels as Record<string, unknown>)) {
+      if (count >= MAX_MIX_CHANNELS) break;
+      const key = k.trim().toLowerCase();
+      if (!key || FORBIDDEN_KEYS.has(key) || !SAFE_INST_RE.test(key)) continue;
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const c = v as Record<string, unknown>;
+      const co: Record<string, unknown> = {};
+      const gain = clampFinite(c.gain, 0, 2); if (gain !== undefined) co.gain = gain;
+      if (typeof c.mute === 'boolean') co.mute = c.mute;
+      if (typeof c.solo === 'boolean') co.solo = c.solo;
+      const pan = clampFinite(c.pan, -1, 1); if (pan !== undefined) co.pan = pan;
+      const width = clampFinite(c.width, 0, 2); if (width !== undefined) co.width = width;
+      const eqL = clampFinite(c.eqLowDb, -12, 12); if (eqL !== undefined) co.eqLowDb = eqL;
+      const eqLM = clampFinite(c.eqLowMidDb, -12, 12); if (eqLM !== undefined) co.eqLowMidDb = eqLM;
+      const eqHM = clampFinite(c.eqHighMidDb, -12, 12); if (eqHM !== undefined) co.eqHighMidDb = eqHM;
+      const eqH = clampFinite(c.eqHighDb, -12, 12); if (eqH !== undefined) co.eqHighDb = eqH;
+      const comp = clampFinite(c.compAmount, 0, 1); if (comp !== undefined) co.compAmount = comp;
+      const rs = clampFinite(c.reverbSend, 0, 1); if (rs !== undefined) co.reverbSend = rs;
+      const ds = clampFinite(c.delaySend, 0, 1); if (ds !== undefined) co.delaySend = ds;
+      if (c.purityMode === 'pure' || c.purityMode === 'expressive') co.purityMode = c.purityMode;
+      const hc = clampFinite(c.humanizeCents, 0, 15); if (hc !== undefined) co.humanizeCents = hc;
+      const hm = clampFinite(c.humanizeMs, 0, 25); if (hm !== undefined) co.humanizeMs = hm;
+      const vd = clampFinite(c.vibratoDepthCents, 0, 100); if (vd !== undefined) co.vibratoDepthCents = vd;
+      const vr = clampFinite(c.vibratoRateHz, 0.1, 20); if (vr !== undefined) co.vibratoRateHz = vr;
+      if (c.engine === 'auto' || c.engine === 'worklet' || c.engine === 'webaudio') co.engine = c.engine;
+      if (typeof c.synthPreset === 'string' && SAFE_PRESET_RE.test(c.synthPreset.trim())) co.synthPreset = c.synthPreset.trim();
+      if (Object.keys(co).length > 0) {
+        chansOut[key] = co;
+        count++;
+      }
+    }
+    if (count > 0) out.channels = chansOut;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationResult {
-  const parsed = parseSafeJson(rawJson, MAX_UPLOAD_BYTES);
+  const parsed = parseSafeJson(rawJson, MAX_UPLOAD_BYTES, MAX_JSON_DEPTH);
   if (!parsed.ok) return parsed;
   const root = parsed.value;
   if (!root || typeof root !== 'object' || Array.isArray(root)) {
@@ -358,6 +708,7 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
 
   let totalFuel = MAX_TOTAL_FUEL;
   const nodes = new Map<number, { refs: number[]; ast: AstNode }>();
+  let repeatAst: AstNode | null = null;
   const compileField = (noteId: number, vIdx: number, raw: unknown, label: string): string | undefined => {
     if (raw === undefined || raw === null || raw === '') return undefined;
     if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error(`${label} must be a string.`);
@@ -387,6 +738,7 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
       const b: Budget = { expr: MAX_EXPR_FUEL, total: totalFuel };
       const rep = canonicalizeExpressionFuelCapped(baseIn.repeat.trim(), b);
       totalFuel = b.total;
+      repeatAst = rep.ast;
       cleanBase.repeat = rep.canonical;
     }
 
@@ -431,7 +783,7 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     return { ok: false, error: e instanceof Error ? e.message : 'Expression validation failed.' };
   }
 
-  // Kahn topological sort over all (noteId, varIndex) nodes for strict cycle rejection + approximate eval.
+  // Kahn topological sort over all (noteId, varIndex) nodes for strict cycle rejection.
   const indeg = new Map<number, number>();
   const revAdj = new Map<number, number[]>();
   for (const [key, info] of nodes) {
@@ -464,20 +816,30 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     return { ok: false, error: 'Dependency cycle detected.' };
   }
 
-  const values = new Map<number, number>();
-  const defaultFor = (packed: number): number => {
+  const values = new Map<number, CheckedVal>();
+  const defaultFor = (packed: number): CheckedVal => {
     const v = packed % 8;
-    if (v === 2) return 440;
-    if (v === 1 || v === 3) return 1;
-    return 0;
+    if (v === 2) return { val: 440, baseBits: 9, rat: { n: 440n, d: 1n }, approx: false };
+    if (v === 1 || v === 3) return { val: 1, baseBits: 1, rat: { n: 1n, d: 1n }, approx: false };
+    return { val: 0, baseBits: 1, rat: { n: 0n, d: 1n }, approx: false };
   };
-  for (const key of order) {
-    const info = nodes.get(key)!;
-    const val = evalAstApprox(info.ast, (dep) => values.get(dep) ?? defaultFor(dep));
-    if (!Number.isFinite(val)) {
-      return { ok: false, error: 'Expression evaluates to a non-finite number (Infinity/NaN or exponent overflow).' };
+  try {
+    for (const key of order) {
+      const info = nodes.get(key)!;
+      const res = evalAstChecked(info.ast, (dep) => values.get(dep) ?? defaultFor(dep));
+      if (!Number.isFinite(res.val)) {
+        return { ok: false, error: 'Expression evaluates to a non-finite number (Infinity/NaN or exponent overflow).' };
+      }
+      values.set(key, res);
     }
-    values.set(key, val);
+    if (repeatAst) {
+      const rr = evalAstChecked(repeatAst, (dep) => values.get(dep) ?? defaultFor(dep));
+      if (!Number.isFinite(rr.val) || rr.val <= 0) {
+        return { ok: false, error: 'baseNote.repeat must evaluate to a finite positive interval.' };
+      }
+    }
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : 'Expression exceeds evaluation budget.' };
   }
 
   const sweep: Array<{ t: number; d: number }> = [];
@@ -489,9 +851,9 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     if (n.measure === true) continue;
     const id = n.id as number;
     if (n.startTime === undefined || n.duration === undefined || n.frequency === undefined) continue;
-    const s = values.get(id * 8) ?? 0;
-    const d = values.get(id * 8 + 1) ?? 0;
-    const f = values.get(id * 8 + 2) ?? 0;
+    const s = values.get(id * 8)?.val ?? 0;
+    const d = values.get(id * 8 + 1)?.val ?? 0;
+    const f = values.get(id * 8 + 2)?.val ?? 0;
     if (d <= 0 || f <= 0) continue;
     soundingCount++;
     if (minHz === null || f < minHz) minHz = f;
@@ -507,7 +869,16 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     if (active > maxPolyphony) maxPolyphony = active;
   }
 
-  const canonicalJson = JSON.stringify({ baseNote: cleanBase, notes: cleanNotes });
+  const canonicalRoot: Record<string, unknown> = { baseNote: cleanBase, notes: cleanNotes };
+  if (typeof obj.instrumentRule === 'string' && SAFE_RULE_RE.test(obj.instrumentRule.trim())) {
+    canonicalRoot.instrumentRule = obj.instrumentRule.trim();
+  }
+  const cleanAnchors = sanitizeAnchors(obj.anchors);
+  if (cleanAnchors) canonicalRoot.anchors = cleanAnchors;
+  const cleanMix = sanitizeMix(obj.mix);
+  if (cleanMix) canonicalRoot.mix = cleanMix;
+
+  const canonicalJson = JSON.stringify(canonicalRoot);
   const byteLength = new TextEncoder().encode(canonicalJson).byteLength;
   return {
     ok: true,
