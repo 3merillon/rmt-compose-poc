@@ -1,8 +1,40 @@
 import { defineConfig } from 'vitepress'
 
+const SITE_URL = 'https://docs.rmt.world'
+const APP_URL = 'https://rmt.world/'
+const DEFAULT_DESCRIPTION = 'Official documentation for Relative Music Theory (RMT) and RMT Compose — a free open-source Just Intonation and microtonal composition studio using exact pitch and time ratios.'
+const OG_IMAGE = 'https://docs.rmt.world/img/workspace-overview.png'
+
+const SECTION_LABELS: Record<string, string> = {
+  'getting-started': 'Getting Started',
+  'user-guide': 'User Guide',
+  'tutorials': 'Tutorials',
+  'reference': 'Reference',
+  'developer': 'Developer Guide',
+  'interface': 'Interface',
+  'notes': 'Working with Notes',
+  'tuning': 'Tuning Systems',
+  'modules': 'Modules',
+  'playback': 'Playback',
+  'beginner': 'Beginner',
+  'intermediate': 'Intermediate',
+  'advanced': 'Advanced',
+  'workflows': 'Workflows',
+  'expressions': 'Expressions',
+  'properties': 'Note Properties',
+  'architecture': 'Architecture',
+  'core': 'Core Systems',
+  'rendering': 'Rendering',
+  'audio': 'Audio',
+  'api': 'API Reference',
+  'contributing': 'Contributing',
+}
+
 export default defineConfig({
-  title: 'RMT Compose',
-  description: 'Documentation for Relative Music Theory Compose - A ratio-based music composition tool',
+  lang: 'en-US',
+  title: 'Relative Music Theory — RMT Compose',
+  titleTemplate: ':title | Relative Music Theory — RMT Compose',
+  description: DEFAULT_DESCRIPTION,
 
   // Dead links fail the build. Every page here is expected to exist — if a link
   // breaks, we want to know at build time, not from a reader.
@@ -10,29 +42,104 @@ export default defineConfig({
 
   // Sitemap for Google indexing
   sitemap: {
-    hostname: 'https://docs.rmt.world'
+    hostname: SITE_URL
   },
 
   head: [
     ['link', { rel: 'icon', href: '/favicon.ico' }],
-    ['meta', { property: 'og:title', content: 'RMT Compose Documentation' }],
-    ['meta', { property: 'og:description', content: 'Learn to compose music using exact ratios and relative music theory' }],
-    ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:image', content: 'https://docs.rmt.world/img/workspace-overview.png' }],
+    ['meta', { name: 'author', content: 'Cyril Monkewitz' }],
+    ['meta', { name: 'robots', content: 'index, follow, max-image-preview:large, max-snippet:-1' }],
+    ['meta', { property: 'og:site_name', content: 'Relative Music Theory — RMT Compose Docs' }],
+    ['meta', { property: 'og:locale', content: 'en_US' }],
+    ['meta', { property: 'og:image', content: OG_IMAGE }],
+    ['meta', { property: 'og:image:width', content: '1640' }],
+    ['meta', { property: 'og:image:height', content: '1100' }],
+    ['meta', { property: 'og:image:alt', content: 'RMT Compose workspace showing a Relative Music Theory score with exact ratio labels' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:title', content: 'RMT Compose Documentation' }],
-    ['meta', { name: 'twitter:description', content: 'Learn to compose music using exact ratios and relative music theory' }],
-    ['meta', { name: 'twitter:image', content: 'https://docs.rmt.world/img/workspace-overview.png' }],
+    ['meta', { name: 'twitter:image', content: OG_IMAGE }],
   ],
 
   transformPageData(pageData) {
     if (pageData.isNotFound) return
+    const isHome = pageData.relativePath === 'index.md'
     const path = pageData.relativePath.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '.html')
-    const url = new URL(path, 'https://docs.rmt.world/').href
+    const url = new URL(path, `${SITE_URL}/`).href
+    const rawTitle = (pageData.frontmatter.title as string | undefined) || pageData.title || 'RMT Compose Documentation'
+    const pageTitle = isHome
+      ? 'Relative Music Theory (RMT) — RMT Compose Documentation'
+      : `${rawTitle} | Relative Music Theory — RMT Compose`
+    const description = (pageData.frontmatter.description as string | undefined) || pageData.description || DEFAULT_DESCRIPTION
+
+    const segments = pageData.relativePath.replace(/(^|\/)index\.md$/, '').replace(/\.md$/, '').split('/').filter(Boolean)
+    const breadcrumbItems: Array<{ '@type': string; position: number; name: string; item: string }> = [
+      { '@type': 'ListItem', position: 1, name: 'Home', item: `${SITE_URL}/` },
+    ]
+    segments.forEach((seg, idx) => {
+      const isLast = idx === segments.length - 1
+      const itemUrl = isLast ? url : `${SITE_URL}/${segments.slice(0, idx + 1).join('/')}/`
+      const label = isLast ? rawTitle : (SECTION_LABELS[seg] ?? seg.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()))
+      breadcrumbItems.push({ '@type': 'ListItem', position: idx + 2, name: label, item: itemUrl })
+    })
+
+    const jsonLd = isHome
+      ? {
+          '@context': 'https://schema.org',
+          '@graph': [
+            {
+              '@type': 'WebSite',
+              name: 'Relative Music Theory — RMT Compose Documentation',
+              alternateName: ['RMT Compose Docs', 'Relative Music Theory Docs'],
+              url: `${SITE_URL}/`,
+              description,
+              inLanguage: 'en-US',
+            },
+            {
+              '@type': 'SoftwareApplication',
+              name: 'RMT Compose',
+              alternateName: 'Relative Music Theory Compose',
+              url: APP_URL,
+              applicationCategory: 'MultimediaApplication',
+              operatingSystem: 'Any (WebGL2 & Web Audio browser)',
+              isAccessibleForFree: true,
+              screenshot: OG_IMAGE,
+              author: { '@type': 'Person', name: 'Cyril Monkewitz', sameAs: ['https://github.com/3merillon/rmt-compose-poc'] },
+              offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+            },
+          ],
+        }
+      : {
+          '@context': 'https://schema.org',
+          '@graph': [
+            {
+              '@type': 'TechArticle',
+              headline: rawTitle,
+              description,
+              url,
+              image: OG_IMAGE,
+              inLanguage: 'en-US',
+              ...(pageData.lastUpdated ? { dateModified: new Date(pageData.lastUpdated).toISOString() } : {}),
+              author: { '@type': 'Person', name: 'Cyril Monkewitz' },
+              publisher: { '@type': 'Person', name: 'Cyril Monkewitz', url: APP_URL },
+              mainEntityOfPage: { '@type': 'WebPage', '@id': url },
+              about: { '@type': 'Thing', name: 'Relative Music Theory', url: `${SITE_URL}/relative-music-theory.html` },
+            },
+            {
+              '@type': 'BreadcrumbList',
+              itemListElement: breadcrumbItems,
+            },
+          ],
+        }
+
     pageData.frontmatter.head = [
       ...(pageData.frontmatter.head ?? []),
       ['link', { rel: 'canonical', href: url }],
-      ['meta', { property: 'og:url', content: url }]
+      ['meta', { property: 'og:type', content: isHome ? 'website' : 'article' }],
+      ['meta', { property: 'og:url', content: url }],
+      ['meta', { property: 'og:title', content: pageTitle }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { name: 'twitter:title', content: pageTitle }],
+      ['meta', { name: 'twitter:description', content: description }],
+      ['script', { type: 'application/ld+json' }, JSON.stringify(jsonLd).replace(/</g, '\\u003c')],
     ]
   },
 
@@ -46,7 +153,8 @@ export default defineConfig({
       { text: 'Tutorials', link: '/tutorials/' },
       { text: 'Reference', link: '/reference/' },
       { text: 'Developer', link: '/developer/' },
-      { text: 'App', link: 'https://www.rmt.world/', target: '_blank' },
+      { text: 'What is RMT?', link: '/relative-music-theory' },
+      { text: 'App', link: 'https://rmt.world/', target: '_blank' },
       { text: '❤️ Donate', link: 'https://buy.stripe.com/7sYeV7aW70eG75I9N6bAs00', target: '_blank' }
     ],
 
@@ -56,6 +164,7 @@ export default defineConfig({
           text: 'Getting Started',
           items: [
             { text: 'Introduction', link: '/getting-started/' },
+            { text: 'What is Relative Music Theory?', link: '/relative-music-theory' },
             { text: 'What’s new in v2', link: '/release-notes' },
             { text: 'Installation', link: '/getting-started/installation' },
             { text: 'First Composition', link: '/getting-started/first-composition' },

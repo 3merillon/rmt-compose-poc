@@ -5,22 +5,149 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
   <meta name="theme-color" content="#15171c">
   <link rel="manifest" href="/manifest.webmanifest">
-  <title>RMT Compose - Universal Relational Music Studio</title>
+  <title>Relative Music Theory — RMT Compose | Free Just Intonation &amp; Microtonal DAW</title>
 
   <!-- SEO Meta Tags -->
-  <meta name="description" content="RMT Compose - A ratio-based music composition tool using Relative Music Theory. Create music with exact frequency ratios, microtonal tunings, and mathematical precision.">
+  <meta name="description" content="Compose with Relative Music Theory (RMT) in your browser. Free open-source Just Intonation and microtonal studio featuring exact pitch ratios, 249 intervals, 60 chords, 118 chord progressions, Rust/WASM audio rendering, and WAV, MIDI/MPE, Scala, DAWproject, and MusicXML export.">
+  <meta name="keywords" content="Relative Music Theory, RMT Compose, RMT music, just intonation DAW, ratio-based music composition, microtonal composer, pure intervals, exact frequency ratios, chord progression library just intonation, 5-limit just intonation, 7-limit, Pythagorean tuning, Bohlen-Pierce, Scala export, MPE, MIDI 2.0">
+  <meta name="author" content="Cyril Monkewitz">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <link rel="canonical" href="https://rmt.world/">
 
   <!-- Open Graph -->
-  <meta property="og:title" content="RMT Compose - Ratio-Based Music Composition">
-  <meta property="og:description" content="Create music with exact frequency ratios, microtonal tunings, and mathematical precision using Relative Music Theory.">
+  <meta property="og:site_name" content="Relative Music Theory — RMT Compose">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Relative Music Theory — RMT Compose | Just Intonation &amp; Microtonal Studio">
+  <meta property="og:description" content="Free browser studio for Relative Music Theory (RMT): write notes as exact frequency and time ratios with 249 intervals, 118 progressions in pure JI &amp; equal temperament, Rust/WASM audio, and DAW export.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://rmt.world/">
+  <meta property="og:image" content="https://rmt.world/screenshot.png">
+  <meta property="og:image:width" content="1640">
+  <meta property="og:image:height" content="1100">
+  <meta property="og:image:alt" content="RMT Compose workspace displaying a Relative Music Theory polyphonic score with exact pitch ratio labels">
 
   <!-- Twitter Card -->
-  <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="RMT Compose - Ratio-Based Music Composition">
-  <meta name="twitter:description" content="Create music with exact frequency ratios, microtonal tunings, and mathematical precision.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Relative Music Theory — RMT Compose">
+  <meta name="twitter:description" content="Free open-source Just Intonation &amp; microtonal music studio built on Relative Music Theory — exact pitch and time ratios, 400+ harmony modules, Rust/WASM studio DSP, and MIDI/MPE/WAV export.">
+  <meta name="twitter:image" content="https://rmt.world/screenshot.png">
+  <meta name="twitter:image:alt" content="RMT Compose workspace showing exact ratio notation">
+
+  <!-- Structured Data -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://rmt.world/#website",
+        "url": "https://rmt.world/",
+        "name": "Relative Music Theory — RMT Compose",
+        "alternateName": ["RMT Compose", "Relative Music Theory", "rmt.world"],
+        "description": "Official web studio for Relative Music Theory (RMT), an exact ratio-based system for music composition.",
+        "inLanguage": "en",
+        "publisher": { "@id": "https://rmt.world/#creator" }
+      },
+      {
+        "@type": "Person",
+        "@id": "https://rmt.world/#creator",
+        "name": "Cyril Monkewitz",
+        "url": "https://rmt.world/",
+        "sameAs": ["https://github.com/3merillon/rmt-compose-poc"]
+      },
+      {
+        "@type": "WebApplication",
+        "@id": "https://rmt.world/#app",
+        "name": "RMT Compose",
+        "alternateName": "Relative Music Theory Compose",
+        "url": "https://rmt.world/",
+        "softwareVersion": "3.0.0",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "Digital Audio Workstation",
+        "operatingSystem": "Any (WebGL2 & Web Audio browser)",
+        "browserRequirements": "Requires JavaScript, WebGL2, and Web Audio API",
+        "isAccessibleForFree": true,
+        "license": "https://rmt.world/license.html",
+        "screenshot": "https://rmt.world/screenshot.png",
+        "codeRepository": "https://github.com/3merillon/rmt-compose-poc",
+        "author": { "@id": "https://rmt.world/#creator" },
+        "description": "Free open-source Relative Music Theory (RMT) composition studio for Just Intonation, microtonal tunings, and equal temperament with exact rational and symbolic expressions, Rust/WASM DSP synthesis, and studio WAV/stem and DAW export.",
+        "featureList": [
+          "Exact relational pitch and rhythm expressions (pure fractions and symbolic roots such as 2^(k/12))",
+          "249 classified musical intervals across 3-limit, 5-limit, 7-limit, 11-limit, 13-limit, shruti, Partch, maqam, Bohlen-Pierce, and equal temperaments",
+          "60 parametric chord shapes and 118 chord progressions compiled in 5-limit JI, 7-limit JI, Pythagorean, or 12-TET",
+          "Forward and backward harmonic drop anchoring with exact comma drift tracking",
+          "Rust/WASM DSP studio audio engine with AudioWorklet playback, SFZ/SF2 sampler, and deterministic WAV/stem ZIP export",
+          "Import and export for MIDI, MPE, MIDI 2.0 UMP, Scala (.scl/.kbm), AnaMark (.tun), MTS-ESP, DAWproject, and MusicXML",
+          "Zero-trust verified local and community module library"
+        ],
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "softwareHelp": {
+          "@type": "CreativeWork",
+          "url": "https://docs.rmt.world/"
+        }
+      },
+      {
+        "@type": "DefinedTerm",
+        "@id": "https://rmt.world/#term-rmt",
+        "name": "Relative Music Theory",
+        "alternateName": "RMT",
+        "description": "A mathematical framework for music composition in which every note defines its pitch, onset time, and duration as exact symbolic relationships—such as rational ratios (3/2, 5/4, 7/4) or exact roots (2^(k/12))—referenced directly to other notes rather than fixed 12-tone equal-tempered slots.",
+        "url": "https://docs.rmt.world/relative-music-theory.html"
+      },
+      {
+        "@type": "FAQPage",
+        "@id": "https://rmt.world/#faq",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "What is Relative Music Theory (RMT)?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Relative Music Theory (RMT) represents every note in a composition through exact symbolic dependencies on other notes—for pitch (frequency ratios such as 3/2, 5/4, or 2^(7/12)), start time, and duration—instead of locking notes to a fixed absolute grid. Updating one anchor note immediately retunes or retimes every dependent voice with zero rounding drift."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How is RMT Compose different from 12-TET piano-roll DAWs?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Traditional piano-roll DAWs quantize harmony to 12 equal semitones per octave and represent time separately from tuning. RMT Compose stores a live dependency graph evaluated with exact arithmetic, allowing pure Just Intonation chords, adaptive tuning chains, comma exploration (such as the 81/80 syntonic comma), Bohlen-Pierce, custom EDOs, and 12-TET inside the same piece."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What intervals, chords, and progressions are built into RMT Compose?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "The built-in Library Browser ships with 249 classified intervals (3-limit through higher prime limits, commas, Indian 22 shruti, Partch 43, maqam, Bohlen-Pierce, and equal temperaments), 60 parametric chord shapes, and 118 cadences and progressions that compile live into 5-limit JI, 7-limit JI, Pythagorean, or exact 12-TET expressions."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Which audio and DAW file formats can RMT Compose export and import?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "RMT Compose exports deterministic 16/24/32-bit studio WAV mixes and multi-track WAV stems via its Rust/WASM DSP engine, plus standard MIDI, MPE, MIDI 2.0 UMP, Scala (.scl/.kbm), AnaMark (.tun), MTS SysEx, DAWproject, and MusicXML. You can also import MIDI/MPE performances, Scala tunings, and local SFZ/SF2 sample instruments."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is RMT Compose free and open source?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. RMT Compose is free to run in any modern WebGL2 and Web Audio browser on desktop or mobile and is released under the MIT License."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
 
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/styles-v3.css">
@@ -161,6 +288,31 @@
     </svg>
   </button>
   
+  <!-- Semantic summary for screen readers and search crawlers -->
+  <main class="sr-only" aria-label="About Relative Music Theory and RMT Compose">
+    <h1>Relative Music Theory — RMT Compose</h1>
+    <p>RMT Compose is a free, open-source browser DAW built around <strong>Relative Music Theory (RMT)</strong>. Instead of fixing notes to 12-tone equal temperament, every note stores exact symbolic pitch, onset, and duration expressions—such as pure Just Intonation fractions (<code>3/2</code>, <code>5/4</code>, <code>7/4</code>) or exact equal-tempered roots (<code>2^(k/12)</code>)—linked forward or backward to other notes in the score.</p>
+    <ul>
+      <li><strong>Harmony &amp; Interval Library:</strong> 249 classified intervals, 60 parametric chord shapes, and 118 chord progressions realizable in 5-limit JI, 7-limit JI, Pythagorean, and 12-TET with tonic-locked or pure-chain comma handling.</li>
+      <li><strong>Backward &amp; Forward Anchoring:</strong> Drop intervals, cadences, and reusable modules to start after a note or resolve cleanly onto a future target note.</li>
+      <li><strong>Studio Audio Engine:</strong> Built-in Rust/WASM DSP AudioWorklet instruments, local SFZ/SF2 microtonal sampler, live mixer, and deterministic 16/24/32-bit WAV and multi-track stem ZIP rendering.</li>
+      <li><strong>DAW Interoperability:</strong> MIDI/MPE import into relational fractions, plus export to MIDI, MPE, MIDI 2.0 UMP, Scala (<code>.scl</code>/<code>.kbm</code>), AnaMark (<code>.tun</code>), DAWproject, and MusicXML.</li>
+    </ul>
+    <nav aria-label="Documentation and project links">
+      <a href="https://docs.rmt.world/relative-music-theory.html">What is Relative Music Theory?</a>
+      <a href="https://docs.rmt.world/">RMT Compose Documentation</a>
+      <a href="https://docs.rmt.world/getting-started/">Getting Started Guide</a>
+      <a href="https://github.com/3merillon/rmt-compose-poc">Source Code on GitHub</a>
+      <a href="/license.html">MIT License</a>
+    </nav>
+  </main>
+  <noscript>
+    <div style="max-width:720px;margin:80px auto;padding:24px;font-family:system-ui,sans-serif;color:#f3f4f6;background:#15171c;border:1px solid #2e3440;border-radius:12px;">
+      <h2>Relative Music Theory — RMT Compose</h2>
+      <p>JavaScript, WebGL2, and Web Audio are required to launch the interactive RMT Compose studio. You can still read the full guide to <a href="https://docs.rmt.world/relative-music-theory.html" style="color:#ffa800;">Relative Music Theory (RMT)</a> and the <a href="https://docs.rmt.world/" style="color:#ffa800;">RMT Compose Documentation</a>.</p>
+    </div>
+  </noscript>
+
   <!-- Main ES6 module entry point -->
   <script type="module" src="/src/main.ts"></script>
 </body>

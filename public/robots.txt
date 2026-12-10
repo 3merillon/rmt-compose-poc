@@ -2,3 +2,4 @@ User-agent: *
 Allow: /
 
 Sitemap: https://rmt.world/sitemap.xml
+Sitemap: https://docs.rmt.world/sitemap.xml

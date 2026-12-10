@@ -385,15 +385,31 @@ html.rmt-resizing *::after {
   color: var(--v3-muted);
 }
 .rmt-pin-unpin {
-  background: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  background: transparent;
   border: none;
-  color: var(--v3-muted);
-  font-size: 13px;
+  border-radius: 0;
+  color: var(--rmt-danger, #ff0000);
+  font-size: 14px;
+  font-weight: bold;
   line-height: 1;
-  padding: 0 1px;
+  text-align: center;
+  padding: 0;
+  margin-left: 1px;
   cursor: pointer;
+  transform-origin: 50% 50%;
+  transition: transform 0.15s ease, text-shadow 0.15s ease;
 }
-.rmt-pin-unpin:hover { color: var(--v3-err); }
+.rmt-pin-unpin:hover {
+  transform: scale(1.25);
+  color: var(--rmt-danger, #ff0000);
+  text-shadow: 0 0 3px rgba(var(--rmt-danger-rgb, 255, 0, 0), 0.5);
+  background: transparent;
+}
 .rmt-pin-browse {
   height: 26px;
   padding: 0 10px;
@@ -1218,4 +1234,86 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
     max-width: calc(100vw - 12px) !important;
     max-height: 76dvh !important;
   }
+}
+
+/* ---- Compact Hub Auth, Turnstile & Moderation Queue controls ---- */
+.rmt-btn-xs {
+  height: 25px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+.rmt-hub-auth-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.rmt-hub-auth-pill {
+  font-size: 11px;
+  color: var(--v3-muted);
+  white-space: nowrap;
+}
+.rmt-hub-auth-pill strong { color: var(--v3-text); }
+.rmt-turnstile-wrap {
+  min-height: 65px;
+  display: flex;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--v3-muted);
+}
+.rmt-mod-panel {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rmt-mod-panel h4 {
+  margin: 6px 0 2px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--v3-accent);
+}
+.rmt-mod-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--v3-border);
+  background: var(--v3-surface-2);
+}
+.rmt-mod-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 220px;
+  font-size: 12px;
+}
+.rmt-mod-meta code {
+  font-size: 11px;
+  color: var(--v3-muted);
+}
+.rmt-mod-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+/* ---- Screen-reader-only semantic overview for the canvas app ---- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

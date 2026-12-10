@@ -20,8 +20,11 @@ import {
 import {
   LoadedZoneInstrument,
   STUDIO_PACK_CATALOG,
+  getSamplesCdnBaseUrl,
   loadLocalSfzFiles,
+  loadRemoteStudioPack,
   parseSf2Zones,
+  setSamplesCdnBaseUrl,
 } from './sfz-sf2-loader.ts';
 import type { WavBitDepth } from './wav-encoder.ts';
 
@@ -37,6 +40,7 @@ let mixState: ScoreMixState = { ...MIX_PRESETS['classical-hall'], channels: {} }
 let sympatheticAmount = 0.045;
 let modalEl: HTMLDivElement | null = null;
 let loadedCustomInstruments: Array<{ name: string; zones: number }> = [];
+const packStatusMap = new Map<string, string>();
 let unsubMeter: (() => void) | null = null;
 
 export function getScoreMixState(): ScoreMixState {
@@ -213,16 +217,30 @@ function renderMixerModal(): void {
           </div>
         </div>
 
-        <details style="font-size:11.5px;color:var(--v3-muted)">
-          <summary style="cursor:pointer;font-weight:600;color:var(--v3-text)">Curated R2 Studio Sample Packs (${STUDIO_PACK_CATALOG.length} manifests ready for CDN upload)</summary>
+        <details style="font-size:11.5px;color:var(--v3-muted)" data-role="r2-packs-details">
+          <summary style="cursor:pointer;font-weight:600;color:var(--v3-text)">Curated R2 Studio Sample Packs (${STUDIO_PACK_CATALOG.length} lazy-streamed packs)</summary>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px">
+            <input type="url" class="rmt-lib-hub-url" data-role="samples-cdn-url" value="${escapeHtml(getSamplesCdnBaseUrl() ?? '')}" placeholder="R2 Samples CDN URL (e.g. https://samples.rmt.world)">
+            <button type="button" class="rmt-btn-sec rmt-btn-xs" data-act="save-samples-cdn">Save CDN URL</button>
+          </div>
           <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:6px;margin-top:6px">
-            ${STUDIO_PACK_CATALOG.map((p) => `
-              <div style="padding:7px 9px;border-radius:8px;background:var(--v3-surface-2);border:1px solid var(--v3-border)">
-                <strong style="color:var(--v3-text)">${escapeHtml(p.name)}</strong>
-                <div>${escapeHtml(p.category)} · ${p.layers} vel layers · ${p.sizeMb} MB · ${escapeHtml(p.license)}</div>
-                <div style="margin-top:2px">${escapeHtml(p.description)}</div>
-              </div>
-            `).join('')}
+            ${STUDIO_PACK_CATALOG.map((p) => {
+              const packState = packStatusMap.get(p.id) ?? (getSamplesCdnBaseUrl() ? 'Ready to stream & cache offline' : 'Set CDN URL above to load');
+              const isIr = p.category === 'Spaces (IRs)';
+              return `
+                <div style="padding:7px 9px;border-radius:8px;background:var(--v3-surface-2);border:1px solid var(--v3-border);display:flex;flex-direction:column;gap:4px">
+                  <strong style="color:var(--v3-text)">${escapeHtml(p.name)}</strong>
+                  <div>${escapeHtml(p.category)} · ${p.layers} vel layers · ${p.sizeMb} MB · ${escapeHtml(p.license)}</div>
+                  <div>${escapeHtml(p.description)}</div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:auto;padding-top:4px">
+                    <span data-pack-status="${escapeHtml(p.id)}" style="font-size:10.5px;opacity:0.85">${escapeHtml(packState)}</span>
+                    ${isIr
+                      ? `<span style="font-size:10.5px;opacity:0.7">IR manifest</span>`
+                      : `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-load-pack="${escapeHtml(p.id)}">Load Pack</button>`}
+                  </div>
+                </div>
+              `;
+            }).join('')}
           </div>
         </details>
       </div>
@@ -346,6 +364,58 @@ function renderMixerModal(): void {
   modalEl.querySelector('[data-act="bounce-stems"]')?.addEventListener('click', () => void runBounce(true));
   modalEl.querySelector('[data-act="load-sf2"]')?.addEventListener('click', () => sf2Input?.click());
   modalEl.querySelector('[data-act="load-sfz"]')?.addEventListener('click', () => sfzInput?.click());
+  modalEl.querySelector('[data-act="save-samples-cdn"]')?.addEventListener('click', () => {
+    const inp = modalEl?.querySelector<HTMLInputElement>('[data-role="samples-cdn-url"]');
+    const raw = inp?.value.trim() ?? '';
+    if (raw && !/^https?:\/\//i.test(raw)) {
+      getPlayerBridge()?.notify('CDN URL must start with https:// or http://', 'error', 3000);
+      return;
+    }
+    setSamplesCdnBaseUrl(raw || null);
+    packStatusMap.clear();
+    renderMixerModal();
+    const details = modalEl?.querySelector<HTMLDetailsElement>('[data-role="r2-packs-details"]');
+    if (details) details.open = true;
+    getPlayerBridge()?.notify(raw ? `Saved sample pack CDN URL` : 'Cleared custom sample pack CDN URL', 'info', 2200);
+  });
+  modalEl.querySelectorAll<HTMLButtonElement>('[data-load-pack]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const pack = STUDIO_PACK_CATALOG.find((p) => p.id === btn.dataset.loadPack);
+      if (!pack) return;
+      const statusNode = modalEl?.querySelector<HTMLElement>(`[data-pack-status="${pack.id}"]`);
+      const setStatus = (msg: string) => {
+        packStatusMap.set(pack.id, msg);
+        if (statusNode) statusNode.textContent = msg;
+      };
+      if (!getSamplesCdnBaseUrl()) {
+        const msg = 'Sample CDN URL is not configured. Set VITE_SAMPLES_CDN_URL or paste your public R2 URL above.';
+        setStatus(msg);
+        getPlayerBridge()?.notify(msg, 'error', 4500);
+        return;
+      }
+      btn.disabled = true;
+      setStatus('Fetching manifest…');
+      try {
+        const { audioContext, instrumentManager } = audioEngine.nodes();
+        const loaded = await loadRemoteStudioPack(audioContext, pack, (prog) => {
+          if (prog.stage === 'downloading') setStatus(`Downloading ${prog.loaded + 1}/${prog.total}…`);
+          else if (prog.stage === 'decoding') setStatus(`Decoding ${prog.loaded}/${prog.total}…`);
+        });
+        instrumentManager.registerInstrument(loaded.instrument);
+        loadedCustomInstruments = [...loadedCustomInstruments.filter((c) => c.name !== loaded.name), { name: loaded.name, zones: loaded.zoneCount }];
+        setStatus(`Loaded as ${loaded.name} (${loaded.zoneCount}z)`);
+        getPlayerBridge()?.notify(`Loaded sample pack "${loaded.name}" (${loaded.zoneCount} zones)`, 'success', 3500);
+        renderMixerModal();
+        const details = modalEl?.querySelector<HTMLDetailsElement>('[data-role="r2-packs-details"]');
+        if (details) details.open = true;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'Pack load failed.';
+        setStatus(msg);
+        getPlayerBridge()?.notify(msg, 'error', 4500);
+        btn.disabled = false;
+      }
+    });
+  });
 }
 
 export function toggleStudioMixer(force?: boolean): void {

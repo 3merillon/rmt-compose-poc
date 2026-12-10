@@ -1,0 +1,14 @@
+# Relative Music Theory — RMT Compose Documentation
+
+> Official documentation for Relative Music Theory (RMT) and RMT Compose, an open-source ratio-based Just Intonation and microtonal composition studio.
+
+- Web Application: https://rmt.world/
+- Explainer — What is Relative Music Theory?: https://docs.rmt.world/relative-music-theory.html
+- Getting Started: https://docs.rmt.world/getting-started/
+- Core Concepts: https://docs.rmt.world/getting-started/concepts.html
+- First Composition: https://docs.rmt.world/getting-started/first-composition.html
+- Pure Ratios Guide: https://docs.rmt.world/user-guide/tuning/ratios.html
+- Equal Temperament Guide: https://docs.rmt.world/user-guide/tuning/equal-temperament.html
+- Expression Syntax Reference: https://docs.rmt.world/reference/expressions/syntax.html
+- Glossary: https://docs.rmt.world/reference/glossary.html
+- Source Code (MIT): https://github.com/3merillon/rmt-compose-poc

@@ -1,3 +1,8 @@
+---
+title: Developer Guide
+description: Architecture and contributor guide for RMT Compose covering the expression compiler, exact symbolic evaluator, WebGL2 renderer, Web Audio scheduler, Rust/WASM modules, and testing.
+---
+
 # Developer guide
 
 RMT Compose reads a score as a graph of expressions, evaluates the changed relationships, draws the result in WebGL2 and schedules sound on a Web Audio clock. The [composer tutorial](/getting-started/first-composition) is a short way to see all four stages in action before changing the code.

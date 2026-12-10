@@ -341,3 +341,178 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
   const name = sfz.name.replace(/\.sfz$/i, '').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase();
   return { name: `sfz-${name}`, instrument: new LoadedZoneInstrument(ctx, `sfz-${name}`, zones), zoneCount: zones.length };
 }
+
+// ---- Optional Remote Cloudflare R2 Studio Sample Packs ----
+
+const SAMPLES_CDN_STORAGE = 'rmt:v3:samplesCdnUrl';
+const SAMPLES_CACHE_NAME = 'rmt-v3-sample-packs';
+
+export interface RemotePackZone {
+  sample: string;
+  rootMidi: number;
+  tuneCents?: number;
+  loKey?: number;
+  hiKey?: number;
+  loVel?: number;
+  hiVel?: number;
+  seqLen?: number;
+  seqPos?: number;
+  volumeDb?: number;
+  loop?: boolean;
+  loopStart?: number;
+  loopEnd?: number;
+  attack?: number;
+  release?: number;
+}
+
+export interface RemotePackManifest {
+  id: string;
+  name: string;
+  version?: number;
+  license?: string;
+  zones: RemotePackZone[];
+}
+
+export interface RemotePackProgress {
+  stage: 'manifest' | 'downloading' | 'decoding';
+  loaded: number;
+  total: number;
+}
+
+export function getSamplesCdnBaseUrl(): string | null {
+  try {
+    const override = localStorage.getItem(SAMPLES_CDN_STORAGE);
+    if (override && /^https?:\/\//i.test(override.trim())) return override.trim().replace(/\/+$/, '');
+  } catch {}
+  const envUrl = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_SAMPLES_CDN_URL;
+  if (envUrl && /^https?:\/\//i.test(envUrl.trim())) return envUrl.trim().replace(/\/+$/, '');
+  return null;
+}
+
+export function setSamplesCdnBaseUrl(url: string | null): void {
+  try {
+    if (!url || !url.trim()) localStorage.removeItem(SAMPLES_CDN_STORAGE);
+    else if (/^https?:\/\//i.test(url.trim())) localStorage.setItem(SAMPLES_CDN_STORAGE, url.trim().replace(/\/+$/, ''));
+  } catch {}
+}
+
+export function isSafeRelativeAssetPath(relPath: string): boolean {
+  if (!relPath || relPath.length > 260) return false;
+  if (relPath.startsWith('/') || relPath.startsWith('//') || relPath.includes('\\')) return false;
+  if (/[:?#\u0000-\u001F\u007F]/.test(relPath)) return false;
+  const parts = relPath.split('/');
+  return parts.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+function resolveSameOriginAssetUrl(baseUrl: string, relPath: string): string {
+  if (!isSafeRelativeAssetPath(relPath)) {
+    throw new Error(`Rejected unsafe sample asset path: "${relPath}".`);
+  }
+  const base = new URL(`${baseUrl.replace(/\/+$/, '')}/`);
+  const resolved = new URL(relPath, base);
+  if (resolved.origin !== base.origin) {
+    throw new Error(`Blocked off-origin sample asset URL for "${relPath}".`);
+  }
+  return resolved.toString();
+}
+
+async function fetchCachedBytes(url: string, expectedOrigin: string): Promise<Response> {
+  let cache: Cache | null = null;
+  try {
+    if (typeof caches !== 'undefined') cache = await caches.open(SAMPLES_CACHE_NAME);
+  } catch {}
+  if (cache) {
+    const hit = await cache.match(url);
+    if (hit && hit.ok) return hit;
+  }
+  const resp = await fetch(url, { mode: 'cors' });
+  if (resp.url) {
+    const finalOrigin = new URL(resp.url).origin;
+    if (finalOrigin !== expectedOrigin) {
+      throw new Error('Blocked cross-origin redirect while loading remote sample pack.');
+    }
+  }
+  if (!resp.ok) {
+    throw new Error(resp.status === 404
+      ? `Pack resource not found (404) at ${url}. Upload it with scripts/upload-sample-pack.mjs.`
+      : `Failed to fetch pack asset (${resp.status}).`);
+  }
+  if (cache) {
+    try { await cache.put(url, resp.clone()); } catch {}
+  }
+  return resp;
+}
+
+/** Lazy-fetch, cache, validate, and decode a remote R2 Studio Sample Pack manifest. */
+export async function loadRemoteStudioPack(
+  ctx: BaseAudioContext,
+  pack: StudioPackDescriptor,
+  onProgress?: (progress: RemotePackProgress) => void,
+): Promise<{ name: string; instrument: LoadedZoneInstrument; zoneCount: number }> {
+  const baseUrl = getSamplesCdnBaseUrl();
+  if (!baseUrl) {
+    throw new Error('Sample CDN URL is not configured. Set VITE_SAMPLES_CDN_URL or paste your public R2 URL above.');
+  }
+  const expectedOrigin = new URL(baseUrl).origin;
+  const manifestUrl = resolveSameOriginAssetUrl(baseUrl, pack.manifestPath);
+  const manifestDir = manifestUrl.slice(0, manifestUrl.lastIndexOf('/') + 1);
+
+  onProgress?.({ stage: 'manifest', loaded: 0, total: 1 });
+  const mResp = await fetchCachedBytes(manifestUrl, expectedOrigin);
+  const manifest = (await mResp.json()) as Partial<RemotePackManifest>;
+  if (!manifest || !Array.isArray(manifest.zones) || manifest.zones.length === 0) {
+    throw new Error(`Manifest for "${pack.name}" contains no playable sample zones.`);
+  }
+
+  const rawZones = manifest.zones.slice(0, 96);
+  const uniqueUrls: string[] = [];
+  const zoneUrlMap = new Map<RemotePackZone, string>();
+  for (const z of rawZones) {
+    if (!z || typeof z.sample !== 'string' || typeof z.rootMidi !== 'number' || !Number.isFinite(z.rootMidi)) continue;
+    const assetUrl = resolveSameOriginAssetUrl(manifestDir, z.sample);
+    zoneUrlMap.set(z, assetUrl);
+    if (!uniqueUrls.includes(assetUrl)) uniqueUrls.push(assetUrl);
+  }
+  if (uniqueUrls.length === 0) {
+    throw new Error(`Manifest for "${pack.name}" has no valid zone definitions.`);
+  }
+
+  const decodedCache = new Map<string, AudioBuffer>();
+  for (let i = 0; i < uniqueUrls.length; i++) {
+    const assetUrl = uniqueUrls[i];
+    onProgress?.({ stage: 'downloading', loaded: i, total: uniqueUrls.length });
+    const aResp = await fetchCachedBytes(assetUrl, expectedOrigin);
+    const bytes = await aResp.arrayBuffer();
+    onProgress?.({ stage: 'decoding', loaded: i + 1, total: uniqueUrls.length });
+    decodedCache.set(assetUrl, await ctx.decodeAudioData(bytes));
+  }
+
+  const zones: DecodedZone[] = [];
+  for (const [z, assetUrl] of zoneUrlMap.entries()) {
+    const buf = decodedCache.get(assetUrl);
+    if (!buf) continue;
+    const rootMidi = Math.max(0, Math.min(127, z.rootMidi));
+    const loopStart = Math.max(0, Number(z.loopStart) || 0);
+    const loopEnd = Math.max(0, Number(z.loopEnd) || 0);
+    zones.push({
+      buffer: buf,
+      rootHz: midiToHz(rootMidi + (Number(z.tuneCents) || 0) / 100),
+      loKey: Math.max(0, Math.min(127, z.loKey ?? 0)),
+      hiKey: Math.max(0, Math.min(127, z.hiKey ?? 127)),
+      loVel: Math.max(0, Math.min(127, z.loVel ?? 0)),
+      hiVel: Math.max(0, Math.min(127, z.hiVel ?? 127)),
+      seqLen: Math.max(1, Number(z.seqLen) || 1),
+      seqPos: Math.max(1, Number(z.seqPos) || 1),
+      gain: Math.pow(10, (Number(z.volumeDb) || 0) / 20),
+      loop: Boolean(z.loop && loopEnd > loopStart),
+      loopStartSec: loopStart / buf.sampleRate,
+      loopEndSec: loopEnd / buf.sampleRate,
+      attack: Math.max(0.002, Number(z.attack) || 0.004),
+      release: Math.max(0.015, Number(z.release) || 0.22),
+    });
+  }
+  if (zones.length === 0) throw new Error(`No decodable sample zones found in "${pack.name}".`);
+  const safeId = pack.id.replace(/[^a-z0-9_-]+/gi, '-').toLowerCase();
+  const name = `pack-${safeId}`;
+  return { name, instrument: new LoadedZoneInstrument(ctx, name, zones), zoneCount: zones.length };
+}

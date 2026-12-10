@@ -15,9 +15,16 @@
       "head_sampling_rate": 0.2
     }
   },
+  // Uncomment after onboarding rmt.world DNS to Cloudflare:
+  // "routes": [
+  //   { "pattern": "hub.rmt.world", "custom_domain": true }
+  // ],
   "vars": {
-    "ALLOWED_ORIGIN": "https://www.rmt.world",
-    "PUBLIC_APP_URL": "https://www.rmt.world",
+    "ALLOWED_ORIGIN": "https://rmt.world,https://www.rmt.world",
+    "PUBLIC_APP_URL": "https://rmt.world",
+    "TURNSTILE_HOSTNAMES": "rmt.world,www.rmt.world",
+    "TURNSTILE_SITE_KEY": "",
+    "ALLOW_LOCAL_DEV_ORIGIN": "false",
     "MAX_UPLOADS_PER_HOUR": "10",
     "TRUST_APPROVAL_THRESHOLD": "3"
   },
@@ -25,14 +32,15 @@
     {
       "binding": "DB",
       "database_name": "rmt-compose-hub-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "ff58f0bf-4614-418c-b279-e02ebfd06d2c",
       "migrations_dir": "migrations"
     }
-  ],
-  "r2_buckets": [
-    {
-      "binding": "BUCKET",
-      "bucket_name": "rmt-compose-hub-blobs"
-    }
   ]
+  // Uncomment after enabling R2 in the Cloudflare Dashboard and creating `rmt-compose-hub-blobs`:
+  // ,"r2_buckets": [
+  //   {
+  //     "binding": "BUCKET",
+  //     "bucket_name": "rmt-compose-hub-blobs"
+  //   }
+  // ]
 }

@@ -1,3 +1,8 @@
+---
+title: User Guide
+description: Complete user guide for RMT Compose covering the workspace, Relative Music Theory expressions, Just Intonation and microtonal tuning systems, the module library, playback, and export.
+---
+
 # User guide
 
 | I want to… | Start here |

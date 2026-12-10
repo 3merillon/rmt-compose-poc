@@ -1,3 +1,8 @@
+---
+title: Tutorials
+description: Hands-on Relative Music Theory composition tutorials in RMT Compose — major scales, pure triads, rhythm ratios, note dependencies, microtonal pieces, and polyphonic cadences.
+---
+
 # Tutorials
 
 Start with a score you can hear. In [Your first composition](/getting-started/first-composition), lengthen a blue bass note in the startup canon and hear its effect on the next entrance. In [Reading the canon and its cadences](/tutorials/workflows/canon-and-cadences), follow a pitch reference forward to the next harmony and listen for a common tone across a chord change.

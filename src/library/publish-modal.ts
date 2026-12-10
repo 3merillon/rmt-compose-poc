@@ -1,13 +1,15 @@
 /**
  * Publish-to-Community modal (runs live zero-trust pre-flight safety verification
- * before enabling submission) + Read-Only Sandbox banner for safely inspecting
- * community pieces without modifying the user's autosave.
+ * and optional lazy explicit Cloudflare Turnstile verification before enabling
+ * submission) + Read-Only Sandbox banner for safely inspecting community pieces
+ * without modifying the user's autosave.
  */
 import {
   ALLOWED_HUB_LICENSES,
   remoteLibraryClient,
   runModuleSafetyPreflight,
   getHubApiBaseUrl,
+  type HubHealth,
   type HubLicense,
   type HubModuleKind,
   type HubUser,
@@ -17,8 +19,60 @@ import { eventBus } from '../utils/event-bus.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
 import { getPlayerBridge } from '../store/player-bridge.ts';
 
+interface TurnstileRenderOptions {
+  sitekey: string;
+  action?: string;
+  theme?: 'light' | 'dark' | 'auto';
+  callback?: (token: string) => void;
+  'expired-callback'?: () => void;
+  'error-callback'?: () => void;
+}
+
+interface TurnstileApi {
+  render: (container: HTMLElement, options: TurnstileRenderOptions) => string;
+  reset: (widgetId?: string) => void;
+  remove: (widgetId?: string) => void;
+}
+
+const TURNSTILE_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+let turnstileLoader: Promise<TurnstileApi> | null = null;
 let modalEl: HTMLDivElement | null = null;
 let bannerEl: HTMLDivElement | null = null;
+
+function getWindowTurnstile(): TurnstileApi | undefined {
+  return (window as unknown as { turnstile?: TurnstileApi }).turnstile;
+}
+
+function loadTurnstileApi(): Promise<TurnstileApi> {
+  const existing = getWindowTurnstile();
+  if (existing) return Promise.resolve(existing);
+  if (turnstileLoader) return turnstileLoader;
+  turnstileLoader = new Promise<TurnstileApi>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = TURNSTILE_SCRIPT_SRC;
+    script.async = true;
+    script.defer = true;
+    script.onload = () => {
+      const api = getWindowTurnstile();
+      if (api) resolve(api);
+      else {
+        turnstileLoader = null;
+        reject(new Error('Cloudflare Turnstile script loaded without API handle.'));
+      }
+    };
+    script.onerror = () => {
+      turnstileLoader = null;
+      reject(new Error('Could not load Cloudflare Turnstile verification script.'));
+    };
+    document.head.appendChild(script);
+  });
+  return turnstileLoader;
+}
+
+function getEnvTurnstileSiteKey(): string {
+  const raw = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_TURNSTILE_SITE_KEY;
+  return raw ? raw.trim() : '';
+}
 
 function syncSandboxBanner(): void {
   const bridge = getPlayerBridge();
@@ -58,7 +112,7 @@ async function openPublishModal(): Promise<void> {
     <section class="rmt-modal-card" role="dialog" aria-modal="true" aria-label="Publish to Community Library">
       <div class="rmt-modal-head">
         <h3>Publish to Community Library</h3>
-        <button type="button" class="rmt-close-x" data-close>×</button>
+        <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
       </div>
       <div class="rmt-modal-body">
         <div class="rmt-preflight-box" data-role="preflight">Running safety &amp; canonical AST verification…</div>
@@ -86,6 +140,7 @@ async function openPublishModal(): Promise<void> {
           <input type="checkbox" data-f="attest">
           <span>I confirm this is my original work or public domain and contains no copyrighted melodies.</span>
         </label>
+        <div class="rmt-turnstile-wrap" data-role="turnstile" style="display:none"></div>
         <div class="rmt-pub-status" data-role="status"></div>
       </div>
       <div class="rmt-modal-foot">
@@ -98,11 +153,25 @@ async function openPublishModal(): Promise<void> {
   document.body.appendChild(overlay);
   modalEl = overlay;
 
-  const close = () => { overlay.remove(); modalEl = null; };
+  let closed = false;
+  let turnstileWidgetId: string | null = null;
+  let activeSiteKey = '';
+  let turnstileToken = '';
+
+  const close = () => {
+    closed = true;
+    if (turnstileWidgetId !== null) {
+      try { getWindowTurnstile()?.remove(turnstileWidgetId); } catch {}
+      turnstileWidgetId = null;
+    }
+    overlay.remove();
+    if (modalEl === overlay) modalEl = null;
+  };
   overlay.addEventListener('click', (e) => { if (e.target === overlay || (e.target as HTMLElement).closest('[data-close]')) close(); });
 
   const preflightEl = overlay.querySelector<HTMLElement>('[data-role="preflight"]')!;
   const authEl = overlay.querySelector<HTMLElement>('[data-role="auth"]')!;
+  const turnstileEl = overlay.querySelector<HTMLElement>('[data-role="turnstile"]')!;
   const statusEl = overlay.querySelector<HTMLElement>('[data-role="status"]')!;
   const submitBtn = overlay.querySelector<HTMLButtonElement>('[data-action="submit"]')!;
   const dlBtn = overlay.querySelector<HTMLButtonElement>('[data-action="download-canonical"]')!;
@@ -111,15 +180,52 @@ async function openPublishModal(): Promise<void> {
 
   let check: SafetyCheckResult | null = null;
   let user: HubUser | null = null;
+  let health: HubHealth | null = null;
 
   const updateButtons = () => {
     dlBtn.disabled = !(check?.ok && check.canonicalJson);
-    submitBtn.disabled = !(check?.ok && user && attestEl.checked && titleEl.value.trim().length >= 2);
+    const turnstileOk = !activeSiteKey || turnstileToken.length > 0;
+    submitBtn.disabled = !(check?.ok && user && attestEl.checked && titleEl.value.trim().length >= 2 && turnstileOk);
   };
   attestEl.addEventListener('change', updateButtons);
   titleEl.addEventListener('input', updateButtons);
 
+  const renderAuthBox = () => {
+    if (!user) {
+      const ghEnabled = health?.providers ? health.providers.github : true;
+      const ggEnabled = health?.providers ? health.providers.google : true;
+      const links: string[] = [];
+      if (ghEnabled) {
+        const gh = remoteLibraryClient.getOAuthLoginUrl('github') || '#';
+        links.push(`<a class="rmt-link-btn" href="${escapeHtml(gh)}">GitHub</a>`);
+      }
+      if (ggEnabled) {
+        const gg = remoteLibraryClient.getOAuthLoginUrl('google') || '#';
+        links.push(`<a class="rmt-link-btn" href="${escapeHtml(gg)}">Google</a>`);
+      }
+      if (links.length === 0) {
+        authEl.innerHTML = `<span class="rmt-lib-foot-muted">Connected to ${escapeHtml(getHubApiBaseUrl() || '')}, but no OAuth sign-in providers are configured on the Worker yet. Export the verified JSON below in the meantime.</span>`;
+      } else {
+        authEl.innerHTML = `Sign in to publish (${escapeHtml(getHubApiBaseUrl() || '')}): ${links.join(' ')}`;
+      }
+      return;
+    }
+    authEl.innerHTML = `<span>Signed in as <strong>@${escapeHtml(user.handle)}</strong> (${escapeHtml(user.role)}). New accounts enter a safety review queue before listing publicly.</span> <button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="signout">Sign out</button>`;
+    authEl.querySelector('[data-action="signout"]')?.addEventListener('click', async () => {
+      if (!user) return;
+      try {
+        await remoteLibraryClient.logout(user.csrfToken);
+        user = null;
+        renderAuthBox();
+        updateButtons();
+      } catch (e) {
+        statusEl.textContent = e instanceof Error ? e.message : 'Sign-out failed.';
+      }
+    });
+  };
+
   check = await runModuleSafetyPreflight(mod.createModuleJSON());
+  if (closed) return;
   if (check.ok && check.stats) {
     preflightEl.className = 'rmt-preflight-box ok';
     preflightEl.innerHTML = `
@@ -136,16 +242,54 @@ async function openPublishModal(): Promise<void> {
     authEl.innerHTML = `<span class="rmt-lib-foot-muted">Hub API URL not configured yet — you can still download the verified canonical JSON for submission, or connect your Worker in the Community tab.</span>`;
   } else {
     try {
-      const me = await remoteLibraryClient.getMe();
-      user = me.user;
-      if (user) {
-        authEl.innerHTML = `Signed in as <strong>@${escapeHtml(user.handle)}</strong> (${escapeHtml(user.role)}). New accounts enter a safety review queue before listing publicly.`;
-      } else {
-        const gh = remoteLibraryClient.getOAuthLoginUrl('github') || '#';
-        const gg = remoteLibraryClient.getOAuthLoginUrl('google') || '#';
-        authEl.innerHTML = `Sign in to publish (${escapeHtml(getHubApiBaseUrl() || '')}): <a class="rmt-link-btn" href="${escapeHtml(gh)}">GitHub</a> <a class="rmt-link-btn" href="${escapeHtml(gg)}">Google</a>`;
+      const [meRes, healthRes] = await Promise.all([
+        remoteLibraryClient.getMe(),
+        remoteLibraryClient.getHealth().catch(() => null),
+      ]);
+      if (closed) return;
+      user = meRes.user;
+      health = healthRes;
+      if (health?.storage === 'd1' && health.maxBlobBytes && check.ok && check.byteLength > health.maxBlobBytes) {
+        preflightEl.className = 'rmt-preflight-box err';
+        preflightEl.innerHTML += `<div class="rmt-pf-warn">Exceeds current D1 fallback limit (${Math.round(health.maxBlobBytes / 1024)} KB). Bind the R2 bucket on the Worker for up to 2 MiB scores.</div>`;
+      }
+      renderAuthBox();
+
+      activeSiteKey = (health?.turnstileSiteKey || getEnvTurnstileSiteKey()).trim();
+      if (user && activeSiteKey) {
+        turnstileEl.style.display = 'block';
+        turnstileEl.textContent = 'Loading bot-protection check…';
+        updateButtons();
+        try {
+          const api = await loadTurnstileApi();
+          if (closed) return;
+          turnstileEl.textContent = '';
+          turnstileWidgetId = api.render(turnstileEl, {
+            sitekey: activeSiteKey,
+            action: 'publish_module',
+            theme: 'dark',
+            callback: (token: string) => {
+              turnstileToken = token;
+              if (statusEl.textContent.includes('Verification')) statusEl.textContent = '';
+              updateButtons();
+            },
+            'expired-callback': () => {
+              turnstileToken = '';
+              statusEl.textContent = 'Verification expired — please complete the check again.';
+              updateButtons();
+            },
+            'error-callback': () => {
+              turnstileToken = '';
+              statusEl.textContent = 'Verification check failed — please retry.';
+              updateButtons();
+            },
+          });
+        } catch (err) {
+          turnstileEl.textContent = err instanceof Error ? err.message : 'Unable to load Turnstile verification.';
+        }
       }
     } catch (e) {
+      if (closed) return;
       authEl.textContent = `Hub unreachable: ${e instanceof Error ? e.message : String(e)}`;
     }
   }
@@ -163,6 +307,10 @@ async function openPublishModal(): Promise<void> {
 
   submitBtn.addEventListener('click', async () => {
     if (!check?.ok || !check.canonicalScore || !user) return;
+    if (activeSiteKey && !turnstileToken) {
+      statusEl.textContent = 'Please complete the verification check first.';
+      return;
+    }
     submitBtn.disabled = true;
     statusEl.textContent = 'Validating on edge Worker and storing canonical version…';
     try {
@@ -177,13 +325,18 @@ async function openPublishModal(): Promise<void> {
         license,
         tags,
         attestedOriginal: true,
+        turnstileToken: turnstileToken || undefined,
         score: check.canonicalScore,
       }, user.csrfToken);
       bridge?.notify(`Published "${res.module.title}" (${res.module.status})!`, 'success', 4500);
       close();
     } catch (e) {
       statusEl.textContent = e instanceof Error ? e.message : 'Publish failed.';
-      submitBtn.disabled = false;
+      if (turnstileWidgetId !== null) {
+        turnstileToken = '';
+        try { getWindowTurnstile()?.reset(turnstileWidgetId); } catch {}
+      }
+      updateButtons();
     }
   });
 }

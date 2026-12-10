@@ -1,3 +1,8 @@
+---
+title: Expression & Schema Reference
+description: Technical reference for Relative Music Theory expressions in RMT Compose — syntax, operators, fraction and symbolic power API, note variables, module JSON schema, and glossary.
+---
+
 # Reference
 
 A note’s **frequency**, **start time** and **duration** place it in the score. **Amplitude**, **attack** and **release** shape its sound. The BaseNote supplies a common origin and time unit. Use the following pages to look up a field or diagnose an expression.

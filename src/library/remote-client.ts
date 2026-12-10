@@ -40,6 +40,43 @@ export interface HubModuleStats {
   heavyWarning: boolean;
 }
 
+export interface HubHealth {
+  ok: boolean;
+  service: string;
+  storage?: 'r2' | 'd1';
+  maxBlobBytes?: number;
+  providers?: { github: boolean; google: boolean };
+  turnstileSiteKey?: string | null;
+}
+
+export type ModDecision = 'approve' | 'unlist' | 'remove' | 'ban_hash';
+
+export interface ModQueuePendingItem {
+  id: string;
+  slug: string;
+  kind: HubModuleKind;
+  title: string;
+  description: string;
+  license: HubLicense;
+  latest_version: number;
+  note_count: number;
+  created_at: string;
+  author_handle: string;
+}
+
+export interface ModQueueReportItem {
+  id: string;
+  module_id: string;
+  reason: string;
+  details: string;
+  created_at: string;
+  reporter_handle: string;
+  module_slug: string;
+  module_title: string;
+  module_status: string;
+  module_version: number;
+}
+
 export interface HubModuleSummary {
   id: string;
   slug: string;
@@ -56,6 +93,7 @@ export interface HubModuleSummary {
   tags: string[];
   starsCount: number;
   pinsCount: number;
+  viewerStarred?: boolean;
   stats: HubModuleStats;
   createdAt: string;
   updatedAt: string;
@@ -404,8 +442,13 @@ export const remoteLibraryClient = {
   isConfigured: () => getHubApiBaseUrl() !== null,
   getOAuthLoginUrl: (provider: 'github' | 'google') => {
     const base = getHubApiBaseUrl();
-    return base ? `${base}/auth/${provider}` : null;
+    if (!base) return null;
+    const ret = typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
+      ? `?redirect_to=${encodeURIComponent(window.location.origin)}`
+      : '';
+    return `${base}/auth/${provider}${ret}`;
   },
+  getHealth: () => hubFetch<HubHealth>('/health'),
   getMe: () => hubFetch<{ user: HubUser | null }>('/auth/me'),
   logout: (csrfToken: string) => hubFetch<{ ok: boolean }>('/auth/logout', {
     method: 'POST',
@@ -448,9 +491,19 @@ export const remoteLibraryClient = {
     method: 'POST',
     headers: { 'X-CSRF-Token': csrfToken },
   }),
-  reportModule: (slug: string, reason: string, details: string, csrfToken: string) => hubFetch<{ ok: boolean }>(`/modules/${encodeURIComponent(slug)}/report`, {
+  reportModule: (slug: string, reason: string, details: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId?: string }>(`/modules/${encodeURIComponent(slug)}/report`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
     body: JSON.stringify({ reason, details }),
+  }),
+  getModQueue: () => hubFetch<{ pending: ModQueuePendingItem[]; reports: ModQueueReportItem[] }>('/mod/queue'),
+  decideModModule: (moduleId: string, decision: ModDecision, reason: string, csrfToken: string) => hubFetch<{ ok: boolean; decision: ModDecision }>(`/mod/modules/${encodeURIComponent(moduleId)}/decision`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+    body: JSON.stringify({ decision, reason }),
+  }),
+  dismissModReport: (reportId: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId: string }>(`/mod/reports/${encodeURIComponent(reportId)}/dismiss`, {
+    method: 'POST',
+    headers: { 'X-CSRF-Token': csrfToken },
   }),
 };
