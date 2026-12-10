@@ -27,6 +27,7 @@ import { settingsStore } from './settings-store.ts';
 import { SCALE_HARD_MIN, SCALE_HARD_MAX, scaleStep, TEMPO_HARD_MIN, TEMPO_HARD_MAX, VOICE_LIMITS } from './settings-schema.ts';
 import { THEME_PRESETS, getPreset } from '../theme/presets.ts';
 import { eventBus } from '../utils/event-bus.ts';
+import { getInstrumentManager } from '../store/app-state.ts';
 import { moduleSnapshot } from '../store/history.ts';
 import { showConfirmation } from '../utils/confirm-dialog.ts';
 import {
@@ -100,10 +101,22 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'scale', label: 'Scale' },
 ];
 
-// Instrument list for the Audio tab default-instrument selector. Kept in sync
-// with the built-in instruments; the audio phase can replace this with a live
-// query if desired.
-const INSTRUMENTS = ['sine-wave', 'square-wave', 'sawtooth-wave', 'triangle-wave', 'organ', 'vibraphone', 'fm-epiano', 'harmonium', 'harmonium-soft', 'piano', 'violin'];
+// Fallback list used only if InstrumentManager has not registered instruments yet.
+const FALLBACK_INSTRUMENTS = [
+  'sine-wave', 'square-wave', 'sawtooth-wave', 'triangle-wave',
+  'organ', 'vibraphone', 'fm-epiano', 'harmonium', 'harmonium-soft',
+  'piano', 'violin',
+  'studio-grand', 'studio-va-lead', 'studio-tz-fm',
+  'studio-pipe-organ', 'studio-spectral-bp', 'studio-plucked-wg',
+];
+
+function liveInstrumentOptions(): string[] {
+  try {
+    const list = getInstrumentManager()?.getAvailableInstruments();
+    if (Array.isArray(list) && list.length > 0) return [...list].sort();
+  } catch {}
+  return [...FALLBACK_INSTRUMENTS].sort();
+}
 
 // Quick-pick intervals for the Arrows tab (name, n, d).
 const ARROW_PRESETS: [string, number, number][] = [
@@ -465,7 +478,24 @@ function buildAudioTab(container: HTMLElement) {
     volOut.textContent = pct(value);
   }));
 
-  container.appendChild(row('Default instrument', select('audio.defaultInstrument', INSTRUMENTS)));
+  {
+    const instSel = select('audio.defaultInstrument', liveInstrumentOptions());
+    const repopulate = () => {
+      const cur = String(settingsStore.get('audio.defaultInstrument') ?? 'sine-wave');
+      const opts = liveInstrumentOptions();
+      if (cur && !opts.includes(cur)) opts.unshift(cur);
+      instSel.innerHTML = '';
+      for (const name of opts) {
+        const o = el('option', null, name);
+        o.value = name;
+        if (name === cur) o.selected = true;
+        instSel.appendChild(o);
+      }
+      instSel.value = cur;
+    };
+    disposers.push(eventBus.on('instruments:changed', repopulate));
+    container.appendChild(row('Default instrument', instSel));
+  }
 
   {
     // Stored as a number, so not the generic select() (which stores the option's string).

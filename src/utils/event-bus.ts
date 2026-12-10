@@ -20,6 +20,7 @@ export interface HistoryRestore {
 }
 export interface AppEvents {
   'audio:masterVolumeInput': [{value: number}];
+  'instruments:changed': [];
   'display:transposition': [{pass: number; factor: ExactValue | null}];
   'history:capture': [HistoryCapture];
   'history:seedIfEmpty': [HistoryCapture];

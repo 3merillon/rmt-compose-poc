@@ -672,7 +672,9 @@ function buildInstrumentControl(value: InspectorRow, note: Note, externalFunctio
   saveButton.style.display = 'none';
   saveButton.style.marginTop = '5px';
 
-  select.addEventListener('input', () => (saveButton.style.display = 'block'));
+  const showSave = () => { saveButton.style.display = 'block'; };
+  select.addEventListener('input', showSave);
+  select.addEventListener('change', showSave);
 
   saveButton.addEventListener('click', () => {
     try {
@@ -681,6 +683,7 @@ function buildInstrumentControl(value: InspectorRow, note: Note, externalFunctio
       if (!moduleInstance) return;
       const newValue = select.value;
       note.setVariable('instrument', newValue);
+      if (moduleInstance?.markNoteDirty) moduleInstance.markNoteDirty(note.id);
       const evaluated = moduleInstance.evaluateModule();
       setEvaluatedNotes(evaluated);
       if (typeof externalFunctions.updateVisualNotes === 'function') {

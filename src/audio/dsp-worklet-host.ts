@@ -57,6 +57,7 @@ export function programForInstrument(name: string): { program: number; spectralP
 
 let cachedWasmBytes: ArrayBuffer | null = null;
 let workletNode: AudioWorkletNode | null = null;
+let workletInitPromise: Promise<AudioWorkletNode | null> | null = null;
 let workletStatus: 'idle' | 'loading' | 'ready' | 'fallback' = 'idle';
 let nextVoiceId = 1;
 const meterListeners = new Set<(m: { peak: number; rms: number }) => void>();
@@ -80,41 +81,47 @@ export async function fetchDspWasmBytes(url = '/wasm/rmt_dsp.wasm'): Promise<Arr
 
 export async function ensureDspWorklet(ctx: AudioContext, destination: AudioNode): Promise<AudioWorkletNode | null> {
   if (workletNode && workletStatus === 'ready') return workletNode;
+  if (workletInitPromise) return workletInitPromise;
   if (workletStatus === 'fallback' || typeof ctx.audioWorklet === 'undefined') {
     workletStatus = 'fallback';
     return null;
   }
   workletStatus = 'loading';
-  try {
-    const [wasmBytes] = await Promise.all([
-      fetchDspWasmBytes(),
-      ctx.audioWorklet.addModule('/worklets/rmt-dsp-processor.js'),
-    ]);
-    const node = new AudioWorkletNode(ctx, 'rmt-dsp-processor', {
-      numberOfInputs: 0,
-      numberOfOutputs: 1,
-      outputChannelCount: [2],
-      processorOptions: { wasmBytes },
-    },);
-    node.port.onmessage = (e) => {
-      const m = e.data;
-      if (!m) return;
-      if (m.type === 'meter') {
-        for (const fn of meterListeners) fn({ peak: m.peak, rms: m.rms });
-      } else if (m.type === 'error') {
-        console.warn('[rmt-dsp] AudioWorklet error:', m.message);
-        workletStatus = 'fallback';
-      }
-    };
-    node.connect(destination);
-    workletNode = node;
-    workletStatus = 'ready';
-    return node;
-  } catch (e) {
-    console.warn('[rmt-dsp] Falling back to built-in Web Audio synthesis:', e);
-    workletStatus = 'fallback';
-    return null;
-  }
+  workletInitPromise = (async () => {
+    try {
+      const [wasmBytes] = await Promise.all([
+        fetchDspWasmBytes(),
+        ctx.audioWorklet.addModule('/worklets/rmt-dsp-processor.js'),
+      ]);
+      const node = new AudioWorkletNode(ctx, 'rmt-dsp-processor', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: { wasmBytes },
+      });
+      node.port.onmessage = (e) => {
+        const m = e.data;
+        if (!m) return;
+        if (m.type === 'meter') {
+          for (const fn of meterListeners) fn({ peak: m.peak, rms: m.rms });
+        } else if (m.type === 'error') {
+          console.warn('[rmt-dsp] AudioWorklet error:', m.message);
+          workletStatus = 'fallback';
+        }
+      };
+      node.connect(destination);
+      workletNode = node;
+      workletStatus = 'ready';
+      return node;
+    } catch (e) {
+      console.warn('[rmt-dsp] Falling back to built-in Web Audio synthesis:', e);
+      workletStatus = 'fallback';
+      return null;
+    } finally {
+      workletInitPromise = null;
+    }
+  })();
+  return workletInitPromise;
 }
 
 export function pushMixToWorklet(mix: ScoreMixState, sympathetic = 0.045): void {
@@ -147,10 +154,14 @@ export class StudioDspInstrument implements Instrument {
   type = 'dsp';
   articulation: string;
   private ctx: BaseAudioContext;
+  private destination: AudioNode | null;
   private program: number;
   private spectralPeriod: number;
   private brightness: number;
   private getChannelMix: () => ChannelMixState;
+  private isChannelAudible: () => boolean;
+  private onWorkletReady?: () => void;
+  private lastVoicePeakSetter: ((peak: number) => void) | null = null;
 
   constructor(
     ctx: BaseAudioContext,
@@ -160,14 +171,25 @@ export class StudioDspInstrument implements Instrument {
     getChannelMix: () => ChannelMixState,
     spectralPeriod = 2.0,
     brightness = 0.78,
+    opts: { destination?: AudioNode; isChannelAudible?: () => boolean; onWorkletReady?: () => void } = {},
   ) {
     this.ctx = ctx;
+    this.destination = opts.destination ?? null;
     this.name = name;
     this.program = program;
     this.articulation = articulation;
     this.getChannelMix = getChannelMix;
+    this.isChannelAudible = opts.isChannelAudible ?? (() => !getChannelMix().mute);
+    this.onWorkletReady = opts.onWorkletReady;
     this.spectralPeriod = spectralPeriod;
     this.brightness = brightness;
+  }
+
+  async prepare(): Promise<void> {
+    if (this.ctx instanceof AudioContext && this.destination) {
+      const node = await ensureDspWorklet(this.ctx, this.destination);
+      if (node) this.onWorkletReady?.();
+    }
   }
 
   getEnvelopeSettings(): Envelope {
@@ -178,6 +200,7 @@ export class StudioDspInstrument implements Instrument {
   }
 
   createOscillator(frequency: number): Voice {
+    this.lastVoicePeakSetter = null;
     // OfflineAudioContext or fallback path uses crisp pure-pitch harmonic Web Audio oscillators.
     if (!workletNode || workletStatus !== 'ready' || !(this.ctx instanceof AudioContext)) {
       const osc = this.ctx.createOscillator();
@@ -198,8 +221,26 @@ export class StudioDspInstrument implements Instrument {
     let offTimer: ReturnType<typeof setTimeout> | null = null;
     let endTimer: ReturnType<typeof setTimeout> | null = null;
     let onendedCb: Voice['onended'] = null;
+    let scheduledStart = 0;
+    let started = false;
+    let stopped = false;
+    let hasInitialStop = false;
+    let endedFired = false;
+    let voiceGainScale = 1;
+    this.lastVoicePeakSetter = (peak: number) => {
+      voiceGainScale = Math.max(0, Math.min(3, peak / 0.2));
+    };
+    const emitEnded = () => {
+      if (endedFired) return;
+      endedFired = true;
+      if (onendedCb) {
+        try { onendedCb.call(null as unknown as AudioScheduledSourceNode, new Event('ended')); } catch {}
+      }
+    };
     const fireOn = () => {
-      if (ch.mute) return;
+      onTimer = null;
+      if (stopped || !this.isChannelAudible()) return;
+      started = true;
       const purity = ch.purityMode ?? 'pure';
       const vibDepth = purity === 'expressive' ? (ch.vibratoDepthCents ?? 6) : 0;
       const detune = purity === 'expressive' && (ch.humanizeCents ?? 0) > 0
@@ -211,7 +252,7 @@ export class StudioDspInstrument implements Instrument {
         id: vid,
         program: this.program,
         freq: playHz,
-        gain: 0.32 * (ch.gain ?? 1),
+        gain: Math.min(1.0, 0.32 * voiceGainScale * (ch.gain ?? 1)),
         pan: ch.pan ?? 0,
         brightness: this.brightness,
         attack: env.attack ?? 0.005,
@@ -226,24 +267,39 @@ export class StudioDspInstrument implements Instrument {
     return {
       frequency: { value: frequency },
       start(when: number) {
+        if (stopped) return;
+        scheduledStart = when;
         const delayMs = Math.max(0, (when - ctx.currentTime) * 1000);
         if (delayMs < 4) fireOn();
         else onTimer = setTimeout(fireOn, delayMs);
       },
       stop(when: number) {
+        const isEarlyCancel = hasInitialStop;
+        hasInitialStop = true;
+        if (offTimer) { clearTimeout(offTimer); offTimer = null; }
+        if (endTimer) { clearTimeout(endTimer); endTimer = null; }
+        if (!started && when <= scheduledStart + 0.004) {
+          stopped = true;
+          if (onTimer) { clearTimeout(onTimer); onTimer = null; }
+          endTimer = setTimeout(emitEnded, 0);
+          return;
+        }
         const relMs = (env.release ?? 0.22) * 1000;
-        const offMs = Math.max(0, (when - ctx.currentTime) * 1000 - relMs);
-        offTimer = setTimeout(() => { node.port.postMessage({ type: 'noteOff', id: vid }); }, offMs);
-        endTimer = setTimeout(() => {
-          if (onendedCb) { try { onendedCb.call(null as unknown as AudioScheduledSourceNode, new Event('ended')); } catch {} }
-        }, offMs + relMs + 30);
+        const offMs = Math.max(0, (when - ctx.currentTime) * 1000 - (isEarlyCancel ? 0 : relMs));
+        offTimer = setTimeout(() => {
+          offTimer = null;
+          stopped = true;
+          if (started) node.port.postMessage({ type: 'noteOff', id: vid });
+        }, offMs);
+        endTimer = setTimeout(emitEnded, offMs + (isEarlyCancel ? 30 : relMs + 30));
       },
       connect(dest: AudioNode) { return dest; },
       disconnect() {
-        if (onTimer) clearTimeout(onTimer);
-        if (offTimer) clearTimeout(offTimer);
-        if (endTimer) clearTimeout(endTimer);
-        node.port.postMessage({ type: 'noteOff', id: vid });
+        stopped = true;
+        if (onTimer) { clearTimeout(onTimer); onTimer = null; }
+        if (offTimer) { clearTimeout(offTimer); offTimer = null; }
+        if (endTimer) { clearTimeout(endTimer); endTimer = null; }
+        if (started) node.port.postMessage({ type: 'noteOff', id: vid });
       },
       get onended() { return onendedCb; },
       set onended(fn) { onendedCb = fn; },
@@ -251,6 +307,8 @@ export class StudioDspInstrument implements Instrument {
   }
 
   applyEnvelope(gain: GainNode, start: number, duration: number, peak = 1, shape: NoteShape | null = null): void {
+    this.lastVoicePeakSetter?.(peak);
+    this.lastVoicePeakSetter = null;
     applyVoiceEnvelope(gain, start, duration, peak, this.getEnvelopeSettings(), shape);
   }
 

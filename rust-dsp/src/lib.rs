@@ -297,21 +297,27 @@ impl DspEngine {
         };
 
         let mut wg_slot = 0u8;
+        let mut wg_init_pos = 0u16;
         if program == 5 {
             wg_slot = (self.next_wg % 24) as u8;
             self.next_wg = self.next_wg.wrapping_add(1);
-            let period_s = ((self.sr / freq) as usize).clamp(4, WG_MAX - 2);
+            let pi = ((self.sr / freq).clamp(4.0, (WG_MAX - 3) as f64)) as usize;
+            let seed_len = (pi + 1).min(WG_MAX - 1);
             let base = (wg_slot as usize) * WG_MAX;
+            self.wg_bufs[base..base + WG_MAX].fill(0.0);
             let mut sum = 0.0f32;
-            for k in 0..period_s {
+            for k in 0..seed_len {
                 let s = self.next_noise();
                 self.wg_bufs[base + k] = s;
                 sum += s;
             }
-            let mean = sum / (period_s as f32);
-            for k in 0..period_s {
+            let mean = sum / (seed_len as f32);
+            for k in 0..seed_len {
                 self.wg_bufs[base + k] -= mean;
             }
+            // Start write cursor immediately past the seeded noise so the backward delay tap
+            // reads indices [0..seed_len) instead of zeros overwriting the pluck burst.
+            wg_init_pos = (seed_len % WG_MAX) as u16;
         }
 
         self.voices[idx] = Voice {
@@ -346,7 +352,7 @@ impl DspEngine {
             sym_y1: 0.0,
             sym_y2: 0.0,
             wg_slot,
-            wg_pos: 0,
+            wg_pos: wg_init_pos,
             wg_lp: 0.0,
         };
     }
@@ -749,5 +755,25 @@ mod tests {
         assert_eq!(a, b, "DSP render must be bit-deterministic");
         let max_abs = a.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
         assert!(max_abs <= 0.892 && max_abs > 0.1, "ceiling violated or silent: {}", max_abs);
+    }
+
+    #[test]
+    fn all_six_programs_produce_audible_finite_signal() {
+        for prog in 0..=5u8 {
+            let mut e = DspEngine::new(48_000.0);
+            e.set_space_preset(0, 0.0);
+            e.set_master(0.92, 0.0, 0.89, 0.0);
+            let period = if prog == 4 { 3.0 } else { 2.0 };
+            e.note_on(1, prog, 263.0, 0.35, 0.0, 0.75, 0.004, 0.22, 0.0, 0.0, 0.0, 5.2, period);
+            let mut peak = 0.0f32;
+            for _ in 0..40 {
+                e.render_block(128);
+                for &s in &e.out_l[..128] {
+                    assert!(s.is_finite(), "program {} produced non-finite sample", prog);
+                    peak = peak.max(s.abs());
+                }
+            }
+            assert!(peak > 0.05 && peak <= 0.895, "program {} unexpected peak {}", prog, peak);
+        }
     }
 }

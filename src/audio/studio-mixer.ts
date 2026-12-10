@@ -5,6 +5,7 @@
 import type { ChannelMixState, ScoreMixState } from '../model-types.ts';
 import { isMeasureNote } from '../note.ts';
 import { audioEngine } from '../player/audio-engine.ts';
+import { settingsStore } from '../settings/settings-store.ts';
 import { getPlayerBridge } from '../store/player-bridge.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
@@ -64,6 +65,98 @@ function getOrCreateChannel(name: string): ChannelMixState {
     };
   }
   return mixState.channels[k];
+}
+
+const BUILTIN_STUDIO_INSTRUMENTS: ReadonlyArray<[string, number, string, number, number, string]> = [
+  ['studio-grand', 0, 'struck', 2.0, 0.78, 'Grand Piano'],
+  ['studio-va-lead', 1, 'sustained', 2.0, 0.75, 'Analog Lead'],
+  ['studio-tz-fm', 2, 'struck', 2.0, 0.82, 'Through-Zero FM'],
+  ['studio-pipe-organ', 3, 'sustained', 2.0, 0.72, 'Pipe Organ'],
+  ['studio-spectral-bp', 4, 'sustained', 3.0, 0.76, 'Bohlen-Pierce'],
+  ['studio-plucked-wg', 5, 'struck', 2.0, 0.75, 'Plucked String'],
+];
+
+function isChannelAudible(name: string): boolean {
+  const ch = getOrCreateChannel(name);
+  if (ch.mute) return false;
+  const all = Object.values(mixState.channels ?? {});
+  const anySolo = all.some((c) => c.solo);
+  return !anySolo || Boolean(ch.solo);
+}
+
+async function previewInstrumentTriad(name: string): Promise<void> {
+  const { audioContext, instrumentManager, generalVolumeGainNode } = audioEngine.nodes();
+  if (audioContext.state === 'suspended') await audioContext.resume();
+  const inst = instrumentManager.getInstrument(name);
+  if (!inst) return;
+  if (typeof inst.prepare === 'function') await inst.prepare([261.625, 327.03, 392.44]);
+  else {
+    const node = await ensureDspWorklet(audioContext, generalVolumeGainNode);
+    if (node) pushMixToWorklet(mixState, sympatheticAmount);
+  }
+  const mod = getPlayerBridge()?.getModule();
+  const baseHz = Number(mod?.baseNote?.getVariable('frequency')?.valueOf());
+  const root = Number.isFinite(baseHz) && baseHz >= 55 && baseHz <= 1046 ? baseHz : 263;
+  const now = audioContext.currentTime + 0.02;
+  const ratios = [1, 5 / 4, 3 / 2];
+  ratios.forEach((r, idx) => {
+    const t0 = now + idx * 0.09;
+    const dur = 0.75;
+    const voice = inst.createOscillator(root * r);
+    const gain = audioContext.createGain();
+    gain.gain.value = 0;
+    inst.applyEnvelope(gain, t0, dur, 0.18, null, root * r);
+    const len = typeof inst.voiceLength === 'function' ? inst.voiceLength(dur, null, root * r) : dur + 0.3;
+    voice.connect(gain);
+    gain.connect(generalVolumeGainNode);
+    voice.start(t0);
+    voice.stop(t0 + len);
+    setTimeout(() => {
+      try { voice.disconnect(); } catch {}
+      try { gain.disconnect(); } catch {}
+    }, Math.ceil((t0 - audioContext.currentTime + len + 0.15) * 1000));
+  });
+}
+
+function applyInstrumentToPiece(name: string): void {
+  const bridge = getPlayerBridge();
+  const mod = bridge?.getModule();
+  settingsStore.set('audio.defaultInstrument', name);
+  let preservedMultiVoice = false;
+  if (mod) {
+    const pinnedNotes: Array<{ id: number; inst: string }> = [];
+    for (const key of Object.keys(mod.notes)) {
+      const id = Number(key);
+      if (id === 0) continue;
+      const inst = mod.notes[id]?.properties.instrument;
+      if (typeof inst === 'string' && inst) pinnedNotes.push({ id, inst: inst.toLowerCase() });
+    }
+    const distinctPinned = new Set(pinnedNotes.map((p) => p.inst));
+    const changedIds: number[] = [];
+    if (mod.baseNote?.properties.instrument != null || distinctPinned.size <= 1) {
+      mod.baseNote.setVariable('instrument', name);
+      changedIds.push(0);
+    }
+    if (distinctPinned.size === 1) {
+      for (const p of pinnedNotes) {
+        mod.notes[p.id].properties.instrument = null;
+        changedIds.push(p.id);
+      }
+    } else if (distinctPinned.size > 1) {
+      preservedMultiVoice = true;
+    }
+    if (changedIds.length > 0) {
+      bridge?.commitScoreChange(`Use instrument ${name}`, changedIds);
+    }
+  }
+  bridge?.notify(
+    preservedMultiVoice
+      ? `Default instrument set to "${name}" (kept multi-voice assignments; edit parts in Voices & Layers).`
+      : `Active studio instrument set to "${name}"`,
+    'success',
+    preservedMultiVoice ? 4000 : 2500,
+  );
+  renderMixerModal();
 }
 
 function syncMixToScoreAndDsp(): void {
@@ -204,28 +297,64 @@ function renderMixerModal(): void {
           </div>
         </div>
 
-        <div class="rmt-preflight-box" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
-          <div>
-            <strong>Built-in Studio DSP Instruments &amp; Local SFZ / SF2 Sampler</strong>
-            <div class="rmt-lib-foot-muted">Registered: <code>studio-grand</code>, <code>studio-va-lead</code>, <code>studio-tz-fm</code>, <code>studio-pipe-organ</code>, <code>studio-spectral-bp</code>, <code>studio-plucked-wg</code>${loadedCustomInstruments.length ? ` · User: ${loadedCustomInstruments.map((c) => `${escapeHtml(c.name)} (${c.zones}z)`).join(', ')}` : ''}.</div>
+        <div class="rmt-preflight-box" style="display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
+            <div>
+              <strong>Built-in Studio DSP Instruments (Ready Offline) &amp; Local SFZ / SF2 Sampler</strong>
+              <div class="rmt-lib-foot-muted">No CDN download needed — preview with <strong>▶</strong>, click <strong>Use</strong> to set as the piece &amp; default instrument, or pick them inside Settings → Audio, Note Variables, and Voices &amp; Layers.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="rmt-btn-sec" data-act="load-sf2">Load Local .sf2…</button>
+              <button type="button" class="rmt-btn-sec" data-act="load-sfz">Load Local .sfz Folder…</button>
+              <input type="file" accept=".sf2" data-role="sf2-input" style="display:none">
+              <input type="file" webkitdirectory multiple data-role="sfz-input" style="display:none">
+            </div>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="rmt-btn-sec" data-act="load-sf2">Load Local .sf2…</button>
-            <button type="button" class="rmt-btn-sec" data-act="load-sfz">Load Local .sfz Folder…</button>
-            <input type="file" accept=".sf2" data-role="sf2-input" style="display:none">
-            <input type="file" webkitdirectory multiple data-role="sfz-input" style="display:none">
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px">
+            ${BUILTIN_STUDIO_INSTRUMENTS.map(([id, , , , , label]) => {
+              const isCur = String(settingsStore.get('audio.defaultInstrument') ?? '') === id;
+              return `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:8px;background:var(--v3-surface-3);border:1px solid ${isCur ? 'var(--v3-accent)' : 'var(--v3-border)'}">
+                  <div style="min-width:0">
+                    <div style="font-size:11.5px;font-weight:700;color:var(--v3-text)">${escapeHtml(label)}</div>
+                    <code style="font-size:10px;color:var(--v3-muted)">${escapeHtml(id)}</code>
+                  </div>
+                  <div style="display:flex;gap:4px;flex-shrink:0">
+                    <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(id)}" title="Preview pure major triad on ${escapeHtml(id)}">▶</button>
+                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(id)}" title="Set ${escapeHtml(id)} as active instrument for this piece">${isCur ? 'Active' : 'Use'}</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+            ${loadedCustomInstruments.map((c) => {
+              const isCur = String(settingsStore.get('audio.defaultInstrument') ?? '') === c.name;
+              return `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:8px;background:var(--v3-surface-3);border:1px solid ${isCur ? 'var(--v3-accent)' : 'var(--v3-border)'}">
+                  <div style="min-width:0">
+                    <div style="font-size:11.5px;font-weight:700;color:var(--v3-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(c.name)}</div>
+                    <code style="font-size:10px;color:var(--v3-muted)">${c.zones} microtonal zones</code>
+                  </div>
+                  <div style="display:flex;gap:4px;flex-shrink:0">
+                    <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(c.name)}">▶</button>
+                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(c.name)}">${isCur ? 'Active' : 'Use'}</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
           </div>
         </div>
 
         <details style="font-size:11.5px;color:var(--v3-muted)" data-role="r2-packs-details">
-          <summary style="cursor:pointer;font-weight:600;color:var(--v3-text)">Curated R2 Studio Sample Packs (${STUDIO_PACK_CATALOG.length} lazy-streamed packs)</summary>
+          <summary style="cursor:pointer;font-weight:600;color:var(--v3-text)">Optional External R2 Sample Packs (${STUDIO_PACK_CATALOG.length} packs · ${getSamplesCdnBaseUrl() ? 'CDN connected' : 'not hosted yet'})</summary>
+          ${getSamplesCdnBaseUrl() ? '' : `<div class="rmt-lib-foot-muted" style="margin-top:6px;padding:6px 8px;border-radius:7px;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.3);color:var(--v3-warn)">The 6 built-in Studio DSP instruments above already work offline. These optional ~390 MB multisample packs require hosting on Cloudflare R2 with <code>scripts/upload-sample-pack.mjs</code> and setting <code>VITE_SAMPLES_CDN_URL</code> or saving your public R2 bucket URL below.</div>`}
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px">
             <input type="url" class="rmt-lib-hub-url" data-role="samples-cdn-url" value="${escapeHtml(getSamplesCdnBaseUrl() ?? '')}" placeholder="R2 Samples CDN URL (e.g. https://samples.rmt.world)">
             <button type="button" class="rmt-btn-sec rmt-btn-xs" data-act="save-samples-cdn">Save CDN URL</button>
           </div>
           <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:6px;margin-top:6px">
             ${STUDIO_PACK_CATALOG.map((p) => {
-              const packState = packStatusMap.get(p.id) ?? (getSamplesCdnBaseUrl() ? 'Ready to stream & cache offline' : 'Set CDN URL above to load');
+              const hasCdn = Boolean(getSamplesCdnBaseUrl());
+              const packState = packStatusMap.get(p.id) ?? (hasCdn ? 'Ready to stream & cache offline' : 'Requires R2 CDN URL');
               const isIr = p.category === 'Spaces (IRs)';
               return `
                 <div style="padding:7px 9px;border-radius:8px;background:var(--v3-surface-2);border:1px solid var(--v3-border);display:flex;flex-direction:column;gap:4px">
@@ -236,7 +365,7 @@ function renderMixerModal(): void {
                     <span data-pack-status="${escapeHtml(p.id)}" style="font-size:10.5px;opacity:0.85">${escapeHtml(packState)}</span>
                     ${isIr
                       ? `<span style="font-size:10.5px;opacity:0.7">IR manifest</span>`
-                      : `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-load-pack="${escapeHtml(p.id)}">Load Pack</button>`}
+                      : `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-load-pack="${escapeHtml(p.id)}" ${hasCdn ? '' : 'disabled title="Configure an R2 Samples CDN URL above first"'}>${hasCdn ? 'Load Pack' : 'Needs R2 URL'}</button>`}
                   </div>
                 </div>
               `;
@@ -306,6 +435,7 @@ function renderMixerModal(): void {
       const name = `sf2-${file.name.replace(/\.sf2$/i, '').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase()}`;
       instrumentManager.registerInstrument(new LoadedZoneInstrument(audioContext, name, zones));
       loadedCustomInstruments = [...loadedCustomInstruments.filter((c) => c.name !== name), { name, zones: zones.length }];
+      eventBus.emit('instruments:changed');
       getPlayerBridge()?.notify(`Loaded SoundFont "${name}" (${zones.length} microtonal zones)`, 'success');
       renderMixerModal();
     } catch (e) {
@@ -319,6 +449,7 @@ function renderMixerModal(): void {
       const loaded = await loadLocalSfzFiles(audioContext, sfzInput.files);
       instrumentManager.registerInstrument(loaded.instrument);
       loadedCustomInstruments = [...loadedCustomInstruments.filter((c) => c.name !== loaded.name), { name: loaded.name, zones: loaded.zoneCount }];
+      eventBus.emit('instruments:changed');
       getPlayerBridge()?.notify(`Loaded SFZ "${loaded.name}" (${loaded.zoneCount} zones)`, 'success');
       renderMixerModal();
     } catch (e) {
@@ -364,6 +495,22 @@ function renderMixerModal(): void {
   modalEl.querySelector('[data-act="bounce-stems"]')?.addEventListener('click', () => void runBounce(true));
   modalEl.querySelector('[data-act="load-sf2"]')?.addEventListener('click', () => sf2Input?.click());
   modalEl.querySelector('[data-act="load-sfz"]')?.addEventListener('click', () => sfzInput?.click());
+  modalEl.querySelectorAll<HTMLButtonElement>('[data-preview-inst]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void previewInstrumentTriad(btn.dataset.previewInst!).then(() => {
+        const pill = modalEl?.querySelector<HTMLElement>('.rmt-modal-head .rmt-drift-pill');
+        if (pill && getDspWorkletStatus() === 'ready') {
+          pill.className = 'rmt-drift-pill ok';
+          pill.textContent = 'Rust AudioWorklet active (48 kHz pure-pitch lock)';
+        }
+      });
+    });
+  });
+  modalEl.querySelectorAll<HTMLButtonElement>('[data-use-inst]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyInstrumentToPiece(btn.dataset.useInst!);
+    });
+  });
   modalEl.querySelector('[data-act="save-samples-cdn"]')?.addEventListener('click', () => {
     const inp = modalEl?.querySelector<HTMLInputElement>('[data-role="samples-cdn-url"]');
     const raw = inp?.value.trim() ?? '';
@@ -403,6 +550,7 @@ function renderMixerModal(): void {
         });
         instrumentManager.registerInstrument(loaded.instrument);
         loadedCustomInstruments = [...loadedCustomInstruments.filter((c) => c.name !== loaded.name), { name: loaded.name, zones: loaded.zoneCount }];
+        eventBus.emit('instruments:changed');
         setStatus(`Loaded as ${loaded.name} (${loaded.zoneCount}z)`);
         getPlayerBridge()?.notify(`Loaded sample pack "${loaded.name}" (${loaded.zoneCount} zones)`, 'success', 3500);
         renderMixerModal();
@@ -455,19 +603,16 @@ export function toggleStudioMixer(force?: boolean): void {
 export function initStudioAudioAndMixer(): void {
   try {
     const { audioContext, instrumentManager, generalVolumeGainNode } = audioEngine.nodes();
-    const specs: Array<[string, number, string, number, number]> = [
-      ['studio-grand', 0, 'struck', 2.0, 0.78],
-      ['studio-va-lead', 1, 'sustained', 2.0, 0.75],
-      ['studio-tz-fm', 2, 'struck', 2.0, 0.82],
-      ['studio-pipe-organ', 3, 'sustained', 2.0, 0.72],
-      ['studio-spectral-bp', 4, 'sustained', 3.0, 0.76],
-      ['studio-plucked-wg', 5, 'struck', 2.0, 0.75],
-    ];
-    for (const [name, prog, art, period, bright] of specs) {
+    for (const [name, prog, art, period, bright] of BUILTIN_STUDIO_INSTRUMENTS) {
       instrumentManager.registerInstrument(
-        new StudioDspInstrument(audioContext, name, prog, art, () => getOrCreateChannel(name), period, bright),
+        new StudioDspInstrument(audioContext, name, prog, art, () => getOrCreateChannel(name), period, bright, {
+          destination: generalVolumeGainNode,
+          isChannelAudible: () => isChannelAudible(name),
+          onWorkletReady: () => pushMixToWorklet(mixState, sympatheticAmount),
+        }),
       );
     }
+    eventBus.emit('instruments:changed');
     // Warm up the Rust AudioWorklet gently after the first user gesture unlocks audio.
     const warm = () => {
       void ensureDspWorklet(audioContext, generalVolumeGainNode).then((n) => {
