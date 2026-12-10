@@ -124,6 +124,14 @@ async function initApp() {
     } catch (e) {
         console.warn('perf harness failed to load', e);
     }
+
+    // RMT Compose v3 modules (Library Browser, pinned bar, editing/mobile tools, DSP mixer, interop, hub)
+    try {
+        const { initV3Features } = await import('./v3-bootstrap.ts');
+        initV3Features();
+    } catch (e) {
+        console.error('Failed to initialize v3 features', e);
+    }
     
     // Player is imported at top-level to ensure its DOMContentLoaded handler is registered before firing.
 

@@ -1,0 +1,1233 @@
+/**
+ * RMT v3 Library Browser (dockable desktop drawer/modal + swipeable mobile bottom sheet)
+ * and Top-Bar Pinned Quick Strip.
+ *
+ * Browses 400+ built-in entries (249 classified intervals, 60 parametric chord shapes,
+ * 118 canonical progressions/cadences, legacy melodies, scale systems, custom pieces),
+ * IndexedDB "My Library" user uploads (verified via runModuleSafetyPreflight), and the
+ * Cloudflare Workers/D1/R2 "Community" hub tab.
+ */
+import type { InputScore } from '../model-types.ts';
+import {
+  INTERVAL_CATALOG,
+  compileIntervalScore,
+  formatIntervalRatio,
+  type IntervalDirection,
+  type IntervalEntry,
+} from './interval-catalog.ts';
+import {
+  CHORD_SHAPES,
+  PROGRESSION_CATALOG,
+  type ChordShapeDef,
+  type CommaMode,
+  type ProgressionDef,
+  type TuningProfile,
+  type VoicingStyle,
+} from './harmony-templates.ts';
+import {
+  colonRatioForChord,
+  compileChordScore,
+  compileProgressionScore,
+} from './template-compiler.ts';
+import {
+  loadPinnedTiles,
+  togglePinTile,
+  isPinned,
+  movePinTile,
+  recordRecentItem,
+  loadRecentIds,
+  resolvePinnedTileScore,
+  listLocalUserModules,
+  saveLocalUserModule,
+  deleteLocalUserModule,
+  type LocalUserModule,
+  type PinnedTile,
+} from './pins-store.ts';
+import { auditionScore, stopAudition, getAuditioningId, setAuditionListener } from './audition.ts';
+import {
+  remoteLibraryClient,
+  runModuleSafetyPreflight,
+  getHubApiBaseUrl,
+  setHubApiBaseUrl,
+  type HubModuleSummary,
+} from './remote-client.ts';
+import { eventBus } from '../utils/event-bus.ts';
+import { escapeHtml } from '../utils/html-escape.ts';
+import { getPlayerBridge } from '../store/player-bridge.ts';
+import type { DropMode } from '../module-placement.ts';
+import { menuBar } from '../menu/menu-bar.ts';
+
+type BrowserTab = 'all' | 'intervals' | 'chords' | 'progressions' | 'melodies' | 'scale-systems' | 'custom' | 'local' | 'community';
+
+interface ShippedEntry {
+  id: string;
+  section: 'melodies' | 'scale-systems' | 'custom';
+  file: string;
+  name: string;
+  tags: string[];
+}
+
+interface UnifiedCard {
+  id: string;
+  pinId: string;
+  kind: PinnedTile['kind'];
+  title: string;
+  subtitle: string;
+  badge: string;
+  accent: string;
+  searchText: string;
+  cents?: number;
+  tenney?: number;
+  primeLimit?: number | null;
+  stepClass?: string;
+  quality?: string;
+  systems?: string[];
+  category?: string;
+  mode?: string;
+  resolution?: string;
+  note?: string;
+  interval?: IntervalEntry;
+  chord?: ChordShapeDef;
+  progression?: ProgressionDef;
+  shipped?: ShippedEntry;
+  local?: LocalUserModule;
+  community?: HubModuleSummary;
+}
+
+const TUNING_SHORT: Record<TuningProfile, string> = {
+  'ji-5': 'JI5',
+  'ji-7': 'JI7',
+  'pyth-3': 'Py3',
+  'tet-12': '12T',
+};
+
+const DROP_MODES: ReadonlyArray<{ id: DropMode; short: string; tip: string }> = [
+  { id: 'before', short: '→| Before', tip: 'Module ends right at target start (default backward)' },
+  { id: 'land-on', short: '→● Land', tip: 'Final chord/event lands onto target start' },
+  { id: 'start', short: '|→ Start', tip: 'Module starts at target start' },
+  { id: 'after', short: '●→ After', tip: 'Module starts at target end (default forward)' },
+];
+
+let backdropEl: HTMLDivElement | null = null;
+let drawerEl: HTMLElement | null = null;
+let isOpen = false;
+let docked = false;
+let activeTab: BrowserTab = 'progressions';
+let searchQuery = '';
+let facetLimit = 'all';
+let facetStep = 'all';
+let facetQuality = 'all';
+let facetSystem = 'all';
+let facetCategory = 'all';
+let facetResolution = 'all';
+let sortBy = 'curated';
+
+let direction: IntervalDirection = 'up';
+let tuning: TuningProfile = 'ji-5';
+let commaMode: CommaMode = 'tonic-anchored';
+let voicing: VoicingStyle = 'voice-led';
+let inversion = 0;
+let beatScale = 1;
+let omitFinalRoot = false;
+let pitchAnchor: 'resolve' | 'base' = 'resolve';
+
+let selectedCardId: string | null = null;
+let visibleLimit = 80;
+let shippedEntries: ShippedEntry[] = [];
+let shippedLoaded = false;
+let localEntries: LocalUserModule[] = [];
+let communityEntries: HubModuleSummary[] = [];
+let communityStatus: 'idle' | 'loading' | 'unconfigured' | 'error' | 'ready' = 'idle';
+let communityError = '';
+let filteredCache: UnifiedCard[] = [];
+
+const shippedScoreCache = new Map<string, InputScore>();
+
+async function ensureShippedLoaded(): Promise<void> {
+  if (shippedLoaded) return;
+  shippedLoaded = true;
+  try {
+    const resp = await fetch('/modules/library.json');
+    if (!resp.ok) return;
+    const json = (await resp.json()) as { sections?: Array<{ id: string; items: Array<{ file: string; name: string; tags?: string[] }> }> };
+    const want = new Set(['melodies', 'scale-systems', 'custom']);
+    shippedEntries = [];
+    for (const sec of json.sections ?? []) {
+      if (!want.has(sec.id)) continue;
+      for (const item of sec.items) {
+        shippedEntries.push({
+          id: `ship:${item.file}`,
+          section: sec.id as ShippedEntry['section'],
+          file: item.file,
+          name: item.name,
+          tags: item.tags ?? [],
+        });
+      }
+    }
+  } catch {}
+}
+
+async function refreshLocalEntries(): Promise<void> {
+  localEntries = await listLocalUserModules();
+}
+
+async function refreshCommunityEntries(): Promise<void> {
+  if (!remoteLibraryClient.isConfigured()) {
+    communityStatus = 'unconfigured';
+    communityEntries = [];
+    return;
+  }
+  communityStatus = 'loading';
+  communityError = '';
+  renderGridOnly();
+  try {
+    const res = await remoteLibraryClient.listModules({ q: searchQuery.trim() || undefined, sort: sortBy === 'name' ? 'newest' : 'popular', limit: 60 });
+    communityEntries = res.items;
+    communityStatus = 'ready';
+  } catch (e) {
+    communityStatus = 'error';
+    communityError = e instanceof Error ? e.message : 'Failed to load community modules.';
+  }
+  if (isOpen) renderGridOnly();
+}
+
+function getAnchorHz(): number {
+  const bridge = getPlayerBridge();
+  const sel = bridge?.getSelectedNote();
+  const mod = bridge?.getModule();
+  const selF = sel?.hasExpression('frequency') ? sel.getVariable('frequency')?.valueOf() : null;
+  if (selF && Number.isFinite(selF) && selF > 20) return selF;
+  const baseF = mod?.baseNote?.getVariable('frequency')?.valueOf();
+  return baseF && Number.isFinite(baseF) && baseF > 20 ? baseF : 263;
+}
+
+function getTargetLabel(): string {
+  const bridge = getPlayerBridge();
+  const sel = bridge?.getSelectedNote();
+  if (!sel || sel.id === 0) return 'BaseNote';
+  return `Note [${sel.id}]`;
+}
+
+function buildCards(): UnifiedCard[] {
+  const cards: UnifiedCard[] = [];
+  const tShort = TUNING_SHORT[tuning];
+
+  if (activeTab === 'all' || activeTab === 'intervals') {
+    for (const iv of INTERVAL_CATALOG) {
+      const disp = formatIntervalRatio(iv, direction);
+      const arrow = direction === 'down' ? '↓' : '↑';
+      const signC = iv.nearest12Tet.offsetCents >= 0 ? '+' : '';
+      cards.push({
+        id: iv.id,
+        pinId: `pin:${iv.id}:${direction}`,
+        kind: 'interval',
+        title: iv.name,
+        subtitle: `${disp} ${arrow} · ${iv.cents.toFixed(1)}¢ (${iv.nearest12Tet.label} ${signC}${iv.nearest12Tet.offsetCents}¢)`,
+        badge: iv.primeLimit != null ? `${iv.primeLimit}L` : iv.systems[0]?.toUpperCase() || 'ET',
+        accent: iv.color,
+        searchText: `${iv.name} ${iv.ratio} ${disp} ${iv.cents} ${iv.nearest12Tet.label} ${iv.family} ${iv.stepClass} ${iv.quality} ${iv.tags.join(' ')}`.toLowerCase(),
+        cents: iv.cents,
+        tenney: iv.tenneyHeight ?? 99,
+        primeLimit: iv.primeLimit,
+        stepClass: iv.stepClass,
+        quality: iv.quality,
+        systems: iv.systems,
+        note: iv.kind === 'rational'
+          ? `Prime limit: ${iv.primeLimit} · Odd limit: ${iv.oddLimit} · Tenney height: ${iv.tenneyHeight?.toFixed(2)} · Polarity: ${iv.polarity} · Systems: ${iv.systems.join(', ') || 'general'}`
+          : `Exact symbolic irrational step ${iv.exprUp} (descending: ${iv.exprDown}).`,
+        interval: iv,
+      });
+    }
+  }
+
+  if (activeTab === 'all' || activeTab === 'chords') {
+    for (const ch of CHORD_SHAPES) {
+      const ratioLabel = colonRatioForChord(ch, tuning);
+      cards.push({
+        id: `ch:${ch.id}`,
+        pinId: `pin:ch:${ch.id}:${tuning}:${voicing}:${inversion}`,
+        kind: 'chord',
+        title: ch.name,
+        subtitle: ratioLabel,
+        badge: tShort,
+        accent: 'rgba(63,185,80,0.82)',
+        searchText: `${ch.name} ${ch.symbol} ${ratioLabel} ${ch.category} ${ch.tags.join(' ')}`.toLowerCase(),
+        category: ch.category,
+        note: `${ch.ji5.length} voices · Category: ${ch.category} · Symbol: ${ch.symbol || 'maj'}`,
+        chord: ch,
+      });
+    }
+  }
+
+  if (activeTab === 'all' || activeTab === 'progressions') {
+    for (const pr of PROGRESSION_CATALOG) {
+      const cmShort = commaMode === 'pure-chain' ? '·P' : '';
+      cards.push({
+        id: `pr:${pr.id}`,
+        pinId: `pin:pr:${pr.id}:${tuning}:${commaMode}:${voicing}`,
+        kind: 'progression',
+        title: pr.name,
+        subtitle: pr.numerals,
+        badge: `${tShort}${cmShort}`,
+        accent: pr.resolution === 'open-approach' ? 'rgba(219,104,209,0.82)' : 'rgba(155,109,255,0.82)',
+        searchText: `${pr.name} ${pr.numerals} ${pr.category} ${pr.mode} ${pr.resolution} ${pr.tags.join(' ')} ${pr.note}`.toLowerCase(),
+        category: pr.category,
+        mode: pr.mode,
+        resolution: pr.resolution,
+        note: pr.note,
+        progression: pr,
+      });
+    }
+  }
+
+  if (activeTab === 'all' || activeTab === 'melodies' || activeTab === 'scale-systems' || activeTab === 'custom') {
+    for (const sh of shippedEntries) {
+      if (activeTab !== 'all' && sh.section !== activeTab) continue;
+      cards.push({
+        id: sh.id,
+        pinId: `pin:${sh.id}`,
+        kind: 'shipped',
+        title: sh.name,
+        subtitle: sh.section === 'custom' ? 'Shipped piece' : sh.section,
+        badge: sh.section === 'scale-systems' ? 'SCL' : (sh.section === 'custom' ? 'FULL' : 'MEL'),
+        accent: 'rgba(242,167,27,0.8)',
+        searchText: `${sh.name} ${sh.section} ${sh.tags.join(' ')}`.toLowerCase(),
+        shipped: sh,
+      });
+    }
+  }
+
+  if (activeTab === 'all' || activeTab === 'local') {
+    for (const loc of localEntries) {
+      cards.push({
+        id: loc.id,
+        pinId: `pin:${loc.id}`,
+        kind: 'local',
+        title: loc.name,
+        subtitle: `${loc.noteCount} notes · ${loc.kind}`,
+        badge: 'MY',
+        accent: 'rgba(45,212,191,0.85)',
+        searchText: `${loc.name} ${loc.description} ${loc.tags.join(' ')}`.toLowerCase(),
+        note: loc.description || 'Saved in your browser library (IndexedDB).',
+        local: loc,
+      });
+    }
+  }
+
+  if (activeTab === 'community') {
+    for (const cm of communityEntries) {
+      cards.push({
+        id: `hub:${cm.slug}@v${cm.latestVersion}`,
+        pinId: `pin:hub:${cm.slug}@v${cm.latestVersion}`,
+        kind: 'community',
+        title: cm.title,
+        subtitle: `by @${cm.authorHandle} · ${cm.noteCount} notes · ★${cm.starsCount}`,
+        badge: cm.license.replace('-1.0', '').replace('-4.0', ''),
+        accent: 'rgba(56,189,248,0.85)',
+        searchText: `${cm.title} ${cm.description} ${cm.authorHandle} ${cm.tags.join(' ')}`.toLowerCase(),
+        note: cm.description + (cm.stats.heavyWarning ? ` [Heavy: ${cm.stats.maxPolyphony} max voices]` : ''),
+        community: cm,
+      });
+    }
+  }
+
+  return cards;
+}
+
+function filterAndSort(cards: UnifiedCard[]): UnifiedCard[] {
+  const q = searchQuery.trim().toLowerCase();
+  const rangeMatch = q.match(/^(\d+(?:\.\d+)?)\s*(?:\.\.|-)\s*(\d+(?:\.\d+)?)c?$/);
+  const approxCentsMatch = !rangeMatch ? q.match(/^~?(\d+(?:\.\d+)?)c$/) : null;
+  const terms = (!rangeMatch && !approxCentsMatch && q) ? q.split(/\s+/).filter(Boolean) : [];
+
+  const filtered = cards.filter((c) => {
+    if (rangeMatch && c.cents != null) {
+      const lo = Number(rangeMatch[1]);
+      const hi = Number(rangeMatch[2]);
+      if (c.cents < Math.min(lo, hi) || c.cents > Math.max(lo, hi)) return false;
+    } else if (approxCentsMatch && c.cents != null) {
+      const target = Number(approxCentsMatch[1]);
+      if (Math.abs(c.cents - target) > 18) return false;
+    } else if (terms.length > 0) {
+      for (const t of terms) {
+        if (!c.searchText.includes(t)) return false;
+      }
+    }
+    if (activeTab === 'intervals') {
+      if (facetLimit !== 'all') {
+        if (facetLimit === 'equal' && c.primeLimit !== null) return false;
+        else if (facetLimit === '17+' && (c.primeLimit == null || c.primeLimit < 17)) return false;
+        else if (facetLimit !== 'equal' && facetLimit !== '17+' && String(c.primeLimit) !== facetLimit) return false;
+      }
+      if (facetStep !== 'all' && c.stepClass !== facetStep) return false;
+      if (facetQuality !== 'all' && c.quality !== facetQuality) return false;
+      if (facetSystem !== 'all' && !c.systems?.includes(facetSystem)) return false;
+    } else if (activeTab === 'chords' || activeTab === 'progressions') {
+      if (facetCategory !== 'all' && c.category !== facetCategory) return false;
+      if (activeTab === 'progressions' && facetResolution !== 'all' && c.resolution !== facetResolution) return false;
+    }
+    return true;
+  });
+
+  if (sortBy === 'name') {
+    filtered.sort((a, b) => a.title.localeCompare(b.title));
+  } else if (sortBy === 'cents-asc') {
+    filtered.sort((a, b) => (a.cents ?? 9999) - (b.cents ?? 9999));
+  } else if (sortBy === 'cents-desc') {
+    filtered.sort((a, b) => (b.cents ?? -1) - (a.cents ?? -1));
+  } else if (sortBy === 'tenney') {
+    filtered.sort((a, b) => (a.tenney ?? 999) - (b.tenney ?? 999));
+  } else if (sortBy === 'limit') {
+    filtered.sort((a, b) => (a.primeLimit ?? 999) - (b.primeLimit ?? 999) || (a.tenney ?? 999) - (b.tenney ?? 999));
+  } else if (sortBy === 'recent') {
+    const rec = loadRecentIds();
+    const rank = new Map(rec.map((id, i) => [id, i]));
+    filtered.sort((a, b) => (rank.get(a.id) ?? 99999) - (rank.get(b.id) ?? 99999));
+  }
+  return filtered;
+}
+
+async function compileCardScore(card: UnifiedCard): Promise<{ score: InputScore; detailExtra?: string; driftText?: string } | null> {
+  if (card.interval) {
+    return { score: compileIntervalScore(card.interval, direction) };
+  }
+  if (card.chord) {
+    const res = compileChordScore(card.chord, { tuning, voicing, inversion, beatScale });
+    return {
+      score: res.score,
+      detailExtra: `Ratio: ${res.ratioLabel}${res.isMicrotonalFallback ? ' (native microtonal — kept exact)' : ''}`,
+    };
+  }
+  if (card.progression) {
+    const res = compileProgressionScore(card.progression, { tuning, commaMode, voicing, beatScale });
+    const driftText = res.driftRatio
+      ? `Comma drift: ${res.driftRatio} (${res.driftCents >= 0 ? '+' : ''}${res.driftCents}¢)`
+      : (tuning === 'tet-12' ? 'Exact irrational 2^(k/12)' : 'Return locked: 1/1 (0¢ drift)');
+    return {
+      score: res.score,
+      detailExtra: `Roots: ${res.rootChainLabels.join(' → ')}`,
+      driftText,
+    };
+  }
+  if (card.shipped) {
+    let cached = shippedScoreCache.get(card.shipped.file);
+    if (!cached) {
+      const resp = await fetch(`/modules/${card.shipped.file.split('/').map(encodeURIComponent).join('/')}`);
+      if (!resp.ok) return null;
+      cached = (await resp.json()) as InputScore;
+      shippedScoreCache.set(card.shipped.file, cached);
+    }
+    return { score: cached };
+  }
+  if (card.local) {
+    return { score: card.local.score };
+  }
+  if (card.community) {
+    const loaded = await remoteLibraryClient.getModuleVersion(card.community.slug, card.community.latestVersion);
+    return { score: loaded.score };
+  }
+  return null;
+}
+
+function toPinTile(card: UnifiedCard, scoreCache?: InputScore): PinnedTile {
+  if (card.interval) {
+    return {
+      id: card.pinId,
+      kind: 'interval',
+      refId: card.interval.id,
+      label: card.interval.nearest12Tet.label,
+      badge: `${formatIntervalRatio(card.interval, direction)} ${direction === 'down' ? '↓' : '↑'}`,
+      accent: card.accent,
+      params: { direction },
+    };
+  }
+  if (card.chord) {
+    return {
+      id: card.pinId,
+      kind: 'chord',
+      refId: card.chord.id,
+      label: card.chord.name.slice(0, 12),
+      badge: TUNING_SHORT[tuning],
+      accent: card.accent,
+      params: { tuning, voicing, inversion, beatScale },
+    };
+  }
+  if (card.progression) {
+    return {
+      id: card.pinId,
+      kind: 'progression',
+      refId: card.progression.id,
+      label: card.progression.numerals.length <= 16 ? card.progression.numerals : card.progression.name.slice(0, 14),
+      badge: `${TUNING_SHORT[tuning]}${commaMode === 'pure-chain' ? '·P' : ''}`,
+      accent: card.accent,
+      params: { tuning, commaMode, voicing, beatScale },
+    };
+  }
+  if (card.shipped) {
+    return {
+      id: card.pinId,
+      kind: 'shipped',
+      refId: card.shipped.file,
+      label: card.shipped.name.slice(0, 14),
+      badge: card.badge,
+      accent: card.accent,
+    };
+  }
+  if (card.local) {
+    return {
+      id: card.pinId,
+      kind: 'local',
+      refId: card.local.id,
+      label: card.local.name.slice(0, 14),
+      badge: 'MY',
+      accent: card.accent,
+    };
+  }
+  return {
+    id: card.pinId,
+    kind: 'community',
+    refId: `${card.community!.slug}@v${card.community!.latestVersion}`,
+    label: card.community!.title.slice(0, 14),
+    badge: `v${card.community!.latestVersion}`,
+    accent: card.accent,
+    communitySha256: card.community!.sha256,
+    scoreCache,
+  };
+}
+
+async function insertCard(card: UnifiedCard): Promise<void> {
+  const bridge = getPlayerBridge();
+  if (!bridge) return;
+  try {
+    const compiled = await compileCardScore(card);
+    if (!compiled) {
+      bridge.notify('Could not load module data.', 'error');
+      return;
+    }
+    recordRecentItem(card.id);
+    const sel = bridge.getSelectedNote();
+    const targetId = sel ? sel.id : 0;
+    const mode = menuBar.getModuleDropMode();
+    await bridge.importModuleAtTarget({
+      targetNoteId: targetId,
+      moduleData: compiled.score,
+      mode,
+      pitchAnchor,
+      omitFinalRoot,
+      label: card.title,
+    });
+    if (!docked && window.innerWidth <= 900) {
+      closeLibraryBrowser();
+    }
+  } catch (e) {
+    bridge.notify(e instanceof Error ? e.message : 'Insert failed.', 'error');
+  }
+}
+
+async function openCardAsPiece(card: UnifiedCard): Promise<void> {
+  const bridge = getPlayerBridge();
+  if (!bridge) return;
+  try {
+    const compiled = await compileCardScore(card);
+    if (!compiled) return;
+    recordRecentItem(card.id);
+    if (card.community) {
+      await bridge.loadScoreObject(compiled.score, card.title, {
+        slug: card.community.slug,
+        version: card.community.latestVersion,
+        title: card.community.title,
+        author: card.community.authorHandle,
+        license: card.community.license,
+      });
+    } else {
+      await bridge.loadScoreObject(compiled.score, card.title);
+    }
+    closeLibraryBrowser();
+  } catch (e) {
+    bridge.notify(e instanceof Error ? e.message : 'Open failed.', 'error');
+  }
+}
+
+function renderParamsStrip(): string {
+  const showDir = activeTab === 'intervals';
+  const showHarm = activeTab === 'chords' || activeTab === 'progressions' || activeTab === 'all';
+  const showComma = activeTab === 'progressions' || activeTab === 'all';
+  const showInv = activeTab === 'chords';
+  const mode = menuBar.getModuleDropMode();
+  return `
+    <div class="rmt-lib-params">
+      ${showDir ? `
+        <div class="rmt-seg">
+          <button type="button" data-dir="up" class="${direction === 'up' ? 'active' : ''}">↑ Ascending</button>
+          <button type="button" data-dir="down" class="${direction === 'down' ? 'active' : ''}">↓ Descending</button>
+        </div>
+      ` : ''}
+      ${showHarm ? `
+        <div class="rmt-seg" title="Tuning realization compiled into exact RMT expressions">
+          <button type="button" data-tuning="ji-5" class="${tuning === 'ji-5' ? 'active' : ''}">5-Limit JI</button>
+          <button type="button" data-tuning="ji-7" class="${tuning === 'ji-7' ? 'active' : ''}">7-Limit</button>
+          <button type="button" data-tuning="pyth-3" class="${tuning === 'pyth-3' ? 'active' : ''}">Pythagorean</button>
+          <button type="button" data-tuning="tet-12" class="${tuning === 'tet-12' ? 'active' : ''}">12-TET 2^(k/12)</button>
+        </div>
+      ` : ''}
+      ${showComma && tuning !== 'tet-12' ? `
+        <div class="rmt-seg" title="How progression roots handle harmonic commas">
+          <button type="button" data-comma="tonic-anchored" class="${commaMode === 'tonic-anchored' ? 'active' : ''}">Tonic-locked</button>
+          <button type="button" data-comma="pure-chain" class="${commaMode === 'pure-chain' ? 'active' : ''}">Pure chain</button>
+        </div>
+      ` : ''}
+      ${showHarm ? `
+        <select class="rmt-lib-select" data-role="voicing" aria-label="Voicing style">
+          <option value="voice-led" ${voicing === 'voice-led' ? 'selected' : ''}>Voice-led</option>
+          <option value="close" ${voicing === 'close' ? 'selected' : ''}>Close</option>
+          <option value="drop-2" ${voicing === 'drop-2' ? 'selected' : ''}>Drop-2</option>
+          <option value="bass-triad" ${voicing === 'bass-triad' ? 'selected' : ''}>Bass + Triad</option>
+        </select>
+        <select class="rmt-lib-select" data-role="beatScale" aria-label="Chord length">
+          <option value="0.5" ${beatScale === 0.5 ? 'selected' : ''}>×½ speed</option>
+          <option value="1" ${beatScale === 1 ? 'selected' : ''}>×1 beats</option>
+          <option value="2" ${beatScale === 2 ? 'selected' : ''}>×2 slow</option>
+        </select>
+      ` : ''}
+      ${showInv ? `
+        <select class="rmt-lib-select" data-role="inversion" aria-label="Chord inversion">
+          <option value="0" ${inversion === 0 ? 'selected' : ''}>Root pos</option>
+          <option value="1" ${inversion === 1 ? 'selected' : ''}>1st inv</option>
+          <option value="2" ${inversion === 2 ? 'selected' : ''}>2nd inv</option>
+          <option value="3" ${inversion === 3 ? 'selected' : ''}>3rd inv</option>
+        </select>
+      ` : ''}
+      <div class="rmt-seg rmt-lib-dropseg" title="Where inserted modules land relative to target note">
+        ${DROP_MODES.map((m) => `<button type="button" data-dropmode="${m.id}" title="${escapeHtml(m.tip)}" class="${mode === m.id ? 'active' : ''}">${escapeHtml(m.short)}</button>`).join('')}
+      </div>
+      ${(mode === 'before' || mode === 'land-on') ? `
+        <label class="rmt-lib-inline-check" title="Anchor backward pitch to resolve onto target note">
+          <input type="checkbox" data-role="pitch-resolve" ${pitchAnchor === 'resolve' ? 'checked' : ''}>
+          <span>Resolve pitch</span>
+        </label>
+      ` : ''}
+      ${mode === 'land-on' ? `
+        <label class="rmt-lib-inline-check" title="Omit the final chord root when landing on an existing target note">
+          <input type="checkbox" data-role="omit-root" ${omitFinalRoot ? 'checked' : ''}>
+          <span>Omit final root</span>
+        </label>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderFacetsStrip(): string {
+  if (activeTab === 'intervals') {
+    const limits = ['all', '2', '3', '5', '7', '11', '13', '17+', 'equal'];
+    const steps = ['all', 'comma', 'micro', '2nd', '3rd', '4th', 'tritone', '5th', '6th', '7th', 'octave', 'compound'];
+    const systems = ['all', '5-limit-ji', '7-limit-ji', 'pythagorean', 'indian-22-shruti', 'partch-43', 'maqam', 'bohlen-pierce', '12-tet', '19-tet', '24-tet', '31-tet', '53-tet'];
+    return `
+      <div class="rmt-lib-facets">
+        <div class="rmt-chip-row">
+          <span class="rmt-facet-lbl">Limit:</span>
+          ${limits.map((l) => `<button type="button" class="rmt-chip ${facetLimit === l ? 'active' : ''}" data-flimit="${l}">${l === 'all' ? 'All' : (l === 'equal' ? 'ET' : `${l}-lim`)}</button>`).join('')}
+        </div>
+        <div class="rmt-chip-row">
+          <span class="rmt-facet-lbl">Size:</span>
+          ${steps.map((s) => `<button type="button" class="rmt-chip ${facetStep === s ? 'active' : ''}" data-fstep="${s}">${s}</button>`).join('')}
+          <select class="rmt-lib-select" data-role="fsystem" aria-label="Tuning system">
+            ${systems.map((sy) => `<option value="${sy}" ${facetSystem === sy ? 'selected' : ''}>${sy === 'all' ? 'Any tradition/system' : sy}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+    `;
+  }
+  if (activeTab === 'progressions') {
+    const cats = [
+      ['all', 'All (118)'],
+      ['cadence', 'Cadences'],
+      ['classical', 'Classical & Galant'],
+      ['pop-rock', 'Pop / Rock / EDM'],
+      ['jazz-blues', 'Jazz / Blues / Soul'],
+      ['jpop-city', 'J-Pop / City Pop'],
+      ['film-epic', 'Film & Mediants'],
+      ['modal-microtonal', 'Modal & Microtonal'],
+    ];
+    const res = [['all', 'Any ending'], ['closed', 'Closed (→I)'], ['open-approach', 'Open approach'], ['loop', 'Loop'], ['modulating', 'Modulating']];
+    return `
+      <div class="rmt-lib-facets">
+        <div class="rmt-chip-row">
+          ${cats.map(([id, label]) => `<button type="button" class="rmt-chip ${facetCategory === id ? 'active' : ''}" data-fcat="${id}">${escapeHtml(label)}</button>`).join('')}
+          <select class="rmt-lib-select" data-role="fres" aria-label="Resolution type">
+            ${res.map(([id, label]) => `<option value="${id}" ${facetResolution === id ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+    `;
+  }
+  if (activeTab === 'chords') {
+    const cats = [
+      ['all', 'All (60)'],
+      ['triad', 'Triads'],
+      ['sixth-add', '6ths & Adds'],
+      ['seventh', 'Sevenths'],
+      ['extended', 'Extended (9/11/13)'],
+      ['altered', 'Altered & Aug 6th'],
+      ['quartal-micro', 'Quartal / Micro / RMT'],
+    ];
+    return `
+      <div class="rmt-lib-facets">
+        <div class="rmt-chip-row">
+          ${cats.map(([id, label]) => `<button type="button" class="rmt-chip ${facetCategory === id ? 'active' : ''}" data-fcat="${id}">${escapeHtml(label)}</button>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+  if (activeTab === 'local') {
+    return `
+      <div class="rmt-lib-facets rmt-lib-local-bar">
+        <button type="button" class="rmt-btn-accent" data-action="save-current">+ Save Current Piece / Module</button>
+        <button type="button" class="rmt-btn-sec" data-action="upload-local">Upload JSON Safely…</button>
+        <button type="button" class="rmt-btn-sec" data-action="open-publish">Publish to Community…</button>
+        <input type="file" accept=".json,application/json" data-role="local-file-input" style="display:none">
+      </div>
+    `;
+  }
+  if (activeTab === 'community') {
+    const url = getHubApiBaseUrl() ?? '';
+    return `
+      <div class="rmt-lib-facets rmt-lib-local-bar">
+        <button type="button" class="rmt-btn-accent" data-action="open-publish">Publish Safely…</button>
+        <button type="button" class="rmt-btn-sec" data-action="refresh-hub">Refresh</button>
+        <input type="url" class="rmt-lib-hub-url" data-role="hub-url" value="${escapeHtml(url)}" placeholder="Hub API URL (e.g. https://hub.rmt.world/api/v1)">
+        <button type="button" class="rmt-btn-sec" data-action="save-hub-url">Connect</button>
+      </div>
+    `;
+  }
+  return '';
+}
+
+function renderCardHtml(c: UnifiedCard, pinnedSet: Set<string>, playingId: string | null): string {
+  const pinned = pinnedSet.has(c.pinId);
+  const playing = playingId === c.id;
+  const sel = selectedCardId === c.id;
+  return `
+    <div class="rmt-lib-card ${sel ? 'selected' : ''}" data-card-id="${escapeHtml(c.id)}" tabindex="0" style="--card-accent:${escapeHtml(c.accent)}">
+      <div class="rmt-lib-card-top">
+        <span class="rmt-lib-card-badge">${escapeHtml(c.badge)}</span>
+        <div class="rmt-lib-card-btns">
+          <button type="button" class="rmt-mini-btn ${playing ? 'playing' : ''}" data-act="play" title="Audition anchored to ${escapeHtml(getTargetLabel())}" aria-label="Audition ${escapeHtml(c.title)}">${playing ? '■' : '▶'}</button>
+          <button type="button" class="rmt-mini-btn ${pinned ? 'pinned' : ''}" data-act="pin" title="${pinned ? 'Unpin from top bar' : 'Pin to top bar'}" aria-label="Pin ${escapeHtml(c.title)}">📌</button>
+          <button type="button" class="rmt-mini-btn rmt-mini-add" data-act="insert" title="Insert onto ${escapeHtml(getTargetLabel())}" aria-label="Insert ${escapeHtml(c.title)}">＋</button>
+        </div>
+      </div>
+      <div class="rmt-lib-card-title">${escapeHtml(c.title)}</div>
+      <div class="rmt-lib-card-sub">${escapeHtml(c.subtitle)}</div>
+    </div>
+  `;
+}
+
+function buildCardMap(): Map<string, UnifiedCard> {
+  return new Map(filteredCache.map((c) => [c.id, c]));
+}
+
+function renderGridOnly(): void {
+  if (!drawerEl) return;
+  const grid = drawerEl.querySelector<HTMLElement>('.rmt-lib-grid');
+  const countEl = drawerEl.querySelector<HTMLElement>('.rmt-lib-count');
+  if (!grid) return;
+
+  if (activeTab === 'community') {
+    if (communityStatus === 'unconfigured') {
+      grid.innerHTML = `<div class="rmt-lib-empty">
+        <strong>Community Hub ready to connect.</strong>
+        <p>Enter your deployed Cloudflare Worker API URL above (<code>worker/</code> is included in this repository with D1, R2, OAuth, Turnstile, and fuel-capped canonical validation), or use <strong>My Library</strong> to save and safely validate local uploads offline.</p>
+      </div>`;
+      if (countEl) countEl.textContent = 'Offline / unconfigured';
+      return;
+    }
+    if (communityStatus === 'loading') {
+      grid.innerHTML = `<div class="rmt-lib-empty">Loading verified community modules…</div>`;
+      if (countEl) countEl.textContent = '…';
+      return;
+    }
+    if (communityStatus === 'error') {
+      grid.innerHTML = `<div class="rmt-lib-empty">Could not reach Community Hub: ${escapeHtml(communityError)}</div>`;
+      if (countEl) countEl.textContent = 'Error';
+      return;
+    }
+  }
+
+  filteredCache = filterAndSort(buildCards());
+  if (countEl) countEl.textContent = `${filteredCache.length} match${filteredCache.length === 1 ? '' : 'es'}`;
+  if (filteredCache.length === 0) {
+    grid.innerHTML = `<div class="rmt-lib-empty">No modules match your filters. Try clearing search or searching a ratio like <code>7/4</code> or cents range like <code>340..400</code>.</div>`;
+    renderFooter();
+    return;
+  }
+  if (!selectedCardId || !filteredCache.some((c) => c.id === selectedCardId)) {
+    selectedCardId = filteredCache[0].id;
+  }
+  const pinnedSet = new Set(loadPinnedTiles().map((p) => p.id));
+  const playingId = getAuditioningId();
+  const slice = filteredCache.slice(0, visibleLimit);
+  grid.innerHTML = slice.map((c) => renderCardHtml(c, pinnedSet, playingId)).join('')
+    + (filteredCache.length > visibleLimit
+      ? `<div class="rmt-lib-more-wrap"><button type="button" class="rmt-btn-sec" data-action="load-more">Show more (${filteredCache.length - visibleLimit} remaining)</button></div>`
+      : '');
+  renderFooter();
+}
+
+function renderFooter(): void {
+  if (!drawerEl) return;
+  const foot = drawerEl.querySelector<HTMLElement>('.rmt-lib-footer');
+  if (!foot) return;
+  const card = filteredCache.find((c) => c.id === selectedCardId);
+  if (!card) {
+    foot.innerHTML = '<span class="rmt-lib-foot-muted">Select an entry to preview its ratios, audition it, or insert it onto the workspace.</span>';
+    return;
+  }
+  let extra = '';
+  let driftBadge = '';
+  if (card.progression) {
+    const res = compileProgressionScore(card.progression, { tuning, commaMode, voicing, beatScale });
+    extra = res.rootChainLabels.join(' → ');
+    driftBadge = res.driftRatio
+      ? `<span class="rmt-drift-pill warn">Drift ${escapeHtml(res.driftRatio)} (${res.driftCents >= 0 ? '+' : ''}${res.driftCents}¢)</span>`
+      : `<span class="rmt-drift-pill ok">${tuning === 'tet-12' ? 'Exact 2^(k/12)' : 'Locked 0¢'}</span>`;
+  } else if (card.chord) {
+    extra = colonRatioForChord(card.chord, tuning);
+  }
+  const pinned = isPinned(card.pinId);
+  const canOpenFull = card.kind === 'shipped' || card.kind === 'local' || card.kind === 'community';
+  const canDelete = card.kind === 'local';
+  const playing = getAuditioningId() === card.id;
+
+  foot.innerHTML = `
+    <div class="rmt-lib-foot-info">
+      <div class="rmt-lib-foot-head">
+        <strong>${escapeHtml(card.title)}</strong>
+        <code>${escapeHtml(card.subtitle)}</code>
+        ${driftBadge}
+      </div>
+      ${extra ? `<div class="rmt-lib-foot-chain">${escapeHtml(extra)}</div>` : ''}
+      ${card.note ? `<div class="rmt-lib-foot-note">${escapeHtml(card.note)}</div>` : ''}
+    </div>
+    <div class="rmt-lib-foot-actions">
+      <button type="button" class="rmt-btn-sec" data-foot="play">${playing ? '■ Stop' : '▶ Audition'}</button>
+      <button type="button" class="rmt-btn-sec" data-foot="pin">${pinned ? 'Unpin' : '📌 Pin to Bar'}</button>
+      ${canOpenFull ? `<button type="button" class="rmt-btn-sec" data-foot="open">${card.kind === 'community' ? 'Preview Sandbox' : 'Open Piece'}</button>` : ''}
+      ${canDelete ? `<button type="button" class="rmt-btn-danger" data-foot="delete">Delete</button>` : ''}
+      <button type="button" class="rmt-btn-accent" data-foot="insert">Insert → ${escapeHtml(getTargetLabel())}</button>
+    </div>
+  `;
+}
+
+function renderShell(): void {
+  if (!drawerEl) return;
+  const tabs: Array<[BrowserTab, string]> = [
+    ['progressions', `Progressions (${PROGRESSION_CATALOG.length})`],
+    ['chords', `Chords (${CHORD_SHAPES.length})`],
+    ['intervals', `Intervals (${INTERVAL_CATALOG.length})`],
+    ['melodies', 'Melodies'],
+    ['scale-systems', 'Scales'],
+    ['custom', 'Pieces'],
+    ['local', `My Library (${localEntries.length})`],
+    ['community', 'Community'],
+    ['all', 'All'],
+  ];
+
+  drawerEl.classList.toggle('docked', docked);
+  drawerEl.innerHTML = `
+    <div class="rmt-lib-header">
+      <div class="rmt-lib-title-wrap">
+        <h2>Library Browser</h2>
+        <span class="rmt-lib-count"></span>
+      </div>
+      <div class="rmt-lib-search-wrap">
+        <input type="text" class="rmt-lib-search" value="${escapeHtml(searchQuery)}" placeholder="Search name, ii-V-I, 7/4, 340..400c, dorian, maqam…" aria-label="Search full library">
+        <select class="rmt-lib-select" data-role="sort" aria-label="Sort results">
+          <option value="curated" ${sortBy === 'curated' ? 'selected' : ''}>Curated</option>
+          <option value="tenney" ${sortBy === 'tenney' ? 'selected' : ''}>Consonance</option>
+          <option value="cents-asc" ${sortBy === 'cents-asc' ? 'selected' : ''}>Cents ↑</option>
+          <option value="cents-desc" ${sortBy === 'cents-desc' ? 'selected' : ''}>Cents ↓</option>
+          <option value="limit" ${sortBy === 'limit' ? 'selected' : ''}>Prime limit ↑</option>
+          <option value="name" ${sortBy === 'name' ? 'selected' : ''}>Name A–Z</option>
+          <option value="recent" ${sortBy === 'recent' ? 'selected' : ''}>Recent</option>
+        </select>
+        <button type="button" class="rmt-btn-sec rmt-dock-btn" data-action="toggle-dock" title="Dock beside canvas for drag & drop">${docked ? 'Center' : 'Dock'}</button>
+        <button type="button" class="rmt-close-x" data-action="close" aria-label="Close Library Browser">×</button>
+      </div>
+    </div>
+    <div class="rmt-lib-tabs" role="tablist">
+      ${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${activeTab === id}" class="rmt-lib-tab ${activeTab === id ? 'active' : ''}" data-tab="${id}">${escapeHtml(label)}</button>`).join('')}
+    </div>
+    ${renderParamsStrip()}
+    ${renderFacetsStrip()}
+    <div class="rmt-lib-grid" role="list"></div>
+    <div class="rmt-lib-footer"></div>
+  `;
+
+  bindShellEvents();
+  renderGridOnly();
+}
+
+function bindShellEvents(): void {
+  if (!drawerEl) return;
+  const searchInput = drawerEl.querySelector<HTMLInputElement>('.rmt-lib-search');
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  searchInput?.addEventListener('input', () => {
+    searchQuery = searchInput.value;
+    visibleLimit = 80;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (activeTab === 'community' && remoteLibraryClient.isConfigured()) void refreshCommunityEntries();
+      else renderGridOnly();
+    }, 80);
+  });
+
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="sort"]')?.addEventListener('change', (e) => {
+    sortBy = (e.target as HTMLSelectElement).value;
+    renderGridOnly();
+  });
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="voicing"]')?.addEventListener('change', (e) => {
+    voicing = (e.target as HTMLSelectElement).value as VoicingStyle;
+    renderGridOnly();
+  });
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="beatScale"]')?.addEventListener('change', (e) => {
+    beatScale = Number((e.target as HTMLSelectElement).value) || 1;
+    renderFooter();
+  });
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="inversion"]')?.addEventListener('change', (e) => {
+    inversion = Number((e.target as HTMLSelectElement).value) || 0;
+    renderFooter();
+  });
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="fsystem"]')?.addEventListener('change', (e) => {
+    facetSystem = (e.target as HTMLSelectElement).value;
+    visibleLimit = 80;
+    renderGridOnly();
+  });
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="fres"]')?.addEventListener('change', (e) => {
+    facetResolution = (e.target as HTMLSelectElement).value;
+    visibleLimit = 80;
+    renderGridOnly();
+  });
+  drawerEl.querySelector<HTMLInputElement>('[data-role="pitch-resolve"]')?.addEventListener('change', (e) => {
+    pitchAnchor = (e.target as HTMLInputElement).checked ? 'resolve' : 'base';
+    menuBar.setBackwardPitchAnchor(pitchAnchor);
+  });
+  drawerEl.querySelector<HTMLInputElement>('[data-role="omit-root"]')?.addEventListener('change', (e) => {
+    omitFinalRoot = (e.target as HTMLInputElement).checked;
+  });
+
+  const fileInput = drawerEl.querySelector<HTMLInputElement>('[data-role="local-file-input"]');
+  fileInput?.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = '';
+    if (!file) return;
+    const bridge = getPlayerBridge();
+    const text = await file.text();
+    const check = await runModuleSafetyPreflight(text, { canonicalizeExpressions: false });
+    if (!check.ok || !check.canonicalScore) {
+      bridge?.notify(`Upload rejected: ${check.errors[0]}`, 'error', 5000);
+      return;
+    }
+    const baseName = file.name.replace(/\.json$/i, '');
+    await saveLocalUserModule({
+      name: baseName,
+      kind: (check.stats?.noteCount ?? 0) > 24 ? 'piece' : 'module',
+      description: `Safely imported from ${file.name} (${check.stats?.noteCount ?? 0} notes).`,
+      tags: ['uploaded'],
+      noteCount: check.stats?.noteCount ?? 0,
+      score: check.canonicalScore,
+    });
+    await refreshLocalEntries();
+    renderShell();
+    bridge?.notify(`Saved "${baseName}" safely to My Library`, 'success');
+  });
+
+  const grid = drawerEl.querySelector<HTMLElement>('.rmt-lib-grid');
+  grid?.addEventListener('scroll', () => {
+    if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 220 && filteredCache.length > visibleLimit) {
+      visibleLimit += 80;
+      renderGridOnly();
+    }
+  });
+
+  drawerEl.addEventListener('click', async (e) => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>('button, .rmt-lib-card');
+    if (!target) return;
+    if (target.dataset.action === 'close') { closeLibraryBrowser(); return; }
+    if (target.dataset.action === 'toggle-dock') {
+      docked = !docked;
+      backdropEl?.classList.toggle('docked', docked);
+      renderShell();
+      return;
+    }
+    if (target.dataset.action === 'load-more') {
+      visibleLimit += 100;
+      renderGridOnly();
+      return;
+    }
+    if (target.dataset.action === 'upload-local') {
+      fileInput?.click();
+      return;
+    }
+    if (target.dataset.action === 'open-publish') {
+      eventBus.emit('hub:openPublish');
+      return;
+    }
+    if (target.dataset.action === 'refresh-hub') {
+      void refreshCommunityEntries();
+      return;
+    }
+    if (target.dataset.action === 'save-hub-url') {
+      const inp = drawerEl?.querySelector<HTMLInputElement>('[data-role="hub-url"]');
+      setHubApiBaseUrl(inp?.value ?? null);
+      void refreshCommunityEntries();
+      return;
+    }
+    if (target.dataset.action === 'save-current') {
+      const bridge = getPlayerBridge();
+      const mod = bridge?.getModule();
+      if (!mod) return;
+      const suggested = `My Piece ${new Date().toLocaleDateString()}`;
+      const name = window.prompt('Save current workspace to My Library as:', suggested);
+      if (!name || !name.trim()) return;
+      const json = mod.createModuleJSON();
+      const check = await runModuleSafetyPreflight(json, { canonicalizeExpressions: false });
+      if (!check.ok || !check.canonicalScore) {
+        bridge?.notify(`Could not save: ${check.errors[0]}`, 'error');
+        return;
+      }
+      await saveLocalUserModule({
+        name: name.trim(),
+        kind: (check.stats?.noteCount ?? 0) > 20 ? 'piece' : 'module',
+        description: `Saved from workspace (${check.stats?.noteCount ?? 0} notes).`,
+        tags: ['personal'],
+        noteCount: check.stats?.noteCount ?? 0,
+        score: check.canonicalScore,
+      });
+      await refreshLocalEntries();
+      renderShell();
+      bridge?.notify(`Saved "${name.trim()}" to My Library`, 'success');
+      return;
+    }
+    if (target.dataset.tab) {
+      activeTab = target.dataset.tab as BrowserTab;
+      facetLimit = 'all'; facetStep = 'all'; facetQuality = 'all'; facetSystem = 'all';
+      facetCategory = 'all'; facetResolution = 'all';
+      visibleLimit = 80;
+      renderShell();
+      if (activeTab === 'community' && communityStatus === 'idle') void refreshCommunityEntries();
+      return;
+    }
+    if (target.dataset.dir) { direction = target.dataset.dir as IntervalDirection; renderShell(); return; }
+    if (target.dataset.tuning) { tuning = target.dataset.tuning as TuningProfile; renderShell(); return; }
+    if (target.dataset.comma) { commaMode = target.dataset.comma as CommaMode; renderShell(); return; }
+    if (target.dataset.dropmode) { menuBar.setModuleDropMode(target.dataset.dropmode as DropMode); renderShell(); return; }
+    if (target.dataset.flimit) { facetLimit = target.dataset.flimit; visibleLimit = 80; renderShell(); return; }
+    if (target.dataset.fstep) { facetStep = target.dataset.fstep; visibleLimit = 80; renderShell(); return; }
+    if (target.dataset.fcat) { facetCategory = target.dataset.fcat; visibleLimit = 80; renderShell(); return; }
+
+    const map = buildCardMap();
+    if (target.dataset.foot) {
+      const card = selectedCardId ? map.get(selectedCardId) : undefined;
+      if (!card) return;
+      if (target.dataset.foot === 'play') {
+        const compiled = await compileCardScore(card);
+        if (compiled) await auditionScore(card.id, compiled.score, getAnchorHz());
+        renderGridOnly();
+      } else if (target.dataset.foot === 'pin') {
+        const compiled = card.kind === 'community' ? await compileCardScore(card) : null;
+        const added = togglePinTile(toPinTile(card, compiled?.score));
+        getPlayerBridge()?.notify(added ? `Pinned "${card.title}" to top bar` : `Unpinned "${card.title}"`, 'info', 2000);
+        renderGridOnly();
+      } else if (target.dataset.foot === 'insert') {
+        await insertCard(card);
+      } else if (target.dataset.foot === 'open') {
+        await openCardAsPiece(card);
+      } else if (target.dataset.foot === 'delete' && card.local) {
+        if (!window.confirm(`Delete "${card.local.name}" from My Library?`)) return;
+        await deleteLocalUserModule(card.local.id);
+        await refreshLocalEntries();
+        renderShell();
+      }
+      return;
+    }
+
+    const cardEl = target.closest<HTMLElement>('.rmt-lib-card');
+    if (!cardEl) return;
+    const card = map.get(cardEl.dataset.cardId || '');
+    if (!card) return;
+    selectedCardId = card.id;
+    const act = target.dataset.act;
+    if (act === 'play') {
+      e.stopPropagation();
+      const compiled = await compileCardScore(card);
+      if (compiled) await auditionScore(card.id, compiled.score, getAnchorHz());
+      renderGridOnly();
+    } else if (act === 'pin') {
+      e.stopPropagation();
+      const compiled = card.kind === 'community' ? await compileCardScore(card) : null;
+      const added = togglePinTile(toPinTile(card, compiled?.score));
+      getPlayerBridge()?.notify(added ? `Pinned "${card.title}" to top bar` : `Unpinned "${card.title}"`, 'info', 2000);
+      renderGridOnly();
+    } else if (act === 'insert') {
+      e.stopPropagation();
+      await insertCard(card);
+    } else {
+      drawerEl?.querySelectorAll('.rmt-lib-card.selected').forEach((el) => el.classList.remove('selected'));
+      cardEl.classList.add('selected');
+      renderFooter();
+    }
+  });
+}
+
+export async function openLibraryBrowser(opts: { tab?: string; query?: string } = {}): Promise<void> {
+  if (opts.tab) activeTab = opts.tab as BrowserTab;
+  if (opts.query != null) searchQuery = opts.query;
+  pitchAnchor = menuBar.getBackwardPitchAnchor() === 'base' ? 'base' : 'resolve';
+
+  if (!backdropEl) {
+    backdropEl = document.createElement('div');
+    backdropEl.className = 'rmt-lib-backdrop';
+    backdropEl.addEventListener('click', (e) => {
+      if (e.target === backdropEl && !docked) closeLibraryBrowser();
+    });
+    drawerEl = document.createElement('section');
+    drawerEl.className = 'rmt-lib-drawer';
+    drawerEl.setAttribute('role', 'dialog');
+    drawerEl.setAttribute('aria-label', 'RMT Compose Library Browser');
+    backdropEl.appendChild(drawerEl);
+    document.body.appendChild(backdropEl);
+  }
+
+  isOpen = true;
+  backdropEl.classList.add('open');
+  backdropEl.classList.toggle('docked', docked);
+  setAuditionListener(() => { if (isOpen) renderGridOnly(); });
+  await Promise.all([ensureShippedLoaded(), refreshLocalEntries()]);
+  renderShell();
+  if (activeTab === 'community' && communityStatus === 'idle') void refreshCommunityEntries();
+  setTimeout(() => {
+    drawerEl?.querySelector<HTMLInputElement>('.rmt-lib-search')?.focus();
+  }, 20);
+}
+
+export function closeLibraryBrowser(): void {
+  if (!isOpen) return;
+  isOpen = false;
+  stopAudition();
+  backdropEl?.classList.remove('open');
+}
+
+// ---- Docked Pinned Quick Strip inside the pull-down top bar ----
+
+export function initLibraryBrowserAndPins(): void {
+  eventBus.on('library:openBrowser', (opts) => {
+    void openLibraryBrowser(opts ?? {});
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeLibraryBrowser();
+      return;
+    }
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) return;
+    if ((e.key === 'l' || e.key === 'L') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      if (isOpen) closeLibraryBrowser();
+      else void openLibraryBrowser();
+    }
+  });
+
+  // Render/update the compact pinned strip right under .library-toolbar inside .library-body.
+  const mountStrip = () => {
+    const body = document.querySelector<HTMLElement>('.second-top-bar > .library-body');
+    if (!body) return;
+    let strip = body.querySelector<HTMLElement>('.rmt-pinned-strip');
+    if (!strip) {
+      strip = document.createElement('div');
+      strip.className = 'rmt-pinned-strip';
+      strip.setAttribute('aria-label', 'Pinned library shortcuts');
+      const toolbar = body.querySelector('.library-toolbar');
+      if (toolbar && toolbar.nextSibling) body.insertBefore(strip, toolbar.nextSibling);
+      else body.prepend(strip);
+    }
+    const pins = loadPinnedTiles();
+    strip.innerHTML = `<span class="rmt-pin-label" title="Click to insert onto selected note; drag onto a note on the canvas; right-click or × to unpin">Pinned</span>`
+      + pins.map((p, idx) => `
+          <div class="rmt-pin-pill" data-pin-idx="${idx}" draggable="true" style="--pin-accent:${escapeHtml(p.accent || '#ffa800')}" title="${escapeHtml(p.label)} (${escapeHtml(p.badge || '')}) — Click to insert onto selected note, or drag to canvas">
+            <span class="rmt-pin-name">${escapeHtml(p.label)}</span>
+            ${p.badge ? `<span class="rmt-pin-badge">${escapeHtml(p.badge)}</span>` : ''}
+            <button type="button" class="rmt-pin-unpin" data-unpin-id="${escapeHtml(p.id)}" aria-label="Unpin ${escapeHtml(p.label)}">×</button>
+          </div>
+        `).join('')
+      + `<button type="button" class="rmt-pin-browse" title="Browse 249 intervals, 60 chords, 118 progressions & uploads">+ Library</button>`;
+
+    strip.querySelector('.rmt-pin-browse')?.addEventListener('click', () => void openLibraryBrowser());
+
+    strip.querySelectorAll<HTMLElement>('.rmt-pin-pill').forEach((el) => {
+      const idx = Number(el.dataset.pinIdx);
+      const pin = pins[idx];
+      if (!pin) return;
+      el.querySelector<HTMLButtonElement>('.rmt-pin-unpin')?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        togglePinTile(pin);
+      });
+
+      // Pointer drag-to-canvas with ghost preview + tap-to-insert fallback.
+      el.addEventListener('pointerdown', (downEv) => {
+        if ((downEv.target as HTMLElement).closest('.rmt-pin-unpin') || downEv.button !== 0) return;
+        const sx = downEv.clientX;
+        const sy = downEv.clientY;
+        let dragging = false;
+        let resolved: InputScore | null = null;
+        void resolvePinnedTileScore(pin).then((s) => { resolved = s; });
+
+        const onMove = (mv: PointerEvent) => {
+          if (!dragging && Math.hypot(mv.clientX - sx, mv.clientY - sy) > 10) {
+            dragging = true;
+            el.classList.add('dragging');
+          }
+          if (dragging && resolved) {
+            eventBus.emit('library:dragPreview', { active: true, moduleData: { ...resolved, filename: pin.id }, clientX: mv.clientX, clientY: mv.clientY });
+          }
+        };
+        const onUp = async (up: PointerEvent) => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          el.classList.remove('dragging');
+          eventBus.emit('library:dragPreview', { active: false });
+          const score = resolved ?? await resolvePinnedTileScore(pin);
+          if (!score) return;
+          const bridge = getPlayerBridge();
+          if (!bridge) return;
+          if (dragging) {
+            const overPin = document.elementFromPoint(up.clientX, up.clientY)?.closest<HTMLElement>('.rmt-pin-pill');
+            if (overPin && overPin !== el) {
+              movePinTile(idx, Number(overPin.dataset.pinIdx));
+              return;
+            }
+            const hit = bridge.pickAtScreen(up.clientX, up.clientY);
+            if (!hit) return;
+            const targetId = hit.type === 'base' ? 0 : Number(hit.id);
+            await bridge.importModuleAtTarget({ targetNoteId: targetId, moduleData: score, clientX: up.clientX, clientY: up.clientY, label: pin.label });
+          } else {
+            const sel = bridge.getSelectedNote();
+            await bridge.importModuleAtTarget({ targetNoteId: sel ? sel.id : 0, moduleData: score, label: pin.label });
+          }
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
+    });
+  };
+
+  eventBus.on('toolbar:built', mountStrip);
+  eventBus.on('library:pinsChanged', mountStrip);
+  eventBus.on('library:dropModeChanged', () => { if (isOpen) renderShell(); });
+  // In case toolbar was already created before subscription.
+  setTimeout(mountStrip, 120);
+}

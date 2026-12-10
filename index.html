@@ -2,8 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-  <title>RMT Compose - Ratio-Based Music Composition Tool</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#15171c">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <title>RMT Compose - Universal Relational Music Studio</title>
 
   <!-- SEO Meta Tags -->
   <meta name="description" content="RMT Compose - A ratio-based music composition tool using Relative Music Theory. Create music with exact frequency ratios, microtonal tunings, and mathematical precision.">
@@ -21,6 +23,7 @@
   <meta name="twitter:description" content="Create music with exact frequency ratios, microtonal tunings, and mathematical precision.">
 
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles-v3.css">
   <link rel="icon" href="/favicon.ico" />
 </head>
 <body>
@@ -37,6 +40,17 @@
       <input type="range" id="volumeSlider" title="Volume Slider" min="0" max="1" step="0.01" value="1">
     </div>
     <div class="right-controls">
+      <button id="libraryTopBtn" class="rmt-top-pill-btn" title="Library Browser — 249 intervals, 60 chords, 118 progressions & uploads (L)" aria-label="Library Browser">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><path d="m17 5 4 14"/></svg>
+        <span class="rmt-top-pill-txt">Library</span>
+      </button>
+      <button id="mixerTopBtn" class="rmt-top-pill-btn" title="Studio Mixer, DSP Instruments & Audio Bounce (M)" aria-label="Studio Mixer">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/></svg>
+        <span class="rmt-top-pill-txt">Mixer</span>
+      </button>
+      <button id="paletteTopBtn" class="rmt-top-pill-btn rmt-hide-xs" title="Commands & Transforms (Ctrl+K)" aria-label="Command Palette">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+      </button>
       <button id="resetViewBtn" title="Reset View"></button>
       <div class="tracking-zone">
         <label class="toggle-switch">
@@ -73,6 +87,14 @@
       <button id="reorderModuleBtn" class="module-action-btn" style="background: #add8e6;">Reorder Module</button>
       <button id="saveModuleBtn" class="module-action-btn">Save Module</button>
       <button id="exportMidiBtn" class="module-action-btn">Export MIDI</button>
+      <button id="openLibraryMenuBtn" class="module-action-btn">Library Browser… (L)</button>
+      <button id="openMixerMenuBtn" class="module-action-btn">Studio Mixer &amp; Bounce…</button>
+      <button id="openVoicesMenuBtn" class="module-action-btn">Voices &amp; Layers…</button>
+      <button id="openLanesMenuBtn" class="module-action-btn">Expression &amp; Tempo Lanes</button>
+      <button id="openImportWizardBtn" class="module-action-btn">Import MIDI / Scala…</button>
+      <button id="openExportBridgeBtn" class="module-action-btn">Export DAW / Tuning / WAV…</button>
+      <button id="openPublishHubBtn" class="module-action-btn">Publish to Community…</button>
+      <button id="openPaletteMenuBtn" class="module-action-btn">Transforms &amp; Palette (⌘K)</button>
       <input type="file" id="loadModuleInput" accept=".json" style="display: none;">
       <button id="loadModuleBtn" class="module-action-btn">Load Module ▾</button>
       <div id="loadModuleDropdown" style="display: none; margin-top: -6px;">
