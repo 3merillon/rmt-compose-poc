@@ -188,6 +188,7 @@ function drawLanes(): void {
   const mod = getPlayerBridge()?.getModule();
   if (!mod) return;
   const notes: Array<{ id: number; t: number; d: number; color: string }> = [];
+  let minStart = 0;
   let maxEnd = 1;
   for (const key of Object.keys(mod.notes)) {
     const id = Number(key);
@@ -196,10 +197,12 @@ function drawLanes(): void {
     if (isMeasureNote(n) || !n.hasExpression('frequency') || !n.hasExpression('startTime') || !n.hasExpression('duration')) continue;
     const t = X.toNumber(n.getExactVariable('startTime'), 0);
     const d = X.toNumber(n.getExactVariable('duration'), 0.25);
+    minStart = Math.min(minStart, t);
     maxEnd = Math.max(maxEnd, t + d);
     notes.push({ id, t, d, color: typeof n.properties.color === 'string' ? n.properties.color : '#ffa800' });
     if (notes.length >= 1200) break;
   }
+  const span = Math.max(1, maxEnd - minStart);
   const { min, max } = laneBounds(activeLane);
   const padX = 16;
   const padY = 14;
@@ -221,8 +224,8 @@ function drawLanes(): void {
   for (const n of notes) {
     const val = readLaneValue(n.id, activeLane);
     const norm = (val - min) / (max - min);
-    const x = padX + (n.t / maxEnd) * plotW;
-    const w = Math.max(5, Math.min(28, (n.d / maxEnd) * plotW));
+    const x = padX + ((n.t - minStart) / span) * plotW;
+    const w = Math.max(5, Math.min(28, (n.d / span) * plotW));
     const yTop = padY + plotH * (1 - norm);
     const yZero = activeLane === 'pan' ? padY + plotH * 0.5 : padY + plotH;
     ctx.fillStyle = n.color;

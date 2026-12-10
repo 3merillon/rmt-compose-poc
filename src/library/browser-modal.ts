@@ -383,6 +383,18 @@ function filterAndSort(cards: UnifiedCard[]): UnifiedCard[] {
     const rec = loadRecentIds();
     const rank = new Map(rec.map((id, i) => [id, i]));
     filtered.sort((a, b) => (rank.get(a.id) ?? 99999) - (rank.get(b.id) ?? 99999));
+  } else if (q && !rangeMatch && !approxCentsMatch) {
+    // Boost exact ratio/title/numeral hits above incidental substring matches (e.g. "7/4" before "27/40").
+    const score = (c: UnifiedCard): number => {
+      const ivRatio = c.interval ? c.interval.ratio.toLowerCase() : '';
+      const ivFlip = c.interval ? formatIntervalRatio(c.interval, 'down').toLowerCase() : '';
+      const ttl = c.title.toLowerCase();
+      if (ivRatio === q || ivFlip === q || ttl === q) return 0;
+      if (ttl.startsWith(q) || c.subtitle.toLowerCase().startsWith(q)) return 1;
+      if (c.progression?.numerals.toLowerCase() === q) return 0;
+      return 2;
+    };
+    filtered.sort((a, b) => score(a) - score(b));
   }
   return filtered;
 }
@@ -948,8 +960,10 @@ function bindShellEvents(): void {
       renderGridOnly();
     }
   });
+}
 
-  drawerEl.addEventListener('click', async (e) => {
+function bindDrawerClickOnce(el: HTMLElement): void {
+  el.addEventListener('click', async (e) => {
     const target = (e.target as HTMLElement).closest<HTMLElement>('button, .rmt-lib-card');
     if (!target) return;
     if (target.dataset.action === 'close') { closeLibraryBrowser(); return; }
@@ -965,7 +979,7 @@ function bindShellEvents(): void {
       return;
     }
     if (target.dataset.action === 'upload-local') {
-      fileInput?.click();
+      el.querySelector<HTMLInputElement>('[data-role="local-file-input"]')?.click();
       return;
     }
     if (target.dataset.action === 'open-publish') {
@@ -1094,6 +1108,7 @@ export async function openLibraryBrowser(opts: { tab?: string; query?: string } 
     drawerEl.className = 'rmt-lib-drawer';
     drawerEl.setAttribute('role', 'dialog');
     drawerEl.setAttribute('aria-label', 'RMT Compose Library Browser');
+    bindDrawerClickOnce(drawerEl);
     backdropEl.appendChild(drawerEl);
     document.body.appendChild(backdropEl);
   }

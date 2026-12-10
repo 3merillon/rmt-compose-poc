@@ -358,8 +358,9 @@ export function initInteropModals(): void {
   eventBus.on('midi:openImportWizard', openMidiImportWizard);
   document.getElementById('openExportBridgeBtn')?.addEventListener('click', () => {
     const gw = document.getElementById('general-widget');
-    if (gw) gw.style.display = 'none';
-    document.querySelector('.dropdown-button')?.classList.remove('active');
+    if (gw && getComputedStyle(gw).display !== 'none') {
+      document.querySelector<HTMLButtonElement>('.dropdown-button')?.click();
+    }
     openExportBridgeModal();
   });
 }

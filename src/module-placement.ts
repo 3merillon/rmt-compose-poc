@@ -845,7 +845,9 @@ export async function planModulePlacement(
   allIds.forEach((oldId, idx) => { mapping[oldId] = reserved[idx]; });
 
   const compressing = hasOverflow && options.overflow === 'compress' && compressScale != null && compressScaleText != null;
-  const targetTimeRef = targetNoteId === 0 ? 'base.t' : `[${targetNoteId}].t`;
+  const targetTimeRef = targetNoteId === 0
+    ? (effectiveShiftExpr ? `(base.t + ${wrapFactor(effectiveShiftExpr)})` : 'base.t')
+    : `[${targetNoteId}].t`;
 
   const availExpr = compressing ? formatDeltaRelBaseD(availableVal, baseDurVal) : null;
   const minTScaledExpr = compressing && !X.isZero(analysis.minTVal)
@@ -861,6 +863,8 @@ export async function planModulePlacement(
         ? availExpr
         : `${wrapFactor(availExpr)} + ${wrapFactor(minTScaledExpr)}`;
       placedOriginRaw = makeOriginExpr(targetTimeRef, leadCompressed, false);
+    } else if (targetNoteId === 0 && effectiveShiftExpr && effectiveShiftExpr === requiredLeadExpr && X.isZero(analysis.minTVal)) {
+      placedOriginRaw = 'base.t';
     } else {
       placedOriginRaw = makeOriginExpr(targetTimeRef, requiredLeadExpr, X.isZero(requiredLeadVal));
     }

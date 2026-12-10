@@ -15,8 +15,9 @@ import { eventBus } from './utils/event-bus.ts';
 
 function closeMainMenu(): void {
   const gw = document.getElementById('general-widget');
-  if (gw) gw.style.display = 'none';
-  document.querySelector('.dropdown-button')?.classList.remove('active');
+  if (gw && getComputedStyle(gw).display !== 'none') {
+    document.querySelector<HTMLButtonElement>('.dropdown-button')?.click();
+  }
 }
 
 export function initV3Features(): void {

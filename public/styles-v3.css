@@ -23,9 +23,9 @@
   height: 32px;
   padding: 0 9px;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.08);
-  color: inherit;
+  border: 1px solid rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.42);
+  background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.1);
+  color: var(--v3-accent);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -33,7 +33,7 @@
   transition: background 120ms ease, border-color 120ms ease;
 }
 .rmt-top-pill-btn:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.22);
   border-color: var(--v3-accent);
 }
 .rmt-top-pill-btn svg {
@@ -51,17 +51,24 @@
 
 /* ---- Pinned top-bar quick strip ---- */
 .rmt-pinned-strip {
+  position: relative;
+  z-index: 20;
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-top: 42px;
   padding: 5px 10px 6px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   border-bottom: 1px solid var(--v3-border);
-  background: rgba(0, 0, 0, 0.24);
+  background: rgba(0, 0, 0, 0.28);
   flex-shrink: 0;
   -webkit-overflow-scrolling: touch;
+}
+.library-body:has(> .rmt-pinned-strip) > .icons-wrapper {
+  padding-top: 0 !important;
 }
 .rmt-pin-label {
   font-size: 10px;
@@ -486,7 +493,6 @@
 @media (max-width: 680px) {
   .rmt-lib-backdrop { padding: 0; align-items: flex-end; }
   .rmt-lib-drawer { width: 100%; height: 92dvh; border-radius: 16px 16px 0 0; }
-  .rmt-dock-btn { display: none; }
   .rmt-lib-grid { grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); }
 }
 
@@ -510,6 +516,9 @@
 .rmt-btn-sec, .rmt-link-btn { border: 1px solid var(--v3-border); background: var(--v3-surface-2); color: var(--v3-text); }
 .rmt-btn-sec:hover, .rmt-link-btn:hover { border-color: var(--v3-accent); }
 .rmt-btn-sec:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (max-width: 680px) {
+  .rmt-dock-btn { display: none; }
+}
 .rmt-btn-danger { border: 1px solid rgba(248, 113, 113, 0.5); background: rgba(248, 113, 113, 0.16); color: #fecaca; }
 .rmt-close-x {
   width: 30px;
@@ -583,6 +592,11 @@
   color: var(--v3-text);
   font-size: 12.5px;
   font-family: inherit;
+}
+.rmt-field input[type="range"] {
+  padding: 4px 2px;
+  accent-color: var(--v3-accent);
+  cursor: pointer;
 }
 .rmt-field-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .rmt-preflight-box {
@@ -769,6 +783,7 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
   box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.45);
   display: none;
   flex-direction: column;
+  overflow: hidden;
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 .rmt-lanes-drawer.open { display: flex; }
@@ -780,8 +795,9 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
   padding: 5px 12px;
   border-bottom: 1px solid var(--v3-border);
   font-size: 11.5px;
+  flex-shrink: 0;
 }
-.rmt-lanes-canvas { width: 100%; flex: 1; display: block; cursor: pointer; touch-action: none; }
+.rmt-lanes-canvas { width: 100%; height: 0; min-height: 0; flex: 1 1 0; display: block; cursor: pointer; touch-action: none; }
 
 /* ---- Studio Mixer Channel Strips (Phase 4) ---- */
 .rmt-mixer-strips {
