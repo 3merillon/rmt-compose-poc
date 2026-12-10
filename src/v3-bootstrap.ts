@@ -8,6 +8,7 @@ import { initQuickComposer } from './editor/quick-composer.ts';
 import { initCommandPalette } from './editor/transforms-palette.ts';
 import { initVoicesAndLanes } from './editor/voices-and-lanes.ts';
 import { initMobileDockAndPwa } from './editor/mobile-ux.ts';
+import { initStudioAudioAndMixer } from './audio/studio-mixer.ts';
 import { initRmtCoreWasm } from './wasm/core-bridge.ts';
 import { eventBus } from './utils/event-bus.ts';
 
@@ -24,6 +25,7 @@ export function initV3Features(): void {
   initCommandPalette();
   initVoicesAndLanes();
   initMobileDockAndPwa();
+  initStudioAudioAndMixer();
   // Warm single-init Rust/WASM core lazily in the background.
   setTimeout(() => { void initRmtCoreWasm(); }, 500);
 
