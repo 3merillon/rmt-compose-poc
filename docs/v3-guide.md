@@ -36,7 +36,7 @@ In the module-bar toolbar (and Settings), choose where dropped modules anchor re
 
 - **After / On Start (forward):** inserts starting at the target note's start or end time.
 - **End before / Land on (backward):** aligns the module's end—or its final harmonic root anchor—onto a future target note, using the evaluated final pitch ratio so open progressions and comma-drifting pure chains land accurately.
-- **Early-arrival overflow dialog:** if dropping backward pushes notes earlier than `base.t`, a dialog appears **upon drop** letting you shift the existing piece forward, place the notes before `base.t`, compress the module into the remaining space, or cancel.
+- **Early-arrival overflow dialog:** if dropping backward pushes notes earlier than `base.t`, a dialog appears **upon drop** letting you shift the existing piece forward (optionally aligned to a whole opening measure), compress the module into the remaining space, or cancel.
 
 ## Studio Mixer & Rust/WASM DSP (`M`)
 
