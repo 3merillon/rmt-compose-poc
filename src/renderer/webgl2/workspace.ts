@@ -309,6 +309,12 @@ export class Workspace {
       return false;
     }
 
+    // Drive camera resize recentering in lockstep inside the renderer's pre-render bounds pass.
+    this.camera._externalResizeSync = true;
+    this.renderer._onBoundsSync = (rect) => {
+      this.camera?.syncToRect(rect);
+    };
+
     // Immediately feed basis from our camera controller
     try { this.renderer.updateViewportBasis(this.camera.getBasis()); } catch {}
 

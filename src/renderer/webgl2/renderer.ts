@@ -81,6 +81,7 @@ export class RendererAdapter {
   declare needsRedraw: boolean;
   declare _resizeObserver: ResizeObserver | null;
   declare _clearResizeTimer: (() => void) | null;
+  declare _onBoundsSync: ((rect: DOMRect) => void) | null;
   declare _baseFreqCache: number;
   declare _instanceNoteIds: Int32Array<ArrayBuffer> | null;
   declare _xScaleAtInit: number | null;
@@ -882,7 +883,10 @@ export class RendererAdapter {
     // Append to body to avoid being underneath Workspace's transformed stacking contexts
     document.body.appendChild(canvas);
 
-    // Track and mirror container bounds to canvas CSS box with one read and dirty-checked writes.
+    // Track container bounds with zero CSS churn when covering the viewport (matches .myspaceapp
+    // natively via width/height: 100%) and defer MSAA backing-store reallocation strictly until
+    // dragging pauses (150 ms) so DXGI/WebGL never stalls mid-resize.
+    let usesViewportFill = false;
     let lastCssL = NaN, lastCssT = NaN, lastCssW = NaN, lastCssH = NaN;
     let pendingBounds = false;
     let pendingBufferResize = false;
@@ -894,46 +898,76 @@ export class RendererAdapter {
       }
     };
 
+    const readContainerRect = (preferViewportFastPath: boolean): DOMRect => {
+      if (preferViewportFastPath && usesViewportFill) {
+        const vw = Math.max(0, window.innerWidth);
+        const vh = Math.max(0, window.innerHeight);
+        return {
+          left: 0, top: 0, right: vw, bottom: vh, width: vw, height: vh, x: 0, y: 0,
+          toJSON() { return { left: 0, top: 0, right: vw, bottom: vh, width: vw, height: vh, x: 0, y: 0 }; },
+        } as DOMRect;
+      }
+      return containerEl.getBoundingClientRect();
+    };
+
     const flushBounds = (reallocateNow = false) => {
       pendingBounds = false;
       try {
-        const r = containerEl.getBoundingClientRect();
+        const r = readContainerRect(!reallocateNow);
         const w = Math.max(0, r.width);
         const h = Math.max(0, r.height);
+        const coversViewport = r.left === 0 && r.top === 0
+          && Math.abs(w - window.innerWidth) <= 1
+          && Math.abs(h - window.innerHeight) <= 1;
         const posChanged = r.left !== lastCssL || r.top !== lastCssT;
         const sizeChanged = w !== lastCssW || h !== lastCssH;
-        if (posChanged) {
-          canvas.style.left = `${r.left}px`;
-          canvas.style.top = `${r.top}px`;
-          lastCssL = r.left;
-          lastCssT = r.top;
-          this.canvasOffset = { x: r.left, y: r.top };
+
+        if (coversViewport) {
+          if (!usesViewportFill) {
+            canvas.style.left = '0px';
+            canvas.style.top = '0px';
+            canvas.style.width = '100%';
+            canvas.style.height = '100%';
+            usesViewportFill = true;
+          }
+          if (posChanged) this.canvasOffset = { x: 0, y: 0 };
+        } else {
+          if (usesViewportFill || posChanged) {
+            canvas.style.left = `${r.left}px`;
+            canvas.style.top = `${r.top}px`;
+            this.canvasOffset = { x: r.left, y: r.top };
+          }
+          if (usesViewportFill || sizeChanged) {
+            canvas.style.width = `${w}px`;
+            canvas.style.height = `${h}px`;
+          }
+          usesViewportFill = false;
         }
-        if (sizeChanged) {
-          canvas.style.width = `${w}px`;
-          canvas.style.height = `${h}px`;
-          lastCssW = w;
-          lastCssH = h;
-        }
+        lastCssL = r.left;
+        lastCssT = r.top;
+        lastCssW = w;
+        lastCssH = h;
         this._cachedCanvasRect = r;
-        if (reallocateNow || (pendingBufferResize && !sizeChanged)) {
+
+        // Update camera translation in atomic lockstep right before _render() — zero 1-frame pop.
+        if (posChanged || sizeChanged) {
+          this._onBoundsSync?.(r);
+          this.needsRedraw = true;
+        }
+
+        if (reallocateNow) {
           pendingBufferResize = false;
           this._clearResizeTimer?.();
           this._resizeCanvasToDisplaySize(r);
         } else if (pendingBufferResize || sizeChanged) {
-          // Defer expensive WebGL2 MSAA backing-store reallocation until window dragging pauses briefly;
-          // CSS box + cached viewport rect update once per rAF without distorting aspect ratio.
+          // Wait strictly until resizing stops for 150 ms before reallocating the MSAA swapchain.
           pendingBufferResize = true;
           this._clearResizeTimer?.();
           resizeSettleTimer = setTimeout(() => {
             resizeSettleTimer = null;
             if (!this.canvas) return;
-            pendingBufferResize = false;
-            this._resizeCanvasToDisplaySize(this._cachedCanvasRect || undefined);
-          }, 80);
-        }
-        if (posChanged || sizeChanged) {
-          this.needsRedraw = true;
+            flushBounds(true);
+          }, 150);
         }
       } catch {}
     };
@@ -1024,6 +1058,7 @@ export class RendererAdapter {
       if (this.animHandle) cancelAnimationFrame(this.animHandle);
       this._clearResizeTimer?.();
       this._clearResizeTimer = null;
+      this._onBoundsSync = null;
     } catch {}
     if (this._resizeObserver) {
       try { this._resizeObserver.disconnect(); } catch {}
@@ -8388,12 +8423,14 @@ try {
  
               // Use full-extent scissor for the dashed ring so it is not inset by the interior-only scissor.
               // This avoids clipping the outer half of the dashed border and prevents cross-note bleed.
+              const sxSc = vpW > 0 ? this.canvas.width / vpW : dpr;
+              const sySc = vpH > 0 ? this.canvas.height / vpH : dpr;
               gl.enable(gl.SCISSOR_TEST);
               gl.scissor(
-                Math.max(0, Math.floor(left * dpr)),
-                Math.max(0, Math.floor((vpH - (top + hCss)) * dpr)),
-                Math.max(0, Math.floor(wCss * dpr)),
-                Math.max(0, Math.floor(hCss * dpr))
+                Math.max(0, Math.floor(left * sxSc)),
+                Math.max(0, Math.floor((vpH - (top + hCss)) * sySc)),
+                Math.max(0, Math.floor(wCss * sxSc)),
+                Math.max(0, Math.floor(hCss * sySc))
               );
  
               gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -8429,10 +8466,10 @@ try {
  
               // Restore interior scissor for any subsequent per-note overlays
               gl.scissor(
-                Math.max(0, Math.floor(scLeftCss * dpr)),
-                Math.max(0, Math.floor((vpH - (scTopCss + scHeightCss)) * dpr)),
-                Math.max(0, Math.floor(scWidthCss * dpr)),
-                Math.max(0, Math.floor(scHeightCss * dpr))
+                Math.max(0, Math.floor(scLeftCss * sxSc)),
+                Math.max(0, Math.floor((vpH - (scTopCss + scHeightCss)) * sySc)),
+                Math.max(0, Math.floor(scWidthCss * sxSc)),
+                Math.max(0, Math.floor(scHeightCss * sySc))
               );
  
               // Restore premultiplied-alpha for subsequent text
@@ -10109,6 +10146,8 @@ try {
           gl.depthFunc(gl.LEQUAL);
           gl.depthMask(false);
 
+          const sxGlyphSc = this.canvas && vpW > 0 ? this.canvas.width / vpW : dpr;
+          const syGlyphSc = this.canvas && vpH > 0 ? this.canvas.height / vpH : dpr;
           for (let i = 0; i < list.length; i++) {
             const r = list[i];
             if (!r) continue;
@@ -10116,10 +10155,10 @@ try {
             if (uTint && r.color && r.color.length === 4) gl.uniform4f(uTint, r.color[0], r.color[1], r.color[2], r.color[3]);
             gl.enable(gl.SCISSOR_TEST);
             gl.scissor(
-              Math.max(0, Math.floor((r.scLeft || 0) * dpr)),
-              Math.max(0, Math.floor((vpH - ((r.scTop || 0) + (r.scH || 0))) * dpr)),
-              Math.max(0, Math.floor((r.scW || 0) * dpr)),
-              Math.max(0, Math.floor((r.scH || 0) * dpr))
+              Math.max(0, Math.floor((r.scLeft || 0) * sxGlyphSc)),
+              Math.max(0, Math.floor((vpH - ((r.scTop || 0) + (r.scH || 0))) * syGlyphSc)),
+              Math.max(0, Math.floor((r.scW || 0) * sxGlyphSc)),
+              Math.max(0, Math.floor((r.scH || 0) * syGlyphSc))
             );
             this._drawGlyphRun(r.text, r.x, r.y, r.fontPx, (r.scaleX != null ? r.scaleX : 1));
           }

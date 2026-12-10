@@ -37,6 +37,7 @@ export class CameraController {
   declare _onWheel: ((event: WheelEvent) => void) | null;
   declare _onResize: ((event?: Event) => void) | null;
   declare _resizeRaf: number | null;
+  declare _externalResizeSync: boolean;
   declare _hasDocListeners: boolean;
   declare _onPointerDown: ((event: PointerEvent) => void) | null;
   declare _onPointerMove: ((event: PointerEvent) => void) | null;
@@ -87,6 +88,7 @@ export class CameraController {
     this._onPointerCancel = null;
     this._onResize = null;
     this._resizeRaf = null;
+    this._externalResizeSync = false;
 
     // Track whether document-level listeners are attached
     this._hasDocListeners = false;
@@ -109,43 +111,39 @@ export class CameraController {
     this._onWheel = this._onPointerDown = this._onPointerMove = this._onPointerUp = this._onPointerCancel = this._onResize = null;
   }
 
+  syncToRect(r: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>) {
+    try {
+      const prevRect = this._lastRect;
+      const prevOffset = this.canvasOffset ? { x: this.canvasOffset.x, y: this.canvasOffset.y } : { x: 0, y: 0 };
+      const sizeChanged = !!(prevRect && (Math.round(prevRect.width) !== Math.round(r.width) || Math.round(prevRect.height) !== Math.round(r.height)));
+      let keepWorld = null;
+      if (this.maintainFocusOnResize && prevRect && sizeChanged) {
+        const oldCenterX = prevOffset.x + prevRect.width * 0.5;
+        const oldCenterY = prevOffset.y + prevRect.height * 0.5;
+        keepWorld = this.screenToWorld(oldCenterX, oldCenterY);
+      }
+      this.canvasOffset = { x: r.left, y: r.top };
+      this._lastRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      if (keepWorld) {
+        const s = this.scale || 1;
+        this.tx = r.width * 0.5 - keepWorld.x * s;
+        this.ty = r.height * 0.5 - keepWorld.y * s;
+        if (typeof this.onChange === 'function') this.onChange();
+      }
+    } catch {}
+  }
+
   _initEvents() {
-    // Track container bounds for proper CSS px positioning (coalesced to one read per frame,
-    // ignoring capture-phase scrolls inside unrelated UI drawers/menus).
+    // Track container bounds for proper CSS px positioning (skipped when driven in lockstep
+    // by RendererAdapter's pre-render flush to avoid 1-frame resize jitter).
     const measureBounds = () => {
       this._resizeRaf = null;
       try {
-        const prevRect = this._lastRect;
-        const prevOffset = this.canvasOffset ? { x: this.canvasOffset.x, y: this.canvasOffset.y } : { x: 0, y: 0 };
-        const r = this.containerEl.getBoundingClientRect();
-
-        // Determine if size actually changed (ignore pure position/scroll changes)
-        const sizeChanged = !!(prevRect && (Math.round(prevRect.width) !== Math.round(r.width) || Math.round(prevRect.height) !== Math.round(r.height)));
-
-        // Compute the world point under the previous viewport center BEFORE updating offsets
-        let keepWorld = null;
-        if (this.maintainFocusOnResize && prevRect && sizeChanged) {
-          const oldCenterX = prevOffset.x + prevRect.width * 0.5;
-          const oldCenterY = prevOffset.y + prevRect.height * 0.5;
-          keepWorld = this.screenToWorld(oldCenterX, oldCenterY);
-        }
-
-        // Update offsets to new rect
-        this.canvasOffset = { x: r.left, y: r.top };
-        this._lastRect = { left: r.left, top: r.top, width: r.width, height: r.height };
-
-        // If we have a world point to keep centered, adjust translation so it maps to the new center
-        if (keepWorld) {
-          const s = this.scale || 1;
-          const newCenterX = r.width * 0.5;
-          const newCenterY = r.height * 0.5;
-          this.tx = newCenterX - keepWorld.x * s;
-          this.ty = newCenterY - keepWorld.y * s;
-          if (typeof this.onChange === 'function') this.onChange();
-        }
+        this.syncToRect(this.containerEl.getBoundingClientRect());
       } catch {}
     };
     this._onResize = (e?: Event) => {
+      if (this._externalResizeSync) return;
       if (e && e.type === 'scroll') {
         const t = e.target;
         if (t && t !== window && t !== document && t !== document.documentElement && t !== document.body && !(t instanceof Node && this.containerEl && t.contains(this.containerEl))) {

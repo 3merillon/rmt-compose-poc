@@ -1402,22 +1402,24 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
         return;
       }
 
-      // Over workspace: let the translucent note silhouettes snap right onto the canvas cleanly without text label clutter.
+      // Over workspace: keep preview probe armed even between notes so playhead tracking
+      // seamlessly updates the ghost as notes scroll beneath a stationary cursor.
       if (floatHint) floatHint.textContent = '';
-      const targetId = pickCanvasTargetId(mv.clientX, mv.clientY);
-      if (targetId != null) {
-        floatGhost?.classList.add('over-note');
-        if (resolved) {
-          eventBus.emit('library:dragPreview', {
-            active: true,
-            moduleData: { ...resolved, filename: cfg.id },
-            clientX: mv.clientX,
-            clientY: mv.clientY,
-          });
-        }
-      } else {
+      const overChrome = !!under?.closest('.top-bar, .second-top-bar, .rmt-drop-cats-dock, .rmt-modal-backdrop.open, .rmt-lib-backdrop.open');
+      if (overChrome) {
         floatGhost?.classList.remove('over-note');
         eventBus.emit('library:dragPreview', { active: false });
+        return;
+      }
+      const targetId = pickCanvasTargetId(mv.clientX, mv.clientY);
+      floatGhost?.classList.toggle('over-note', targetId != null);
+      if (resolved) {
+        eventBus.emit('library:dragPreview', {
+          active: true,
+          moduleData: { ...resolved, filename: cfg.id },
+          clientX: mv.clientX,
+          clientY: mv.clientY,
+        });
       }
     };
 

@@ -196,26 +196,42 @@ export function initViewport() {
   window.addEventListener('pointerdown', onFirstInput, true);
   window.addEventListener('touchstart', onFirstInput, true);
 
-  // A plain resize is already broadcast to everyone; coalesce root CSS var updates to rAF.
-  let resizeRaf: number | null = null;
-  const onWinResize = () => {
-    if (resizeRaf !== null) return;
-    resizeRaf = requestAnimationFrame(() => {
-      resizeRaf = null;
+  // Pause heavy nested backdrop-filter blurs & CSS transitions strictly while the OS window
+  // is actively being dragged, and defer root --app-width/--app-height CSS var writes (which
+  // invalidate styles across the full DOM/SVG tree) until dragging pauses for 160 ms.
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastInnerW = window.innerWidth;
+  let lastInnerH = window.innerHeight;
+  const markResizing = () => {
+    invalidate();
+    const root = document.documentElement;
+    if (!root.classList.contains('rmt-resizing')) {
+      root.classList.add('rmt-resizing');
+    }
+    if (settleTimer !== null) clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      root.classList.remove('rmt-resizing');
       publish();
-    });
+    }, 160);
   };
-  window.addEventListener('resize', onWinResize, { passive: true });
+  window.addEventListener('resize', () => {
+    lastInnerW = window.innerWidth;
+    lastInnerH = window.innerHeight;
+    markResizing();
+  }, { passive: true });
 
   const vv = window.visualViewport;
   if (vv && vv.addEventListener) {
     // iOS animates its toolbars in and out without reliably firing a window resize.
-    // Defer to rAF so desktop resizes (already followed by window.resize) never double-dispatch.
+    // Skip synthetic dispatch when innerWidth/innerHeight already moved (desktop window drag).
     let vvRaf: number | null = null;
     vv.addEventListener('resize', () => {
+      if (window.innerWidth !== lastInnerW || window.innerHeight !== lastInnerH) return;
       if (vvRaf !== null) return;
       vvRaf = requestAnimationFrame(() => {
         vvRaf = null;
+        if (window.innerWidth !== lastInnerW || window.innerHeight !== lastInnerH) return;
         if (publish()) window.dispatchEvent(new Event('resize'));
       });
     }, { passive: true });

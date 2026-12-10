@@ -1542,7 +1542,7 @@ if (canvasEl) {
         if (isPlaying) {
             pause();
         }
-        updateDropGhost(null);
+        clearActivePreview();
 
         try {
             const importedScore = isRecord(moduleData) ? moduleData : null;
@@ -1680,10 +1680,12 @@ if (canvasEl) {
         };
     }
 
-    function projectPreviewRects(notes: Array<{ startSec: number; durSec: number; freqHz: number; color: string; overflows: boolean }>) {
+    function projectPreviewRects(notes: Array<{ startSec: number; durSec: number; freqHz: number; num?: string; den?: string; color: string; overflows: boolean }>) {
         if (!glWorkspace || !glWorkspace.camera || !glWorkspace.containerEl) return null;
         const s = glWorkspace.camera.scale || 1;
         const heightWU = glWorkspace.renderer?._cfgNoteH?.() ?? settingsStore.get('appearance')?.note?.heightWU ?? 22;
+        const showOverlays = glWorkspace.renderer?.drawNoteOverlays !== false;
+        const showArrows = showOverlays && glWorkspace.renderer?.drawNoteArrows !== false;
         const heightH = Math.max(4, heightWU * s);
         const out = [];
         for (const n of notes) {
@@ -1696,6 +1698,10 @@ if (canvasEl) {
                 heightPx: heightH,
                 color: n.color,
                 overflows: n.overflows,
+                num: n.num,
+                den: n.den,
+                showOverlays,
+                showArrows,
             });
         }
         return out;
@@ -1703,25 +1709,70 @@ if (canvasEl) {
 
     let previewSeq = 0;
     let lastPreviewKey = '';
+    let lastPreviewCamSig = '';
+    let heldDragProbe: { moduleData: unknown; clientX: number; clientY: number } | null = null;
+    let activePreview: {
+        notes: Array<{ startSec: number; durSec: number; freqHz: number; num?: string; den?: string; color: string; overflows: boolean }>;
+        badge?: string;
+        targetId: number;
+    } | null = null;
+    const clearGhostOnly = () => {
+        previewSeq++;
+        lastPreviewKey = '';
+        activePreview = null;
+        updateDropGhost(null);
+    };
+    const clearActivePreview = () => {
+        heldDragProbe = null;
+        lastPreviewCamSig = '';
+        clearGhostOnly();
+    };
+    const currentCamSig = () => {
+        const c = glWorkspace?.camera;
+        if (!c) return '';
+        return `${c.tx.toFixed(2)},${c.ty.toFixed(2)},${c.scale.toFixed(4)},${xScaleFactor.toFixed(4)},${yScaleFactor.toFixed(4)}`;
+    };
+    const refreshActivePreviewPosition = () => {
+        if (!heldDragProbe || !glWorkspace || !glWorkspace.camera) return;
+        const sig = currentCamSig();
+        if (sig === lastPreviewCamSig) return;
+        lastPreviewCamSig = sig;
+        if (typeof glWorkspace.pickAt === 'function') {
+            const hit = glWorkspace.pickAt(heldDragProbe.clientX, heldDragProbe.clientY, 10);
+            if (!hit || (hit.type !== 'base' && hit.type !== 'note' && hit.type !== 'measure')) {
+                if (activePreview) clearGhostOnly();
+                return;
+            }
+            const nextId = hit.type === 'base' ? 0 : Number(hit.id);
+            if (!activePreview || nextId !== activePreview.targetId) {
+                eventBus.emit('library:dragPreview', { active: true, ...heldDragProbe });
+                return;
+            }
+        }
+        if (activePreview) {
+            updateDropGhost(projectPreviewRects(activePreview.notes), activePreview.badge, activePreview.targetId);
+        }
+    };
     eventBus.on('library:dragPreview', async ({ active, moduleData, clientX, clientY }) => {
         if (!active || !moduleData || typeof clientX !== 'number' || typeof clientY !== 'number') {
-            previewSeq++;
-            lastPreviewKey = '';
-            updateDropGhost(null);
+            clearActivePreview();
             return;
         }
+        heldDragProbe = { moduleData, clientX, clientY };
+        lastPreviewCamSig = currentCamSig();
         if (!glWorkspace || typeof glWorkspace.pickAt !== 'function') return;
         const hit = glWorkspace.pickAt(clientX, clientY, 10);
         if (!hit || (hit.type !== 'base' && hit.type !== 'note' && hit.type !== 'measure')) {
-            previewSeq++;
-            lastPreviewKey = '';
-            updateDropGhost(null);
+            clearGhostOnly();
             return;
         }
         const targetId = hit.type === 'base' ? 0 : Number(hit.id);
         const mode = normalizeDropMode(menuBar?.getModuleDropMode?.(), 'after');
         const key = `${targetId}:${mode}:${(moduleData as { filename?: string }).filename ?? ''}`;
-        if (key === lastPreviewKey) return;
+        if (key === lastPreviewKey && activePreview) {
+            updateDropGhost(projectPreviewRects(activePreview.notes), activePreview.badge, activePreview.targetId);
+            return;
+        }
         lastPreviewKey = key;
         const token = ++previewSeq;
         try {
@@ -1730,19 +1781,25 @@ if (canvasEl) {
                 pitchAnchor: menuBar?.getBackwardPitchAnchor?.() ?? settingsStore.get('library')?.backwardPitchAnchor ?? 'resolve',
             });
             if (token !== previewSeq || !plan.ok) return;
-            const rects = projectPreviewRects(plan.previewNotes);
             const badge = plan.needsOverflowChoice
                 ? `−${Math.round(plan.deficitBeats * 100) / 100} beats`
                 : undefined;
-            updateDropGhost(rects, badge, targetId);
+            activePreview = {
+                notes: plan.previewNotes,
+                badge,
+                targetId,
+            };
+            lastPreviewCamSig = currentCamSig();
+            updateDropGhost(projectPreviewRects(plan.previewNotes), badge, targetId);
         } catch {
-            if (token === previewSeq) updateDropGhost(null);
+            if (token === previewSeq) clearGhostOnly();
         }
     });
     
     function animationLoop() {
         updatePlayhead();
         updateMeasureBarPositions();
+        if (heldDragProbe) refreshActivePreviewPosition();
         if (glWorkspace) {
             try {
                 glWorkspace.setPlayhead(playheadTime);

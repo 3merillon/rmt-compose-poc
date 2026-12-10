@@ -617,12 +617,9 @@ button:focus-visible {
        is the resting level a closed menu falls back to. */
     z-index: 1200;
     background: rgba(var(--rmt-surface-rgb), 0.88);
-    /* The same glass as .note-widget / .group-widget / .rmt-set-panel. The menu was
-       the only floating panel without it, which never showed while it could only ever
-       overlap the workspace — now that it can be parked over another panel, 0.88 alpha
-       with nothing behind it lets that panel's controls read straight through. */
-    backdrop-filter: blur(5px);
-    -webkit-backdrop-filter: blur(5px);
+    /* Only allocate a GPU backdrop-filter blur pass while the menu is actually open. */
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     border-bottom-left-radius: 5px;
     border-left: 1px dotted var(--rmt-accent, #ffa800);
     border-bottom: 1px dotted var(--rmt-accent, #ffa800);
@@ -645,7 +642,7 @@ button:focus-visible {
     transform-origin: top center;
     transform: scaleY(0);
     opacity: 0;
-    transition: all 0.3s ease-out;
+    transition: transform 0.24s ease-out, opacity 0.24s ease-out, visibility 0.24s ease-out;
     visibility: hidden;
     scrollbar-width: thin;
     scrollbar-color: rgba(var(--rmt-accent-rgb), 0.6) transparent;
@@ -669,6 +666,8 @@ button:focus-visible {
     transform: scaleY(1);
     opacity: 1;
     visibility: visible;
+    backdrop-filter: blur(5px);
+    -webkit-backdrop-filter: blur(5px);
 }
 
 .slider-container {

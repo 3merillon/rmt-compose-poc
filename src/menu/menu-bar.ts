@@ -3073,7 +3073,7 @@ const menuAPI = (function() {
                invisible 2px textbox it can focus and type into — filtering the library with
                no field on screen to say why. It is in the transition list so the field still
                fades out rather than vanishing on the first frame. */
-            .library-toolbar:not(.search-open) .library-search-input { flex-basis: 0; padding-left: 0; padding-right: 0; border-color: transparent; opacity: 0; visibility: hidden; pointer-events: none;
+            .library-toolbar:not(.search-open) .library-search-input { flex-basis: 0; padding-left: 0; padding-right: 0; border-color: transparent; opacity: 0; visibility: hidden; pointer-events: none; backdrop-filter: none; -webkit-backdrop-filter: none;
                 /* Same property order as the base rule: hold the hide back until the field has
                    finished folding away, so it shrinks out rather than blinking out. */
                 transition-delay: 0s, 0s, 0s, 0s, 0.18s; }

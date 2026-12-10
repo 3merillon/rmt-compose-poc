@@ -15,6 +15,18 @@
   --v3-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
 }
 
+/* Keep live OS window dragging silky-smooth by pausing nested GPU backdrop-filter readbacks and transitions until resize settles (160 ms). */
+html.rmt-resizing *,
+html.rmt-resizing *::before,
+html.rmt-resizing *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition: none !important;
+}
+.second-top-bar {
+  contain: layout style;
+}
+
 /* ---- Pinned quick strip (scrolls away cleanly under the floating toolbar) ---- */
 .rmt-pinned-strip {
   display: flex;
@@ -159,6 +171,7 @@
   opacity: 0.12 !important;
 }
 .icons-container .library-section {
+  contain: layout style;
   padding: 4px 5px;
   border-radius: 9px;
   background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.04);
@@ -382,14 +395,11 @@
 }
 .rmt-pin-unpin:hover { color: var(--v3-err); }
 .rmt-pin-browse {
-  pointer-events: auto;
   height: 26px;
   padding: 0 10px;
   border-radius: 999px;
   border: 1px dashed var(--rmt-accent, #ffa800);
   background: rgba(var(--rmt-bg-rgb, 20, 22, 28), 0.56);
-  backdrop-filter: blur(2.5px);
-  -webkit-backdrop-filter: blur(2.5px);
   color: var(--rmt-accent, #ffa800);
   font-size: 11px;
   font-weight: 700;
@@ -410,15 +420,70 @@
 }
 .rmt-drop-ghost-note {
   position: fixed;
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
   border-radius: 5px;
-  border: 1.5px solid rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.72);
   opacity: 0.72;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.34);
   box-sizing: border-box;
+  color: #fff;
+  font-family: 'Roboto Mono', ui-monospace, monospace;
 }
 .rmt-drop-ghost-note.overflow {
   border: 1.5px dashed #fbbf24;
-  opacity: 0.8;
+  opacity: 0.82;
+}
+.rmt-gn-arrows {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-evenly;
+  flex: 0 0 auto;
+  background: rgba(0, 0, 0, 0.24);
+  border-right: 1px solid rgba(255, 255, 255, 0.28);
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.88);
+}
+.rmt-gn-frac {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  line-height: 1.02;
+  font-weight: 600;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+  white-space: nowrap;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+.rmt-gn-bar {
+  width: 100%;
+  min-width: 7px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.86);
+  margin: 0.5px 0;
+}
+.rmt-gn-tab {
+  margin-left: auto;
+  flex: 0 0 auto;
+  background: rgba(0, 0, 0, 0.14);
+  border-left: 1px solid rgba(255, 255, 255, 0.22);
+  position: relative;
+}
+.rmt-gn-tab::after {
+  content: '';
+  position: absolute;
+  top: 22%;
+  bottom: 22%;
+  left: 50%;
+  width: 1.5px;
+  transform: translateX(-50%);
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.72);
 }
 .rmt-drop-ghost-badge {
   position: fixed;

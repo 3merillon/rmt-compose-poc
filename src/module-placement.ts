@@ -103,6 +103,8 @@ export interface PreviewNoteRect {
   startSec: number;
   durSec: number;
   freqHz: number;
+  num?: string;
+  den?: string;
   color: string;
   overflows: boolean;
 }
@@ -760,14 +762,34 @@ export async function planModulePlacement(
         : X.toNumber(targetAnchorVal, 0) - X.toNumber(requiredLeadVal, 0)))
     : X.toNumber(targetAnchorVal, 0);
   const previewTimeScale = (options.overflow === 'compress' && canCompress) ? compressScaleNum : 1;
+  const baseHz = Math.max(1e-9, X.toNumber(baseFreqVal, 263));
+  const formatPreviewRatio = (hz: number): { num?: string; den?: string } => {
+    const rel = hz / baseHz;
+    if (!Number.isFinite(rel) || rel <= 0) return {};
+    try {
+      const f = new Fraction(rel).simplify(1e-5);
+      if (f.n <= 99999n && f.d <= 99999n) {
+        return { num: String(f.n), den: String(f.d) };
+      }
+      const approx = new Fraction(rel).simplify(1e-3);
+      if (approx.n <= 9999n && approx.d <= 9999n) {
+        return { num: `~${approx.n}`, den: String(approx.d) };
+      }
+    } catch {}
+    return { num: rel.toFixed(2) };
+  };
   const previewNotes: PreviewNoteRect[] = analysis.silhouettes
     .filter((s) => !s.isMeasure)
     .map((s) => {
       const startSec = effectiveOriginSec + s.startSec * previewTimeScale;
+      const freqHz = previewRefHz * previewPitchScale * s.freqRatio;
+      const frac = formatPreviewRatio(freqHz);
       return {
         startSec,
         durSec: s.durSec * previewTimeScale,
-        freqHz: previewRefHz * previewPitchScale * s.freqRatio,
+        freqHz,
+        num: frac.num,
+        den: frac.den,
         color: s.color,
         overflows: startSec < baseAnchorSec - 1e-9,
       };

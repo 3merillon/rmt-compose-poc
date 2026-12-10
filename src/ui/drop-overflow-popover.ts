@@ -187,8 +187,21 @@ export function promptDropOverflow(
 /** Lightweight translucent SVG/DOM drag ghost for previewing drops on the canvas. */
 let ghostEl: HTMLDivElement | null = null;
 
+export interface DropGhostRect {
+  leftPx: number;
+  topPx: number;
+  widthPx: number;
+  heightPx: number;
+  color: string;
+  overflows: boolean;
+  num?: string;
+  den?: string;
+  showOverlays?: boolean;
+  showArrows?: boolean;
+}
+
 export function updateDropGhost(
-  rects: Array<{ leftPx: number; topPx: number; widthPx: number; heightPx: number; color: string; overflows: boolean }> | null,
+  rects: DropGhostRect[] | null,
   badgeText?: string,
   targetNoteId?: number,
 ): void {
@@ -214,13 +227,52 @@ export function updateDropGhost(
     const r = rects[i];
     if (r.leftPx < minLeft) minLeft = r.leftPx;
     if (r.topPx < minTop) minTop = r.topPx;
+    const w = Math.max(4, r.widthPx);
+    const h = Math.max(4, r.heightPx);
     const div = document.createElement('div');
     div.className = r.overflows ? 'rmt-drop-ghost-note overflow' : 'rmt-drop-ghost-note';
     div.style.left = `${r.leftPx}px`;
     div.style.top = `${r.topPx}px`;
-    div.style.width = `${Math.max(3, r.widthPx)}px`;
-    div.style.height = `${Math.max(6, r.heightPx)}px`;
-    div.style.backgroundColor = r.overflows ? 'rgba(245, 158, 11, 0.55)' : r.color;
+    div.style.width = `${w}px`;
+    div.style.height = `${h}px`;
+    div.style.borderRadius = `${Math.max(2, Math.min(6, h * 0.22))}px`;
+    div.style.backgroundColor = r.overflows ? 'rgba(245, 158, 11, 0.58)' : r.color;
+
+    if (r.showOverlays !== false && h >= 12) {
+      const arrowW = Math.max(8, Math.round(h * 0.48));
+      const tabW = Math.max(4, Math.round(h * 0.36));
+      if (r.showArrows !== false && w >= arrowW + tabW + 10) {
+        const arrows = document.createElement('span');
+        arrows.className = 'rmt-gn-arrows';
+        arrows.style.width = `${arrowW}px`;
+        arrows.style.fontSize = `${Math.max(5, Math.floor(h * 0.24))}px`;
+        arrows.innerHTML = '<span>▲</span><span>▼</span>';
+        div.appendChild(arrows);
+      }
+      if (r.num && w >= 20) {
+        const frac = document.createElement('span');
+        frac.className = 'rmt-gn-frac';
+        frac.style.fontSize = `${Math.max(6, Math.min(13, h * 0.29))}px`;
+        const numEl = document.createElement('span');
+        numEl.textContent = r.num;
+        frac.appendChild(numEl);
+        if (r.den) {
+          const bar = document.createElement('span');
+          bar.className = 'rmt-gn-bar';
+          const denEl = document.createElement('span');
+          denEl.textContent = r.den;
+          frac.appendChild(bar);
+          frac.appendChild(denEl);
+        }
+        div.appendChild(frac);
+      }
+      if (w >= tabW + 8) {
+        const tab = document.createElement('span');
+        tab.className = 'rmt-gn-tab';
+        tab.style.width = `${tabW}px`;
+        div.appendChild(tab);
+      }
+    }
     frag.appendChild(div);
   }
   if (badgeText && Number.isFinite(minLeft) && Number.isFinite(minTop)) {
