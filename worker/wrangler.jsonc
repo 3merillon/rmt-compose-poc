@@ -1,0 +1,38 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/schema.json",
+  "name": "rmt-compose-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-10",
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.2
+    }
+  },
+  "vars": {
+    "ALLOWED_ORIGIN": "https://www.rmt.world",
+    "PUBLIC_APP_URL": "https://www.rmt.world",
+    "MAX_UPLOADS_PER_HOUR": "10",
+    "TRUST_APPROVAL_THRESHOLD": "3"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "rmt-compose-hub-db",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "rmt-compose-hub-blobs"
+    }
+  ]
+}
