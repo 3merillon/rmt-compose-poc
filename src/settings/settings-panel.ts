@@ -447,6 +447,10 @@ function buildArrowsTab(container: HTMLElement) {
 }
 
 function buildAudioTab(container: HTMLElement) {
+  const openMixerBtn = el('button', 'rmt-btn-sec', 'Open Studio Mixer… (M)');
+  openMixerBtn.type = 'button';
+  openMixerBtn.addEventListener('click', () => eventBus.emit('mixer:toggle', { open: true }));
+  container.appendChild(row('Studio mixer & DSP', openMixerBtn));
   const pct = (v: number | string) => `${Math.round(Number(v) * 100)}%`;
   const volWrap = slider('audio.masterVolume', 0, 1, 0.01, pct);
   container.appendChild(row('Master volume', volWrap));

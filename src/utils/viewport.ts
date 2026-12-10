@@ -196,15 +196,29 @@ export function initViewport() {
   window.addEventListener('pointerdown', onFirstInput, true);
   window.addEventListener('touchstart', onFirstInput, true);
 
-  // A plain resize is already broadcast to everyone; just refresh the numbers.
-  window.addEventListener('resize', publish);
+  // A plain resize is already broadcast to everyone; coalesce root CSS var updates to rAF.
+  let resizeRaf: number | null = null;
+  const onWinResize = () => {
+    if (resizeRaf !== null) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = null;
+      publish();
+    });
+  };
+  window.addEventListener('resize', onWinResize, { passive: true });
 
   const vv = window.visualViewport;
   if (vv && vv.addEventListener) {
     // iOS animates its toolbars in and out without reliably firing a window resize.
+    // Defer to rAF so desktop resizes (already followed by window.resize) never double-dispatch.
+    let vvRaf: number | null = null;
     vv.addEventListener('resize', () => {
-      if (publish()) window.dispatchEvent(new Event('resize'));
-    });
+      if (vvRaf !== null) return;
+      vvRaf = requestAnimationFrame(() => {
+        vvRaf = null;
+        if (publish()) window.dispatchEvent(new Event('resize'));
+      });
+    }, { passive: true });
   }
 
   window.addEventListener('orientationchange', () => settle());

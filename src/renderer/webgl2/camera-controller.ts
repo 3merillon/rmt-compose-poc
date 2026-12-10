@@ -35,7 +35,8 @@ export class CameraController {
   declare _pinchLastDist: number;
   declare _pinchCenter: Point;
   declare _onWheel: ((event: WheelEvent) => void) | null;
-  declare _onResize: (() => void) | null;
+  declare _onResize: ((event?: Event) => void) | null;
+  declare _resizeRaf: number | null;
   declare _hasDocListeners: boolean;
   declare _onPointerDown: ((event: PointerEvent) => void) | null;
   declare _onPointerMove: ((event: PointerEvent) => void) | null;
@@ -85,6 +86,7 @@ export class CameraController {
     this._onPointerUp = null;
     this._onPointerCancel = null;
     this._onResize = null;
+    this._resizeRaf = null;
 
     // Track whether document-level listeners are attached
     this._hasDocListeners = false;
@@ -100,6 +102,7 @@ export class CameraController {
       if (document && this._onPointerUp) document.removeEventListener('pointerup', this._onPointerUp!, true);
       if (document && this._onPointerCancel) document.removeEventListener('pointercancel', this._onPointerCancel!, true);
       if (this.containerEl && this._onWheel) this.containerEl.removeEventListener('wheel', this._onWheel, false);
+      if (this._resizeRaf != null) { cancelAnimationFrame(this._resizeRaf); this._resizeRaf = null; }
       if (window && this._onResize) window.removeEventListener('resize', this._onResize, true);
       if (window && this._onResize) window.removeEventListener('scroll', this._onResize, true);
     } catch {}
@@ -107,8 +110,10 @@ export class CameraController {
   }
 
   _initEvents() {
-    // Track container bounds for proper CSS px positioning
-    this._onResize = () => {
+    // Track container bounds for proper CSS px positioning (coalesced to one read per frame,
+    // ignoring capture-phase scrolls inside unrelated UI drawers/menus).
+    const measureBounds = () => {
+      this._resizeRaf = null;
       try {
         const prevRect = this._lastRect;
         const prevOffset = this.canvasOffset ? { x: this.canvasOffset.x, y: this.canvasOffset.y } : { x: 0, y: 0 };
@@ -140,11 +145,21 @@ export class CameraController {
         }
       } catch {}
     };
+    this._onResize = (e?: Event) => {
+      if (e && e.type === 'scroll') {
+        const t = e.target;
+        if (t && t !== window && t !== document && t !== document.documentElement && t !== document.body && !(t instanceof Node && this.containerEl && t.contains(this.containerEl))) {
+          return;
+        }
+      }
+      if (this._resizeRaf != null) return;
+      this._resizeRaf = requestAnimationFrame(measureBounds);
+    };
     try {
-      window.addEventListener('resize', this._onResize, true);
-      window.addEventListener('scroll', this._onResize, true);
+      window.addEventListener('resize', this._onResize, { capture: true, passive: true });
+      window.addEventListener('scroll', this._onResize, { capture: true, passive: true });
     } catch {}
-    this._onResize();
+    measureBounds();
 
     // Ensure mobile touch gestures do not trigger browser scroll/zoom
     try {

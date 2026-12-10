@@ -32,16 +32,6 @@ export function initV3Features(): void {
   // Warm single-init Rust/WASM core lazily in the background.
   setTimeout(() => { void initRmtCoreWasm(); }, 500);
 
-  document.getElementById('libraryTopBtn')?.addEventListener('click', () => {
-    eventBus.emit('library:openBrowser', {});
-  });
-  document.getElementById('mixerTopBtn')?.addEventListener('click', () => {
-    eventBus.emit('mixer:toggle', {});
-  });
-  document.getElementById('paletteTopBtn')?.addEventListener('click', () => {
-    eventBus.emit('palette:open');
-  });
-
   document.getElementById('openLibraryMenuBtn')?.addEventListener('click', () => {
     closeMainMenu();
     eventBus.emit('library:openBrowser', {});

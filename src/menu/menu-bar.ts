@@ -418,14 +418,13 @@ const menuAPI = (function() {
     // Arrow-to-bar (⇤ / ⇥): the bar is the target note's edge, the arrow is the module
     // being pushed against it.
     const ICON_LIBRARY = '<rect x="3" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><path d="m17 5 4 14"/>';
-    // Clear left-to-right miniature timeline glyphs matching actual drop direction:
-    // the solid block is the inserted module; the vertical line/dot is the target note.
-    const ICON_DIR_BEFORE = '<path d="M19 5v14"/><path d="M5 12h10"/><path d="m11 8 4 4-4 4"/>';
-    const ICON_DIR_AFTER = '<path d="M5 5v14"/><path d="M9 12h10"/><path d="m15 8 4 4-4 4"/>';
-    const ICON_SNAP_BEFORE_EDGE = '<rect x="3" y="7" width="10" height="10" rx="2"/><path d="M18 4v16"/>';
-    const ICON_SNAP_BEFORE_LAND = '<rect x="3" y="7" width="11" height="10" rx="2"/><circle cx="17" cy="12" r="3.5" fill="currentColor" stroke="none"/>';
-    const ICON_SNAP_AFTER_START = '<path d="M6 4v16"/><rect x="9" y="7" width="12" height="10" rx="2"/>';
-    const ICON_SNAP_AFTER_END = '<circle cx="6" cy="12" r="3.5" fill="currentColor" stroke="none"/><rect x="12" y="7" width="9" height="10" rx="2"/>';
+    // Two-tone miniature timeline glyphs: filled pill = dropped module, hollow outline = target note.
+    const ICON_DIR_BEFORE = '<rect x="2" y="8" width="9" height="8" rx="2" fill="currentColor" stroke="none"/><rect x="14" y="8" width="8" height="8" rx="2" stroke-width="1.8" opacity="0.65"/>';
+    const ICON_DIR_AFTER = '<rect x="2" y="8" width="8" height="8" rx="2" stroke-width="1.8" opacity="0.65"/><rect x="13" y="8" width="9" height="8" rx="2" fill="currentColor" stroke="none"/>';
+    const ICON_SNAP_BEFORE_EDGE = '<rect x="2" y="7" width="9" height="10" rx="2" fill="currentColor" stroke="none"/><path d="M13 4v16" stroke-width="1.6" stroke-dasharray="2 2" opacity="0.75"/><rect x="15" y="7" width="7" height="10" rx="2" stroke-width="1.6" opacity="0.6"/>';
+    const ICON_SNAP_BEFORE_LAND = '<rect x="2" y="5.5" width="12" height="6" rx="1.5" fill="currentColor" stroke="none"/><rect x="10" y="12.5" width="11" height="6" rx="1.5" stroke-width="1.7" opacity="0.75"/><path d="M10 3.5v17" stroke-width="1.4" opacity="0.6"/>';
+    const ICON_SNAP_AFTER_START = '<path d="M5 3.5v17" stroke-width="1.4" opacity="0.6"/><rect x="5" y="5.5" width="13" height="6" rx="1.5" fill="currentColor" stroke="none"/><rect x="5" y="12.5" width="11" height="6" rx="1.5" stroke-width="1.7" opacity="0.75"/>';
+    const ICON_SNAP_AFTER_END = '<rect x="2" y="7" width="7" height="10" rx="2" stroke-width="1.6" opacity="0.6"/><path d="M11 4v16" stroke-width="1.6" stroke-dasharray="2 2" opacity="0.75"/><rect x="13" y="7" width="9" height="10" rx="2" fill="currentColor" stroke="none"/>';
     const ICON_PITCH_LOCK = '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>';
     const ICON_COMMIT = '<path d="M5 12.5 10 17.5 19 7"/>';
 
@@ -562,20 +561,25 @@ const menuAPI = (function() {
             return btn;
         };
 
+        const dropLabel = document.createElement('span');
+        dropLabel.className = 'library-drop-caption';
+        dropLabel.textContent = 'Drop';
+        dropLabel.title = 'Controls where a dropped module is placed relative to the target note (filled = dropped module, outline = target note)';
+
         const dirSeg = document.createElement('div');
         dirSeg.className = 'library-seg library-seg-dir';
         dirSeg.setAttribute('role', 'radiogroup');
-        dirSeg.setAttribute('aria-label', 'Insert side relative to target note');
+        dirSeg.setAttribute('aria-label', 'Where to drop module relative to target note');
         const dirBefore = makeSegBtn(
             'library-dir-before-btn',
-            'Before',
-            'Insert BEFORE the target note (leads into it)',
+            'Before note',
+            'Drop BEFORE the target note so the phrase leads into it',
             ICON_DIR_BEFORE
         );
         const dirAfter = makeSegBtn(
             'library-dir-after-btn',
-            'After',
-            'Insert AFTER / starting from the target note',
+            'On / after',
+            'Drop ON the target note start or AFTER it ends',
             ICON_DIR_AFTER
         );
         dirBefore.addEventListener('click', () => setModuleDropMode(lastBackwardMode));
@@ -586,9 +590,9 @@ const menuAPI = (function() {
         const edgeSeg = document.createElement('div');
         edgeSeg.className = 'library-seg library-seg-edge';
         edgeSeg.setAttribute('role', 'radiogroup');
-        edgeSeg.setAttribute('aria-label', 'Anchor alignment on target note');
-        const edgeFirst = makeSegBtn('library-edge-first-btn', 'Start', '', ICON_SNAP_AFTER_START);
-        const edgeSecond = makeSegBtn('library-edge-second-btn', 'End', '', ICON_SNAP_AFTER_END);
+        edgeSeg.setAttribute('aria-label', 'Exact alignment on the target note');
+        const edgeFirst = makeSegBtn('library-edge-first-btn', 'Same start', '', ICON_SNAP_AFTER_START);
+        const edgeSecond = makeSegBtn('library-edge-second-btn', 'After end', '', ICON_SNAP_AFTER_END);
         edgeFirst.addEventListener('click', () => {
             setModuleDropMode(isBackwardDropMode(moduleDropMode) ? 'before' : 'start');
         });
@@ -613,6 +617,7 @@ const menuAPI = (function() {
             saveUIStateToLocalStorage();
         });
 
+        dropGroup.appendChild(dropLabel);
         dropGroup.appendChild(dirSeg);
         dropGroup.appendChild(edgeSeg);
         dropGroup.appendChild(pitchDivider);
@@ -710,18 +715,18 @@ const menuAPI = (function() {
         if (edgeFirst && edgeSecond) {
             const firstActive = bw ? moduleDropMode === 'before' : moduleDropMode === 'start';
             if (bw) {
-                edgeFirst.innerHTML = `${toolIconSVG(ICON_SNAP_BEFORE_EDGE)}<span class="library-seg-txt">Edge</span>`;
-                edgeFirst.title = 'Flush edge: inserted module ends right where the target note starts';
+                edgeFirst.innerHTML = `${toolIconSVG(ICON_SNAP_BEFORE_EDGE)}<span class="library-seg-txt">End at start</span>`;
+                edgeFirst.title = 'Dropped module finishes right where the target note starts (no overlap)';
                 edgeFirst.setAttribute('aria-label', edgeFirst.title);
-                edgeSecond.innerHTML = `${toolIconSVG(ICON_SNAP_BEFORE_LAND)}<span class="library-seg-txt">Land</span>`;
-                edgeSecond.title = 'Land on beat: final chord aligns directly on the target note start';
+                edgeSecond.innerHTML = `${toolIconSVG(ICON_SNAP_BEFORE_LAND)}<span class="library-seg-txt">Land on</span>`;
+                edgeSecond.title = 'Dropped module’s final chord lands directly on the target note’s start';
                 edgeSecond.setAttribute('aria-label', edgeSecond.title);
             } else {
-                edgeFirst.innerHTML = `${toolIconSVG(ICON_SNAP_AFTER_START)}<span class="library-seg-txt">Start</span>`;
-                edgeFirst.title = 'At start: inserted module starts together with the target note';
+                edgeFirst.innerHTML = `${toolIconSVG(ICON_SNAP_AFTER_START)}<span class="library-seg-txt">Same start</span>`;
+                edgeFirst.title = 'Dropped module starts at the same time as the target note (stacked)';
                 edgeFirst.setAttribute('aria-label', edgeFirst.title);
-                edgeSecond.innerHTML = `${toolIconSVG(ICON_SNAP_AFTER_END)}<span class="library-seg-txt">End</span>`;
-                edgeSecond.title = 'At end: inserted module starts right after the target note ends';
+                edgeSecond.innerHTML = `${toolIconSVG(ICON_SNAP_AFTER_END)}<span class="library-seg-txt">After end</span>`;
+                edgeSecond.title = 'Dropped module begins right after the target note finishes';
                 edgeSecond.setAttribute('aria-label', edgeSecond.title);
             }
             edgeFirst.classList.toggle('active', firstActive);
@@ -1263,7 +1268,14 @@ const menuAPI = (function() {
                 loadModuleIcons();
             });
         }
-        window.addEventListener('resize', updateMaxHeight);
+        let resizeRaf: number | null = null;
+        window.addEventListener('resize', () => {
+            if (resizeRaf !== null) return;
+            resizeRaf = requestAnimationFrame(() => {
+                resizeRaf = null;
+                updateMaxHeight();
+            });
+        }, { passive: true });
         setupAutoSave();
         // Live-apply library icon size + cents visibility from Settings.
         try {
@@ -1290,9 +1302,16 @@ const menuAPI = (function() {
         const observer = new MutationObserver(onUIChanged);
         observer.observe(domCache.iconsContainer, { childList: true, subtree: true, attributes: false, characterData: false });
 
-        // Also observe layout-driven size changes (wrapping/unwrapping) even without DOM mutations.
+        // Also observe layout-driven size changes (wrapping/unwrapping), coalesced to rAF.
         if (window.ResizeObserver) {
-            const ro = new ResizeObserver(() => adjustHeightToContent());
+            let roRaf: number | null = null;
+            const ro = new ResizeObserver(() => {
+                if (roRaf !== null) return;
+                roRaf = requestAnimationFrame(() => {
+                    roRaf = null;
+                    adjustHeightToContent();
+                });
+            });
             ro.observe(domCache.iconsContainer);
             ro.observe(domCache.iconsWrapper);
         }
@@ -1362,19 +1381,18 @@ const menuAPI = (function() {
         const currentHeight = parseInt(domCache.secondTopBar.style.height || '50', 10);
         if (currentHeight > maxMenuBarHeight) domCache.secondTopBar.style.height = maxMenuBarHeight + 'px';
 
-        // Only the toolbar floats above .icons-wrapper; the pinned strip lives inside
-        // .icons-wrapper so it scrolls smoothly away under the floating toolbar controls.
-        domCache.iconsWrapper.style.paddingTop = getToolbarHeight() + 'px';
-        domCache.iconsWrapper.style.maxHeight = Math.max(0, (maxMenuBarHeight - getSeparatorHeight())) + 'px';
-
-        // Auto-shrink to fit current content if window got wider and content unwrapped
-        adjustHeightToContent();
-        // Run again after reflow to ensure measurements reflect the new wrap state
-        if (typeof window.requestAnimationFrame === 'function') {
-            requestAnimationFrame(() => adjustHeightToContent());
-        } else {
-            setTimeout(() => adjustHeightToContent(), 0);
+        // Only mutate wrapper styles when values actually change to avoid layout thrashing during resize.
+        const nextPadTop = getToolbarHeight() + 'px';
+        if (domCache.iconsWrapper.style.paddingTop !== nextPadTop) {
+            domCache.iconsWrapper.style.paddingTop = nextPadTop;
         }
+        const nextMaxH = Math.max(0, (maxMenuBarHeight - getSeparatorHeight())) + 'px';
+        if (domCache.iconsWrapper.style.maxHeight !== nextMaxH) {
+            domCache.iconsWrapper.style.maxHeight = nextMaxH;
+        }
+
+        // Auto-shrink to fit current content if window got wider and content unwrapped.
+        adjustHeightToContent();
     }
 
     function setupResizeEvents() {
@@ -2964,7 +2982,8 @@ const menuAPI = (function() {
                margin (on top of the row's 6px gap) is what visually separates the two
                pairs, so start/end cannot be misread as more history buttons. Both are
                inert, like the row: only the buttons inside them take the pointer. */
-            .library-drop-group { margin-left: auto; display: flex; align-items: center; gap: 6px; pointer-events: none; }
+            .library-drop-group { margin-left: auto; display: flex; align-items: center; gap: 5px; pointer-events: none; }
+            .library-drop-caption { font-family: 'Roboto Mono', monospace; font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--rmt-accent, #ffa800); background: rgba(var(--rmt-bg-rgb), 0.52); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); padding: 3px 6px; border-radius: 5px; opacity: 0.85; white-space: nowrap; }
             .library-seg { pointer-events: auto; display: inline-flex; align-items: center; height: 30px; padding: 2px; box-sizing: border-box; border-radius: 7px; border: 1px solid var(--rmt-surface-border, rgba(255,168,0,0.4)); background: rgba(var(--rmt-bg-rgb), 0.56); backdrop-filter: blur(2.5px); -webkit-backdrop-filter: blur(2.5px); gap: 2px; }
             .library-seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 24px; padding: 0 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--rmt-text-secondary, rgba(255,205,120,0.84)); font-family: 'Roboto Mono', monospace; font-size: 10.5px; font-weight: 600; letter-spacing: 0.01em; cursor: pointer; white-space: nowrap; transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease; }
             .library-seg-btn svg { width: 14px; height: 14px; flex-shrink: 0; display: block; }
@@ -2979,12 +2998,13 @@ const menuAPI = (function() {
             .library-pitch-toggle:hover { border-color: rgba(52, 211, 153, 0.7); color: #d1fae5; }
             .library-pitch-toggle.active { border-color: rgba(52, 211, 153, 0.78); background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
             .library-pitch-toggle.active .library-pitch-dot { background: #34d399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.85); }
-            @media (max-width: 920px) {
+            @media (max-width: 1080px) {
+              .library-drop-caption { display: none; }
               .library-pitch-toggle .library-seg-txt { display: none; }
               .library-pitch-toggle { padding: 0 7px; }
               .library-seg-btn { padding: 0 6px; font-size: 10px; }
             }
-            @media (max-width: 720px) {
+            @media (max-width: 820px) {
               .library-seg-btn .library-seg-txt { display: none; }
               .library-seg-btn { padding: 0 5px; }
             }

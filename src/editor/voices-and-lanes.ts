@@ -307,7 +307,14 @@ function toggleLanesDrawer(force?: boolean): void {
     };
     canvas.addEventListener('pointerup', endPaint);
     canvas.addEventListener('pointercancel', endPaint);
-    window.addEventListener('resize', drawLanes);
+    let laneResizeRaf: number | null = null;
+    window.addEventListener('resize', () => {
+      if (!lanesDrawer || !lanesDrawer.classList.contains('open') || laneResizeRaf !== null) return;
+      laneResizeRaf = requestAnimationFrame(() => {
+        laneResizeRaf = null;
+        drawLanes();
+      });
+    }, { passive: true });
   }
   const open = force ?? !lanesDrawer.classList.contains('open');
   lanesDrawer.classList.toggle('open', open);

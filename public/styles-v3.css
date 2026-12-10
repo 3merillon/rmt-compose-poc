@@ -15,40 +15,6 @@
   --v3-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
 }
 
-/* ---- Top-bar quick triggers ---- */
-.rmt-top-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 32px;
-  padding: 0 9px;
-  border-radius: 8px;
-  border: 1px solid rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.42);
-  background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.1);
-  color: var(--v3-accent);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 120ms ease, border-color 120ms ease;
-}
-.rmt-top-pill-btn:hover {
-  background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.22);
-  border-color: var(--v3-accent);
-}
-.rmt-top-pill-btn svg {
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
-}
-@media (max-width: 680px) {
-  .rmt-top-pill-txt { display: none; }
-  .rmt-top-pill-btn { padding: 0 7px; }
-}
-@media (max-width: 460px) {
-  .rmt-hide-xs { display: none; }
-}
-
 /* ---- Pinned quick strip (scrolls away cleanly under the floating toolbar) ---- */
 .rmt-pinned-strip {
   display: flex;

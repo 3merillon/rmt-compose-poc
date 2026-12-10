@@ -80,6 +80,7 @@ export class RendererAdapter {
   declare animHandle: number | null;
   declare needsRedraw: boolean;
   declare _resizeObserver: ResizeObserver | null;
+  declare _clearResizeTimer: (() => void) | null;
   declare _baseFreqCache: number;
   declare _instanceNoteIds: Int32Array<ArrayBuffer> | null;
   declare _xScaleAtInit: number | null;
@@ -881,23 +882,72 @@ export class RendererAdapter {
     // Append to body to avoid being underneath Workspace's transformed stacking contexts
     document.body.appendChild(canvas);
 
-    // Track and mirror container bounds to canvas CSS box
-    const updateBounds = () => {
+    // Track and mirror container bounds to canvas CSS box with one read and dirty-checked writes.
+    let lastCssL = NaN, lastCssT = NaN, lastCssW = NaN, lastCssH = NaN;
+    let pendingBounds = false;
+    let pendingBufferResize = false;
+    let resizeSettleTimer: ReturnType<typeof setTimeout> | null = null;
+    this._clearResizeTimer = () => {
+      if (resizeSettleTimer !== null) {
+        clearTimeout(resizeSettleTimer);
+        resizeSettleTimer = null;
+      }
+    };
+
+    const flushBounds = (reallocateNow = false) => {
+      pendingBounds = false;
       try {
         const r = containerEl.getBoundingClientRect();
-        canvas.style.left = `${r.left}px`;
-        canvas.style.top = `${r.top}px`;
-        canvas.style.width = `${Math.max(0, r.width)}px`;
-        canvas.style.height = `${Math.max(0, r.height)}px`;
-        // Keep offset in sync for world->screen conversions
-        this.canvasOffset = { x: r.left, y: r.top };
+        const w = Math.max(0, r.width);
+        const h = Math.max(0, r.height);
+        const posChanged = r.left !== lastCssL || r.top !== lastCssT;
+        const sizeChanged = w !== lastCssW || h !== lastCssH;
+        if (posChanged) {
+          canvas.style.left = `${r.left}px`;
+          canvas.style.top = `${r.top}px`;
+          lastCssL = r.left;
+          lastCssT = r.top;
+          this.canvasOffset = { x: r.left, y: r.top };
+        }
+        if (sizeChanged) {
+          canvas.style.width = `${w}px`;
+          canvas.style.height = `${h}px`;
+          lastCssW = w;
+          lastCssH = h;
+        }
+        this._cachedCanvasRect = r;
+        if (reallocateNow || (pendingBufferResize && !sizeChanged)) {
+          pendingBufferResize = false;
+          this._clearResizeTimer?.();
+          this._resizeCanvasToDisplaySize(r);
+        } else if (pendingBufferResize || sizeChanged) {
+          // Defer expensive WebGL2 MSAA backing-store reallocation until window dragging pauses briefly;
+          // CSS box + cached viewport rect update once per rAF without distorting aspect ratio.
+          pendingBufferResize = true;
+          this._clearResizeTimer?.();
+          resizeSettleTimer = setTimeout(() => {
+            resizeSettleTimer = null;
+            if (!this.canvas) return;
+            pendingBufferResize = false;
+            this._resizeCanvasToDisplaySize(this._cachedCanvasRect || undefined);
+          }, 80);
+        }
+        if (posChanged || sizeChanged) {
+          this.needsRedraw = true;
+        }
       } catch {}
+    };
+
+    const scheduleBounds = (mayResizeBuffer: boolean) => {
+      pendingBounds = true;
+      if (mayResizeBuffer) pendingBufferResize = true;
+      this.needsRedraw = true;
     };
 
     this.canvas = canvas;
     this._containerEl = containerEl;
     // Initial sync of canvas CSS box before GL init/resolution sizing
-    try { updateBounds(); } catch {}
+    flushBounds(false);
 
     const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true });
     if (!gl) {
@@ -910,7 +960,7 @@ export class RendererAdapter {
       this._maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || null;
     } catch {}
 
-    this._resizeCanvasToDisplaySize();
+    this._resizeCanvasToDisplaySize(this._cachedCanvasRect || undefined);
     this._initPrograms();
     this._initGeometry();
     try { this._initGlyphCache(); } catch {}
@@ -942,34 +992,25 @@ export class RendererAdapter {
       }
     } catch {}
 
-    // Helper to update cached canvas rect (avoids per-frame getBoundingClientRect)
-    const updateCachedRect = () => {
-      if (!this.canvas) return;
-      try { this._cachedCanvasRect = this.canvas.getBoundingClientRect(); } catch {}
-    };
-
-    // Observe container resize and reposition canvas box accordingly
-    this._resizeObserver = new ResizeObserver(() => {
-      try { updateBounds(); } catch {}
-      this._resizeCanvasToDisplaySize();
-      updateCachedRect();
-      this.needsRedraw = true;
-    });
+    // Coalesce ResizeObserver, window resize, and ancestor scroll into the render loop's rAF
+    // (ignoring capture-phase scrolls from inner UI panels such as the library drawer/dropdown).
+    this._resizeObserver = new ResizeObserver(() => scheduleBounds(true));
     this._resizeObserver.observe(containerEl);
 
-    // Also track window scroll/resize to keep fixed canvas aligned with container
-    this._onWinScroll = () => { try { updateBounds(); } catch {}; updateCachedRect(); this.needsRedraw = true; };
-    this._onWinResize = () => { try { updateBounds(); } catch {}; this._resizeCanvasToDisplaySize(); updateCachedRect(); this.needsRedraw = true; };
+    const isAncestorScroll = (e?: Event) => {
+      const t = e?.target;
+      return !t || t === window || t === document || t === document.documentElement || t === document.body || (t instanceof Node && t.contains(containerEl));
+    };
+    this._onWinScroll = (e?: Event) => { if (isAncestorScroll(e)) scheduleBounds(false); };
+    this._onWinResize = () => scheduleBounds(true);
     try {
-      window.addEventListener('scroll', this._onWinScroll, true);
-      window.addEventListener('resize', this._onWinResize, true);
+      window.addEventListener('scroll', this._onWinScroll, { capture: true, passive: true });
+      window.addEventListener('resize', this._onWinResize, { capture: true, passive: true });
     } catch {}
 
-    // Initialize cached canvas rect
-    try { this._cachedCanvasRect = this.canvas.getBoundingClientRect(); } catch {}
-
-    // Start render loop
+    // Start render loop (flush any pending container resize right before drawing)
     const loop = () => {
+      if (pendingBounds) flushBounds(false);
       this._render();
       this.animHandle = window.requestAnimationFrame(loop);
     };
@@ -981,6 +1022,8 @@ export class RendererAdapter {
   destroy() {
     try {
       if (this.animHandle) cancelAnimationFrame(this.animHandle);
+      this._clearResizeTimer?.();
+      this._clearResizeTimer = null;
     } catch {}
     if (this._resizeObserver) {
       try { this._resizeObserver.disconnect(); } catch {}
@@ -1041,7 +1084,7 @@ export class RendererAdapter {
     
     // Cache the canvas offset for proper coordinate transformation
     if (this.canvas) {
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
       this.canvasOffset = { x: rect.left, y: rect.top };
     }
 
@@ -2181,9 +2224,9 @@ export class RendererAdapter {
     } catch {}
   }
  
-  _resizeCanvasToDisplaySize() {
+  _resizeCanvasToDisplaySize(knownRect?: DOMRect) {
     if (!this.canvas) return;
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = knownRect || this._cachedCanvasRect || this.canvas.getBoundingClientRect();
     const dpr = this.devicePixelRatio || 1;
     const w = Math.max(1, Math.floor(rect.width  * dpr));
     const h = Math.max(1, Math.floor(rect.height * dpr));
@@ -5836,7 +5879,7 @@ export class RendererAdapter {
       const gl = this.gl;
       if (!gl || !this.canvas) return;
 
-      const rectCss = this.canvas.getBoundingClientRect();
+      const rectCss = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
       const vpW = Math.max(1, rectCss.width);
       const vpH = Math.max(1, rectCss.height);
  
@@ -6530,7 +6573,7 @@ Fixes:
 try {
 if (this.drawBaseFraction && this.textProgram && this.textVAO && this.octaveLineProgram && this.octaveLineVAO) {
 // Viewport in CSS px
-const rectCss2 = this.canvas.getBoundingClientRect();
+const rectCss2 = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
 const vpW2 = Math.max(1, rectCss2.width);
 const vpH2 = Math.max(1, rectCss2.height);
 
@@ -7315,7 +7358,7 @@ if (uMask) gl.uniform1f(uMask, movingSel ? 1.0 : 0.0);
       // tab regions, octave backgrounds, and fraction divider bands will not render at idle.
       this._setAttr4Enabled(true);
 
-      const rectCss = this.canvas.getBoundingClientRect();
+      const rectCss = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
       const vpW = Math.max(1, rectCss.width);
       const vpH = Math.max(1, rectCss.height);
 
@@ -8422,7 +8465,7 @@ try {
           const uSC  = Utb ? Utb.u_scale       : gl.getUniformLocation(this.tabMaskProgram, 'u_scale');
           const uBias= Utb ? Utb.u_clipBias    : gl.getUniformLocation(this.tabMaskProgram, 'u_clipBias');
 
-          const rectCss2 = this.canvas.getBoundingClientRect();
+          const rectCss2 = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
           const vpW2 = Math.max(1, rectCss2.width);
           const vpH2 = Math.max(1, rectCss2.height);
 
@@ -8480,7 +8523,7 @@ try {
           const uSC  = Utb ? Utb.u_scale       : gl.getUniformLocation(this.tabMaskProgram, 'u_scale');
           const uBias= Utb ? Utb.u_clipBias    : gl.getUniformLocation(this.tabMaskProgram, 'u_clipBias');
 
-          const rectCss = this.canvas.getBoundingClientRect();
+          const rectCss = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
           const vpW = Math.max(1, rectCss.width);
           const vpH = Math.max(1, rectCss.height);
 
@@ -8541,7 +8584,7 @@ try {
           const uSY    = Usr ? Usr.u_scaleY      : gl.getUniformLocation(this.silenceDashRingProgram, 'u_scaleY');
           const uAB    = Usr ? Usr.u_alignBias   : gl.getUniformLocation(this.silenceDashRingProgram, 'u_alignBias');
 
-          const rectCss = this.canvas.getBoundingClientRect();
+          const rectCss = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
           const vpW = Math.max(1, rectCss.width);
           const vpH = Math.max(1, rectCss.height);
 
@@ -9854,7 +9897,7 @@ try {
       // Ensure data
       this._ensureOctaveGuides();
 
-      const rectCss = this.canvas.getBoundingClientRect();
+      const rectCss = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
       const vpW = Math.max(1, rectCss.width);
       const vpH = Math.max(1, rectCss.height);
 
@@ -10188,7 +10231,7 @@ try {
       // Ensure octave indices and label textures exist
       try { this._ensureOctaveGuides(); } catch {}
 
-      const rectCss = this.canvas.getBoundingClientRect();
+      const rectCss = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
       const vpW = Math.max(1, rectCss.width);
       const vpH = Math.max(1, rectCss.height);
 
@@ -11958,7 +12001,7 @@ try {
       if (!gl || !this.canvas || !lines || !lines.length) return;
       if (!this.octaveLineProgram || !this.octaveLineVAO || !this.octaveLinePosSizeBuffer) return;
 
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._cachedCanvasRect || this.canvas.getBoundingClientRect();
       const vpW = Math.max(1, rect.width), vpH = Math.max(1, rect.height);
       const m = this.matrix;
       const ox = this.canvasOffset?.x ?? 0, oy = this.canvasOffset?.y ?? 0;
