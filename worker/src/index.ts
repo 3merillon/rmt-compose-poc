@@ -577,6 +577,19 @@ async function readCanonicalBlob(env: Env, r2Key: string, sha256: string): Promi
   return null;
 }
 
+async function computeAuthorPitchDigestFromBlob(
+  env: Env,
+  sha256: string,
+  authorSubjectKey: string,
+): Promise<string | null> {
+  if (!sha256 || !authorSubjectKey) return null;
+  const raw = await readCanonicalBlob(env, `modules/sha256/${sha256}.json`, sha256);
+  if (!raw) return null;
+  const v = validateAndCanonicalizeScore(raw, { mode: 'public' });
+  if (!v.ok || !v.pitchContourCanonical) return null;
+  return sha256Hex(`author_pitch:${authorSubjectKey}:${v.pitchContourCanonical}`);
+}
+
 function baseHeaders(env: Env, reqOrigin: string | null): Headers {
   const h = new Headers({
     'X-Content-Type-Options': 'nosniff',
@@ -1040,10 +1053,6 @@ async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQu
   const quarantinedCount = Number(counts?.quar_cnt ?? 0);
   const adminQuarCount = Number(counts?.admin_quar_cnt ?? 0);
   const strikes = Number(tombstone?.quarantine_strikes ?? 0);
-  // Single community auto-quarantine (`auto_report_threshold`) must NOT demote an established/veteran
-  // author to the 'new' tier (preventing 4-account brigading from locking prolific authors out).
-  const cleanRecord = strikes === 0 && adminQuarCount === 0 && quarantinedCount < 3;
-
   let effectiveStartMs: number;
   if (tombstone) {
     const firstMs = parseSqliteUtcMs(tombstone.first_seen_at);
@@ -1060,6 +1069,11 @@ async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQu
 
   const ageDays = Math.max(0, (Date.now() - effectiveStartMs) / 86_400_000);
   const isPrivileged = user.role === 'trusted' || user.role === 'moderator' || user.role === 'admin';
+  // Single community auto-quarantine (kept or withdrawn) must NOT brigade-demote a proven veteran
+  // author (`ageDays >= 30 && publishedCount >= 3`), while 3+ community quarantines/withdrawals
+  // or any explicit admin quarantine/takedown strike (`+3`) immediately drops the account to 'new'.
+  const maxAllowedFlags = ageDays >= 30 && publishedCount >= 3 ? 3 : 1;
+  const cleanRecord = adminQuarCount === 0 && (strikes + quarantinedCount) < maxAllowedFlags;
 
   let tier: 'new' | 'established' | 'veteran';
   if (isPrivileged) {
@@ -1574,7 +1588,7 @@ async function handleAdminRoutes(request: Request, env: Env, path: string, url: 
     if (strikeAuthor && authorSubject) {
       stmts.push(
         env.DB.prepare(
-          'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + 1 WHERE subject_hmac = ?',
+          'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + 3 WHERE subject_hmac = ?',
         ).bind(authorSubject),
       );
     }
@@ -2288,11 +2302,20 @@ export async function handleRequest(
       'SELECT DISTINCT latest_sha256 AS sha256 FROM modules WHERE author_id = ?',
     ).bind(user.id).all<{ sha256: string }>();
     const quarHashes = await env.DB.prepare(
-      `SELECT latest_sha256, structure_sha256 FROM modules
+      `SELECT status, latest_sha256, structure_sha256 FROM modules
        WHERE author_id = ?
          AND (status = 'quarantined' OR (status = 'removed' AND quarantine_reason IS NOT NULL))`,
-    ).bind(user.id).all<{ latest_sha256: string; structure_sha256: string }>();
+    ).bind(user.id).all<{ status: string; latest_sha256: string; structure_sha256: string }>();
     const shas = [...verShas.results, ...modShas.results].map((r) => r.sha256);
+    const eraseSubjectKey = user.subjectHmac || `uid:${user.id}`;
+    const activeQuarCountOnErase = quarHashes.results.filter((q) => q.status === 'quarantined').length;
+    const pitchDigestsOnErase: string[] = [];
+    for (const qh of quarHashes.results) {
+      if (qh.latest_sha256) {
+        const pd = await computeAuthorPitchDigestFromBlob(env, qh.latest_sha256, eraseSubjectKey);
+        if (pd) pitchDigestsOnErase.push(pd);
+      }
+    }
 
     const stmts: D1Prepared[] = [];
     // Prevent erasing an account with quarantined modules from wiping the quarantine hash record.
@@ -2310,16 +2333,24 @@ export async function handleRequest(
         );
       }
     }
+    for (const pd of pitchDigestsOnErase) {
+      stmts.push(
+        env.DB.prepare(
+          "INSERT OR IGNORE INTO blocked_hashes (sha256, hash_kind, reason) VALUES (?, 'structure_sha256', 'erased_while_quarantined')",
+        ).bind(pd),
+      );
+    }
     if (user.subjectHmac) {
       stmts.push(
         env.DB.prepare(
-          `INSERT INTO account_tombstones (subject_hmac, pseudonym, deleted_at, delete_count, cooldown_until)
-           VALUES (?, ?, datetime('now'), 1, datetime('now', '+24 hours'))
+          `INSERT INTO account_tombstones (subject_hmac, pseudonym, deleted_at, delete_count, quarantine_strikes, cooldown_until)
+           VALUES (?, ?, datetime('now'), 1, ?, datetime('now', '+24 hours'))
            ON CONFLICT(subject_hmac) DO UPDATE SET
              deleted_at = datetime('now'),
              delete_count = account_tombstones.delete_count + 1,
+             quarantine_strikes = account_tombstones.quarantine_strikes + ?,
              cooldown_until = datetime('now', '+24 hours')`,
-        ).bind(user.subjectHmac, user.handle),
+        ).bind(user.subjectHmac, user.handle, activeQuarCountOnErase, activeQuarCountOnErase),
       );
     }
     stmts.push(
@@ -2415,14 +2446,15 @@ export async function handleRequest(
     if (mod.author_id !== user.id) return jsonResp(env, request, 403, { error: 'Only the author can delete this module.' });
     const verShas = await env.DB.prepare('SELECT DISTINCT sha256 FROM module_versions WHERE module_id = ?')
       .bind(mod.id).all<{ sha256: string }>();
-    const openWeightedRep = await env.DB.prepare(
-      "SELECT 1 AS hit FROM reports WHERE module_id = ? AND status = 'open' AND reporter_weight >= 1 LIMIT 1",
-    ).bind(mod.id).first<{ hit: number }>();
 
-    if (mod.status === 'quarantined' || mod.quarantine_reason || openWeightedRep) {
-      // Soft-remove quarantined or actively reported modules so deleting + re-uploading the same
-      // score cannot launder away community reports or bypass quarantine!
-      const reason = mod.quarantine_reason || (mod.status === 'quarantined' ? 'withdrawn_while_quarantined' : 'withdrawn_under_report');
+    if (mod.status === 'quarantined' || mod.quarantine_reason) {
+      // Soft-remove actually quarantined modules (never modules with below-threshold single reports!)
+      // so deleting + re-uploading or tweaking one duration cannot launder an active quarantine.
+      const authorSubjectKey = user.subjectHmac || `uid:${user.id}`;
+      const pitchDigest = mod.status === 'quarantined'
+        ? await computeAuthorPitchDigestFromBlob(env, mod.latest_sha256, authorSubjectKey)
+        : null;
+      const reason = mod.quarantine_reason || 'withdrawn_while_quarantined';
       const delStmts: D1Prepared[] = [
         env.DB.prepare(
           `UPDATE modules
@@ -2449,6 +2481,20 @@ export async function handleRequest(
           delStmts.push(
             env.DB.prepare("INSERT OR IGNORE INTO blocked_hashes (sha256, reason) VALUES (?, 'withdrawn_while_quarantined')")
               .bind(mod.structure_sha256),
+          );
+        }
+        if (pitchDigest) {
+          delStmts.push(
+            env.DB.prepare(
+              "INSERT OR IGNORE INTO blocked_hashes (sha256, hash_kind, reason) VALUES (?, 'structure_sha256', 'withdrawn_while_quarantined')",
+            ).bind(pitchDigest),
+          );
+        }
+        if (user.subjectHmac) {
+          delStmts.push(
+            env.DB.prepare(
+              'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + 1 WHERE subject_hmac = ?',
+            ).bind(user.subjectHmac),
           );
         }
       }
@@ -2550,36 +2596,126 @@ export async function handleRequest(
       const innerOrder = sort === 'newest'
         ? 'm.created_at DESC, m.id DESC'
         : 'm.stars_count DESC, m.created_at DESC, m.id DESC';
-      const outerOrder = sort === 'newest'
-        ? 'author_round ASC, created_at DESC, id DESC'
-        : 'author_round ASC, stars_count DESC, created_at DESC, id DESC';
-      const cursorBinds: unknown[] = [];
-      let cursorSql = '';
-      if (cursor) {
-        const curRound = cursor.r ?? 0;
+      const curRound = cursor ? (cursor.r ?? 0) : 0;
+
+      const isAfterInnerCursor = (r: { id: string; created_at: string; stars_count: number }): boolean => {
+        if (!cursor) return true;
         if (sort === 'newest') {
-          cursorSql = 'WHERE (author_round > ? OR (author_round = ? AND (created_at < ? OR (created_at = ? AND id < ?))))';
-          cursorBinds.push(curRound, curRound, cursor.ts, cursor.ts, cursor.id);
-        } else {
-          cursorSql = 'WHERE (author_round > ? OR (author_round = ? AND (stars_count < ? OR (stars_count = ? AND (created_at < ? OR (created_at = ? AND id < ?))))))';
-          cursorBinds.push(curRound, curRound, cursor.st, cursor.st, cursor.ts, cursor.ts, cursor.id);
+          return r.created_at < cursor.ts || (r.created_at === cursor.ts && r.id < cursor.id);
+        }
+        if (r.stars_count !== cursor.st) return r.stars_count < cursor.st;
+        return r.created_at < cursor.ts || (r.created_at === cursor.ts && r.id < cursor.id);
+      };
+
+      let chosenPage: Array<{ id: string; author_round: number }> | null = null;
+      const totalMatching = Number(countRow?.total ?? 0);
+      const PREFIX_SCAN_LIMIT = Math.max(240, fetchLimit * 6);
+      if (curRound === 0 && totalMatching > PREFIX_SCAN_LIMIT) {
+        const prefixRes = await env.DB.prepare(
+          `SELECT m.id, m.author_id, m.created_at, m.stars_count
+           FROM modules m
+           WHERE ${countWhereSql}
+           ORDER BY ${innerOrder}
+           LIMIT ?`,
+        ).bind(...baseBinds, PREFIX_SCAN_LIMIT).all<{
+          id: string;
+          author_id: string;
+          created_at: string;
+          stars_count: number;
+        }>();
+        const pRows = prefixRes.results;
+        const seenByAuthor = new Map<string, number>();
+        const round0: Array<{ id: string; author_round: number }> = [];
+        for (const r of pRows) {
+          const seen = (seenByAuthor.get(r.author_id) ?? 0) + 1;
+          seenByAuthor.set(r.author_id, seen);
+          if (seen <= MAX_PER_AUTHOR_PAGE) {
+            const entry = {
+              id: String(r.id),
+              created_at: String(r.created_at),
+              stars_count: Number(r.stars_count ?? 0),
+            };
+            if (isAfterInnerCursor(entry)) {
+              round0.push({ id: entry.id, author_round: 0 });
+              if (round0.length >= fetchLimit) break;
+            }
+          }
+        }
+        if (round0.length >= fetchLimit) {
+          chosenPage = round0;
         }
       }
-      const res = await env.DB.prepare(
-        `WITH ranked AS (
+
+      if (chosenPage !== null) {
+        if (chosenPage.length === 0) {
+          rawRows = [];
+        } else {
+          const roundById = new Map<string, number>();
+          const ids: string[] = [];
+          for (const entry of chosenPage) {
+            ids.push(entry.id);
+            roundById.set(entry.id, entry.author_round);
+          }
+          const ph = ids.map(() => '?').join(', ');
+          const hydrated = await env.DB.prepare(
+            `SELECT m.*, u.handle AS author_handle,
+                    (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv
+             FROM modules m
+             JOIN users u ON u.id = m.author_id
+             WHERE m.id IN (${ph})`,
+          ).bind(...ids).all<Record<string, unknown>>();
+          const byId = new Map<string, Record<string, unknown>>();
+          for (const row of hydrated.results) byId.set(String(row.id), row);
+          rawRows = [];
+          for (const id of ids) {
+            const row = byId.get(id);
+            if (row) rawRows.push({ ...row, author_round: roundById.get(id) ?? 0 });
+          }
+        }
+      } else {
+        // Thin-projection fallback for skewed multi-thousand-row catalogs or deep rounds:
+        // sort only narrow (id, stars_count, created_at, author_round) tuples, then hydrate only `fetchLimit` rows.
+        const outerOrder = sort === 'newest'
+          ? 'author_round ASC, created_at DESC, id DESC'
+          : 'author_round ASC, stars_count DESC, created_at DESC, id DESC';
+        const pageOrder = sort === 'newest'
+          ? 'page.author_round ASC, page.created_at DESC, page.id DESC'
+          : 'page.author_round ASC, page.stars_count DESC, page.created_at DESC, page.id DESC';
+        const cursorBinds: unknown[] = [];
+        let cursorSql = '';
+        if (cursor) {
+          if (sort === 'newest') {
+            cursorSql = 'WHERE (author_round > ? OR (author_round = ? AND (created_at < ? OR (created_at = ? AND id < ?))))';
+            cursorBinds.push(curRound, curRound, cursor.ts, cursor.ts, cursor.id);
+          } else {
+            cursorSql = 'WHERE (author_round > ? OR (author_round = ? AND (stars_count < ? OR (stars_count = ? AND (created_at < ? OR (created_at = ? AND id < ?))))))';
+            cursorBinds.push(curRound, curRound, cursor.st, cursor.st, cursor.ts, cursor.ts, cursor.id);
+          }
+        }
+        const res = await env.DB.prepare(
+          `WITH ranked AS (
+             SELECT m.id, m.created_at, m.stars_count,
+                    CAST(((ROW_NUMBER() OVER (PARTITION BY m.author_id ORDER BY ${innerOrder}) - 1) / ${MAX_PER_AUTHOR_PAGE}) AS INTEGER) AS author_round
+             FROM modules m
+             WHERE ${countWhereSql}
+           ),
+           page AS (
+             SELECT id, created_at, stars_count, author_round
+             FROM ranked
+             ${cursorSql}
+             ORDER BY ${outerOrder}
+             LIMIT ?
+           )
            SELECT m.*, u.handle AS author_handle,
                   (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv,
-                  CAST(((ROW_NUMBER() OVER (PARTITION BY m.author_id ORDER BY ${innerOrder}) - 1) / ${MAX_PER_AUTHOR_PAGE}) AS INTEGER) AS author_round
-           FROM modules m
+                  page.author_round
+           FROM page
+           JOIN modules m ON m.id = page.id
            JOIN users u ON u.id = m.author_id
-           WHERE ${countWhereSql}
-         )
-         SELECT * FROM ranked
-         ${cursorSql}
-         ORDER BY ${outerOrder}
-         LIMIT ?`,
-      ).bind(...baseBinds, ...cursorBinds, fetchLimit).all<Record<string, unknown>>();
-      rawRows = res.results;
+           ORDER BY ${pageOrder}`,
+        ).bind(...baseBinds, ...cursorBinds, fetchLimit).all<Record<string, unknown>>();
+        rawRows = res.results;
+      }
     } else {
       const queryWhere = [...baseWhere];
       const queryBinds = [...baseBinds];
@@ -2588,7 +2724,7 @@ export async function handleRequest(
           queryWhere.push('(m.created_at < ? OR (m.created_at = ? AND m.id < ?))');
           queryBinds.push(cursor.ts, cursor.ts, cursor.id);
         } else {
-          queryWhere.push('(m.stars_count < ? OR (m.stars_count = ? AND (m.created_at < ? OR (m.created_at = ? AND id < ?))))');
+          queryWhere.push('(m.stars_count < ? OR (m.stars_count = ? AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))))');
           queryBinds.push(cursor.st, cursor.st, cursor.ts, cursor.ts, cursor.id);
         }
       }
@@ -2938,12 +3074,27 @@ export async function handleRequest(
 
     const digest = await sha256Hex(validated.canonicalJson);
     const structureDigest = await computeStructureSha256(validated.structuralCanonical);
+    const authorSubjectKey = user.subjectHmac || `uid:${user.id}`;
+    const authorPitchDigest = await sha256Hex(`author_pitch:${authorSubjectKey}:${validated.pitchContourCanonical}`);
 
     const banned = await env.DB.prepare(
-      'SELECT sha256 FROM blocked_hashes WHERE sha256 IN (?, ?) LIMIT 1',
-    ).bind(digest, structureDigest).first<{ sha256: string }>();
+      'SELECT sha256 FROM blocked_hashes WHERE sha256 IN (?, ?, ?) LIMIT 1',
+    ).bind(digest, structureDigest, authorPitchDigest).first<{ sha256: string }>();
     if (banned) {
       return jsonResp(env, request, 403, { error: 'This score content has been blocked.', code: 'BLOCKED_HASH' });
+    }
+
+    const activeAuthorQuar = await env.DB.prepare(
+      "SELECT latest_sha256 FROM modules WHERE author_id = ? AND status = 'quarantined' LIMIT 5",
+    ).bind(user.id).all<{ latest_sha256: string }>();
+    for (const aq of activeAuthorQuar.results) {
+      const aqPitch = await computeAuthorPitchDigestFromBlob(env, aq.latest_sha256, authorSubjectKey);
+      if (aqPitch && aqPitch === authorPitchDigest) {
+        return jsonResp(env, request, 409, {
+          error: 'This score shares the pitch contour of one of your quarantined modules and cannot be re-published.',
+          code: 'QUARANTINED_SCORE',
+        });
+      }
     }
 
     const existingDup = await env.DB.prepare(

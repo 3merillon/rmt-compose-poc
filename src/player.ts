@@ -60,8 +60,8 @@ import { registerPlayerBridge, type SandboxState } from './store/player-bridge.t
 import { sanitizeMixState } from './audio/mix-sanitize.ts';
 import {
   inspectJsonSafety,
-  checkScoreExactBudget,
   evaluateScoreInWorker,
+  localWatchdogTimeoutMs,
   runModuleSafetyPreflight,
   HUB_MAX_BYTES,
   HUB_MAX_DEPTH,
@@ -953,25 +953,22 @@ document.addEventListener('DOMContentLoaded', async function() {
           }
         }
         if (savedSnapshot && isInputScore(savedSnapshot)) {
-          const budget = checkScoreExactBudget(savedSnapshot);
-          if (!budget.ok) {
-            console.warn('[RMT Security] Saved autosave exceeded exact budget; stashing & booting default:', budget.error);
-            if (saved) await keepUnloadable(saved.text);
-            await clearSavedModule();
-            savedSnapshot = null;
-            saved = null;
-            bootSafeModeNotice = `Skipped restoring an oversized autosaved piece (${budget.error}).`;
-          } else {
-            const workerBootCheck = evaluateScoreInWorker({ mode: 'stats', score: savedSnapshot }, 2_500);
-            if (workerBootCheck) {
-              const verdict = await workerBootCheck;
-              if (!verdict.ok) {
+          const workerBootCheck = evaluateScoreInWorker(
+            { mode: 'watchdog', score: savedSnapshot },
+            localWatchdogTimeoutMs(savedSnapshot),
+          );
+          if (workerBootCheck) {
+            const verdict = await workerBootCheck;
+            if (!verdict.ok) {
+              if (verdict.failureKind === 'worker_unavailable') {
+                console.warn('[RMT] Boot score verifier worker unavailable; continuing session restore on main thread:', verdict.error);
+              } else {
                 console.warn('[RMT Security] Saved autosave timed out or failed worker preflight:', verdict.error);
                 if (saved) await keepUnloadable(saved.text);
                 await clearSavedModule();
                 savedSnapshot = null;
                 saved = null;
-                bootSafeModeNotice = `Recovered from a stalled autosaved piece (${verdict.error}). Your local library is intact.`;
+                bootSafeModeNotice = `Recovered from a stalled autosaved piece (${verdict.error}). Open ?safe=1 any time to bypass session restore; your local library is intact.`;
               }
             }
           }
@@ -1596,19 +1593,19 @@ if (canvasEl) {
       try { notify('Dropped JSON is not a valid RMT module score.', 'error'); } catch {}
       return;
     }
-    const budget = checkScoreExactBudget(data);
-    if (!budget.ok) {
-      try { notify(`Rejected dropped module: ${budget.error}`, 'error'); } catch {}
-      return;
-    }
-    const workerCheck = evaluateScoreInWorker({ mode: 'stats', score: data });
-    if (workerCheck) {
-      const origMod = myModule;
-      const verdict = await workerCheck;
-      if (sandboxState || myModule !== origMod) return;
-      if (!verdict.ok) {
-        try { notify(`Rejected dropped module: ${verdict.error}`, 'error'); } catch {}
-        return;
+    if (!isInternalDrag) {
+      const workerCheck = evaluateScoreInWorker(
+        { mode: 'watchdog', score: data },
+        localWatchdogTimeoutMs(data),
+      );
+      if (workerCheck) {
+        const origMod = myModule;
+        const verdict = await workerCheck;
+        if (sandboxState || myModule !== origMod) return;
+        if (!verdict.ok && verdict.failureKind !== 'worker_unavailable') {
+          try { notify(`Rejected dropped module: ${verdict.error}`, 'error'); } catch {}
+          return;
+        }
       }
     }
 
@@ -1682,11 +1679,6 @@ if (canvasEl) {
         try {
             if (!isInputScore(moduleData)) {
                 try { notify('Invalid module score payload.', 'error'); } catch {}
-                return;
-            }
-            const importBudget = checkScoreExactBudget(moduleData);
-            if (!importBudget.ok) {
-                try { notify(`Rejected module: ${importBudget.error}`, 'error'); } catch {}
                 return;
             }
             const importedScore = isRecord(moduleData) ? moduleData : null;
@@ -4565,12 +4557,6 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                     notify('Invalid module file structure', 'error');
                     return;
                 }
-                const loadBudget = checkScoreExactBudget(moduleData);
-                if (!loadBudget.ok) {
-                    notify(`Rejected module file: ${loadBudget.error}`, 'error');
-                    console.error('[RMT Security] Module file failed exact budget:', loadBudget.error);
-                    return;
-                }
                 if (isRecord(moduleData) && 'mix' in moduleData && moduleData.mix !== undefined) {
                     const cleanMix = sanitizeMixState(moduleData.mix);
                     if (cleanMix) moduleData.mix = cleanMix;
@@ -4578,10 +4564,13 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                 }
 
                 const loadOrigMod = myModule;
-                const workerLoadCheck = evaluateScoreInWorker({ mode: 'stats', score: moduleData }, 2_500);
-                (workerLoadCheck ?? Promise.resolve({ ok: true as const })).then((verdict) => {
+                const workerLoadCheck = evaluateScoreInWorker(
+                    { mode: 'watchdog', score: moduleData },
+                    localWatchdogTimeoutMs(moduleData),
+                );
+                (workerLoadCheck ?? Promise.resolve({ ok: true as const, mode: 'watchdog' as const })).then((verdict) => {
                     if (sandboxState || myModule !== loadOrigMod) return null;
-                    if (!verdict.ok) {
+                    if (!verdict.ok && verdict.failureKind !== 'worker_unavailable') {
                         throw new Error('error' in verdict ? verdict.error : 'Module evaluation timed out.');
                     }
                     return Module.loadFromJSON(moduleData);

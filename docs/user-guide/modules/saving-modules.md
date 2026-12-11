@@ -16,7 +16,7 @@ The app keeps undo history in memory for this session, up to 50 states subject t
 
 The app writes the current score to IndexedDB after an undoable edit and attempts a write when the page is hidden or left. On the next visit to the same browser profile and origin, the saved session opens. Undoing an edit also updates that saved session. If browser storage is unavailable or full, the download is your recoverable copy.
 
-To return to the shipped score, use [Reset Default Module](/user-guide/modules/loading-modules#reset-default-module). To keep several pieces or move between the Wi-Fi app and the hosted app, use named file copies.
+To return to the shipped score, use [Reset Default Module](/user-guide/modules/loading-modules#reset-default-module). If a heavy or experimental saved piece ever stalls on startup, open `/?safe=1` (Safe Mode) to skip restoring the last autosaved session and boot the default score without clearing your browser data or local library (any set-aside sessions are preserved in `IndexedDB` under `rmt-compose / autosave / unloadable_history`). To keep several pieces or move between the Wi-Fi app and the hosted app, use named file copies.
 
 ## Save a library or a performance
 

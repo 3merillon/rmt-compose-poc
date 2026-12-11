@@ -12,7 +12,6 @@ import {
   PUBLIC_MAX_FREQ_HZ,
   PUBLIC_MIN_FREQ_HZ,
   PUBLIC_MIN_NOTE_DUR_SEC,
-  checkScoreExactBudget,
   evaluateScoreInWorker,
 } from './remote-client.ts';
 import * as X from '../value/exact.ts';
@@ -336,20 +335,20 @@ export async function auditionScore(
       },
       notes: score.notes,
     };
-    const budget = checkScoreExactBudget(clone);
-    if (!budget.ok) {
-      throw new Error(`Cannot audition unsafe module: ${budget.error}`);
-    }
     let list: AuditionNote[] = [];
     const workerPromise = evaluateScoreInWorker({ mode: 'audition', score: clone }, undefined, abort.signal);
+    let usedWorker = false;
     if (workerPromise) {
       const wRes = await workerPromise;
       if (seq !== auditionSeq) return;
-      if (!wRes.ok) {
+      if (wRes.ok) {
+        if (wRes.mode === 'audition') list = wRes.notes;
+        usedWorker = true;
+      } else if (wRes.failureKind !== 'worker_unavailable') {
         throw new Error(`Cannot audition unsafe module: ${wRes.error}`);
       }
-      if (wRes.mode === 'audition') list = wRes.notes;
-    } else {
+    }
+    if (!usedWorker) {
       const prevInfo = console.info;
       console.info = () => {};
       let mod: Module;

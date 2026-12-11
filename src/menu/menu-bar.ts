@@ -15,7 +15,9 @@ import type { AppEvents } from '../utils/event-bus.ts';
 
 import { normalizeDropMode, type DropMode, type BackwardPitchAnchor, isBackwardDropMode } from '../module-placement.ts';
 import { isForbiddenObjectKey, isSafeRelativeAssetPath, sanitizeMixState } from '../audio/mix-sanitize.ts';
-import { inspectJsonSafety, checkScoreExactBudget, evaluateScoreInWorker } from '../library/remote-client.ts';
+import { inspectJsonSafety, evaluateScoreInWorker, localWatchdogTimeoutMs } from '../library/remote-client.ts';
+import { migrateTimeModel } from '../migrate/relational-time.ts';
+import { migrateSyntax } from '../migrate/legacy-syntax.ts';
 type ModuleData = InputScore & { filename?: string };
 type ModuleMeta = Partial<LibraryItem>;
 export interface LibraryTile extends HTMLDivElement {
@@ -2080,7 +2082,15 @@ const menuAPI = (function() {
                             showNotification(`Invalid JSON file: ${safety.error}`, 'error');
                             return;
                         }
-                        const moduleData: unknown = safety.value;
+                        let moduleData: unknown = safety.value;
+                        if (isInputScore(moduleData)) {
+                            const tm = migrateTimeModel(moduleData);
+                            if (tm.migrated) moduleData = tm.data;
+                            if (isInputScore(moduleData)) {
+                                const sx = migrateSyntax(moduleData);
+                                if (sx.migrated) moduleData = sx.data;
+                            }
+                        }
 
                         // Validate module structure and expression safety
                         const validation = validateModuleData(moduleData);
@@ -2095,15 +2105,13 @@ const menuAPI = (function() {
 
                         const originalFilename = file.name.replace(/\.json$/i, '');
                         if (!isInputScore(moduleData)) return;
-                        const budget = checkScoreExactBudget(moduleData);
-                        if (!budget.ok) {
-                            showNotification(`Rejected module: ${budget.error}`, 'error');
-                            return;
-                        }
-                        const workerCheck = evaluateScoreInWorker({ mode: 'stats', score: moduleData }, 2_500);
+                        const workerCheck = evaluateScoreInWorker(
+                            { mode: 'watchdog', score: moduleData },
+                            localWatchdogTimeoutMs(moduleData),
+                        );
                         if (workerCheck) {
                             const verdict = await workerCheck;
-                            if (!verdict.ok) {
+                            if (!verdict.ok && verdict.failureKind !== 'worker_unavailable') {
                                 showNotification(`Rejected module: ${verdict.error}`, 'error');
                                 return;
                             }

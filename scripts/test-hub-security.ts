@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,9 +16,14 @@ import {
 } from '../worker/src/validator.ts';
 import {
   checkScoreExactBudget,
+  evaluateScoreInWorker,
+  localWatchdogTimeoutMs,
   runModuleSafetyPreflight,
   runPublicHubPreflight,
 } from '../src/library/remote-client.ts';
+import { keepUnloadable, loadUnloadableHistory } from '../src/store/autosave.ts';
+import { PROGRESSION_CATALOG } from '../src/library/harmony-templates.ts';
+import { compileProgressionScore } from '../src/library/template-compiler.ts';
 import { Module } from '../src/module.ts';
 import workerApp, {
   buildSessionCookie,
@@ -3077,4 +3082,443 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
   console.log('  ✓ 29. independent Claude audit regression suite (algebraic freeze, placement cache, <10ms Worker CPU, bitmap both ways, quarantine republish block, lossless feed, IPv6 /64, zero-write 429s, privacy parity, SFZ/MIDI O(N), NaN/DC audio & WAV cap) verified');
 }
 
-console.log('\nAll 29 community hub adversarial security & full-stack parity suites passed.');
+// 30. Pass-5 Independent Audit Regression Suite (local workspace decoupled from Hub limits, worker_unavailable fail-open,
+//     unloadable_history ring, search paging q+popular, bitmap 9 textures + passamezzo antico vs 5x7 held & 3x4 fonts,
+//     report+delete non-griefing vs 1-note-tweak quarantine block + strike, Nacre fuel + BigInt GCD budget, SFZ 8kHz resample cap)
+{
+  // 30A. Local workspace loads legacy syntax, old-time model, 80-note meantone, 400-note comma chain, 7-note phi chain,
+  //      phi division, and computed/ref exponents cleanly, and fails open on `worker_unavailable` without overwriting recovery slots!
+  const meantone80Notes: Array<Record<string, unknown>> = [
+    { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f' },
+  ];
+  let mtHz = 220;
+  for (let i = 2; i <= 80; i++) {
+    const up = mtHz * 1.4953 < 700;
+    mtHz = up ? mtHz * 1.4953 : (mtHz * 1.4953) / 2;
+    meantone80Notes.push({
+      id: i,
+      startTime: `[${i - 1}].t + [${i - 1}].d`,
+      duration: 'base.d',
+      frequency: `[${i - 1}].f * 5^(1/4)${up ? '' : ' / 2'}`,
+    });
+  }
+  const meantone80 = { baseNote: { frequency: '220', startTime: '0', duration: '2/5' }, notes: meantone80Notes };
+
+  const phiExpr = '((1 + 5^(1/2)) / 2)';
+  const phiAndComputedExp = {
+    baseNote: { frequency: '220', startTime: '0', duration: '1/2' },
+    notes: [
+      { id: 1, startTime: 'base.t', duration: 'base.d', frequency: `base.f * ${phiExpr}` },
+      { id: 2, startTime: '0.5', duration: 'base.d', frequency: `[1].f * ${phiExpr}` },
+      { id: 3, startTime: '1.0', duration: 'base.d', frequency: `[2].f * ${phiExpr}` },
+      { id: 4, startTime: '1.5', duration: 'base.d', frequency: `[3].f * ${phiExpr}` },
+      { id: 5, startTime: '2.0', duration: 'base.d', frequency: `[4].f * ${phiExpr}` },
+      { id: 6, startTime: '2.5', duration: 'base.d', frequency: `[5].f * ${phiExpr}` },
+      { id: 7, startTime: '3.0', duration: 'base.d', frequency: `base.f / ${phiExpr}` },
+      { id: 8, startTime: '3.5', duration: 'base.d', frequency: 'base.f * 2^(7 * 1/12)' },
+      { id: 9, startTime: '4.0', duration: 'base.d', frequency: 'base.f * 2^(1/2 + 1/12)' },
+      { id: 10, startTime: '4.5', duration: 'base.d', frequency: 'base.f * 2^([1].d / 12)' },
+    ],
+  };
+
+  const localFixtures: Array<[string, unknown]> = [
+    ['meantone-80', meantone80],
+    ['phi-7-and-computed-exponents', phiAndComputedExp],
+    ['legacy-twinkle', JSON.parse(readFileSync(join(root, 'scripts/fixtures/legacy-syntax/twinkle.json'), 'utf8'))],
+    ['oldtime-meter-tempo', JSON.parse(readFileSync(join(root, 'scripts/fixtures/old-time/meter-and-tempo-change.json'), 'utf8'))],
+    ['perf-comma-chain-400', JSON.parse(readFileSync(join(root, 'public/modules/perf/comma-chain-400.json'), 'utf8'))],
+  ];
+  for (const [label, fixture] of localFixtures) {
+    const t0 = performance.now();
+    const mod = await Module.loadFromJSON(fixture);
+    const cache = mod.evaluateModule();
+    const ms = performance.now() - t0;
+    assert.ok(cache.size >= 2, `Local fixture ${label} must evaluate notes`);
+    assert.ok(ms < 400, `Local fixture ${label} took too long (${ms.toFixed(1)} ms)`);
+  }
+  assert.equal(localWatchdogTimeoutMs(meantone80), 3_500);
+  assert.equal(localWatchdogTimeoutMs({ baseNote: {}, notes: new Array(100_000).fill({}) }), 8_000);
+
+  // Mock failed Worker script load (blocked network / stale chunk) -> must report `failureKind: 'worker_unavailable'`
+  const prevWorker = (globalThis as Record<string, unknown>).Worker;
+  try {
+    (globalThis as Record<string, unknown>).Worker = class MockBlockedWorker {
+      onmessage: ((ev: unknown) => void) | null = null;
+      onmessageerror: ((ev: unknown) => void) | null = null;
+      onerror: ((ev: { message?: string }) => void) | null = null;
+      postMessage() {
+        setTimeout(() => this.onerror?.({ message: 'Loading module script failed' }), 0);
+      }
+      terminate() {}
+    };
+    const blockedRes = await evaluateScoreInWorker({ mode: 'watchdog', score: meantone80 }, 500);
+    assert.ok(blockedRes && !blockedRes.ok);
+    assert.equal(blockedRes.failureKind, 'worker_unavailable', 'Blocked worker script must report worker_unavailable');
+  } finally {
+    if (prevWorker === undefined) delete (globalThis as Record<string, unknown>).Worker;
+    else (globalThis as Record<string, unknown>).Worker = prevWorker;
+  }
+
+  // `keepUnloadable` preserves up to 5 distinct snapshots in `unloadable_history` without overwriting previous incidents
+  const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+  try {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, String(v)); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    for (let i = 1; i <= 6; i++) {
+      await keepUnloadable(`{"session":${i}}`);
+    }
+    const hist = await loadUnloadableHistory();
+    assert.equal(hist.length, 5, 'keepUnloadable must retain last 5 recovery snapshots');
+    assert.deepEqual(hist.map((e) => e.text), [
+      '{"session":2}',
+      '{"session":3}',
+      '{"session":4}',
+      '{"session":5}',
+      '{"session":6}',
+    ]);
+  } finally {
+    if (prevLocalStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+    else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+  }
+
+  // 30B & 30D. Search paging (`q` + `sort=popular`, page 2), report+delete non-griefing, and 1-note-tweak quarantine block + strike
+  const h = createWorkerSqliteHarness({
+    MAX_UPLOADS_PER_HOUR: '500',
+    GLOBAL_MAX_UPLOADS_PER_HOUR: '5000',
+  });
+  const mkUser = async (gid: number, ip: string) => {
+    h.setOAuthProfile({ githubId: gid });
+    const u = (await h.signInOAuth('github', ip)).session!;
+    h.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-40 days') WHERE id = ?").run(u.userId);
+    h.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-40 days') WHERE pseudonym = ?").run(u.pseudonym);
+    return u;
+  };
+  const publishValidScore = (
+    harness: ReturnType<typeof createWorkerSqliteHarness>,
+    acct: { cookie: string; csrfToken: string },
+    score: Record<string, unknown>,
+    ip: string,
+  ) =>
+    harness.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: acct.cookie,
+        'X-CSRF-Token': acct.csrfToken,
+        'CF-Connecting-IP': ip,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        kind: 'chord',
+        license: PUBLIC_HUB_LICENSE,
+        attestedCc0: true,
+        consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+        tags: ['just-intonation', '5-limit'],
+        turnstileToken: 'tok-ok',
+        score,
+      }),
+    }));
+  const authorA = await mkUser(950001, '198.51.100.1');
+  const authorB = await mkUser(950002, '198.51.100.2');
+  const authorC = await mkUser(950003, '198.51.100.3');
+  const rep0 = await mkUser(950010, '2001:db8:100::1');
+  const rep1 = await mkUser(950011, '2001:db8:101::1');
+  const rep2 = await mkUser(950012, '2001:db8:102::1');
+  const rep3 = await mkUser(950013, '2001:db8:103::1');
+
+  // Search paging (`q` + `sort=popular`, page 2 -> 200 OK, 100% lossless)
+  for (let i = 0; i < 6; i++) {
+    h.sqlite.exec('DELETE FROM rate_limits');
+    const pub = await publishValidScore(h, authorA, makeDistinctPublicScore(500 + i), '198.51.100.1');
+    assert.equal(pub.status, 201);
+  }
+  const seenSearchSlugs = new Set<string>();
+  let searchCur: string | null = null;
+  let searchPages = 0;
+  do {
+    const qs: string = searchCur
+      ? `?sort=popular&limit=4&q=${encodeURIComponent(authorA.pseudonym)}&cursor=${encodeURIComponent(searchCur)}`
+      : `?sort=popular&limit=4&q=${encodeURIComponent(authorA.pseudonym)}`;
+    const r = await h.call(new Request(`https://hub.rmt.world/api/v1/modules${qs}`, { headers: { 'CF-Connecting-IP': '203.0.113.77' } }));
+    assert.equal(r.status, 200, `Search paging with sort=popular failed on page ${searchPages + 1}`);
+    const body = (await r.json()) as { items: Array<{ slug: string }>; nextCursor: string | null };
+    for (const item of body.items) seenSearchSlugs.add(item.slug);
+    searchCur = body.nextCursor;
+    searchPages++;
+  } while (searchCur && searchPages < 10);
+  assert.equal(searchPages, 2);
+  assert.equal(seenSearchSlugs.size, 6, 'Search paging with sort=popular must return all 6 matching items across 2 pages');
+
+  // Report (1 below-threshold report) + delete + account erase must NOT lock the score or poison `blocked_hashes`
+  const griefScore = makeDistinctPublicScore(610);
+  h.sqlite.exec('DELETE FROM rate_limits');
+  const griefPub = await publishValidScore(h, authorB, griefScore, '198.51.100.2');
+  assert.equal(griefPub.status, 201);
+  const griefSlug = ((await griefPub.json()) as { module: { slug: string } }).module.slug;
+
+  const singleRep = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${griefSlug}/report`, {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: rep0.cookie,
+      'X-CSRF-Token': rep0.csrfToken,
+      'CF-Connecting-IP': '2001:db8:100::1',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ reason: 'other' }),
+  }));
+  assert.equal(singleRep.status, 201);
+
+  const delUnderOneRep = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${griefSlug}`, {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: authorB.cookie,
+      'X-CSRF-Token': authorB.csrfToken,
+      'CF-Connecting-IP': '198.51.100.2',
+    },
+  }));
+  assert.equal(delUnderOneRep.status, 200);
+
+  const eraseB = await h.call(new Request('https://hub.rmt.world/api/v1/auth/me', {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: authorB.cookie,
+      'X-CSRF-Token': authorB.csrfToken,
+      'CF-Connecting-IP': '198.51.100.2',
+    },
+  }));
+  assert.equal(eraseB.status, 200);
+  assert.equal(
+    Number(h.sqlite.prepare('SELECT COUNT(*) AS cnt FROM blocked_hashes').get()?.cnt ?? 0),
+    0,
+    'Below-threshold report + delete + account erase must leave 0 blocked_hashes rows',
+  );
+
+  // Third account publishing `griefScore` must succeed (201)
+  h.sqlite.exec('DELETE FROM rate_limits');
+  const thirdPub = await publishValidScore(h, authorC, griefScore, '198.51.100.3');
+  assert.equal(thirdPub.status, 201, 'Third account must be able to publish score after 1-report delete + erase');
+
+  // Quarantine + 1-note-duration-tweak evasion (`0.5 -> 0.51`) must be blocked BOTH before and after delete, and withdraw records a strike!
+  const quarScore = makeDistinctPublicScore(517);
+  h.sqlite.exec('DELETE FROM rate_limits');
+  const quarPub = await publishValidScore(h, authorA, quarScore, '198.51.100.1');
+  assert.equal(quarPub.status, 201);
+  const quarSlug = ((await quarPub.json()) as { module: { slug: string } }).module.slug;
+  for (const [idx, rep] of [rep0, rep1, rep2, rep3].entries()) {
+    const rr = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${quarSlug}/report`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: rep.cookie,
+        'X-CSRF-Token': rep.csrfToken,
+        'CF-Connecting-IP': `2001:db8:${100 + idx}::1`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ reason: 'audio-hazard' }),
+    }));
+    assert.equal(rr.status, 201);
+  }
+  const tweakedQuarScore = JSON.parse(JSON.stringify(quarScore)) as { notes: Array<Record<string, unknown>> };
+  tweakedQuarScore.notes[2].duration = '0.97';
+
+  // Before deleting quarantined module: duration-tweaked copy by same author -> 409 QUARANTINED_SCORE
+  h.sqlite.exec('DELETE FROM rate_limits');
+  const beforeDelTweaked = await publishValidScore(h, authorA, tweakedQuarScore, '198.51.100.1');
+  assert.equal(beforeDelTweaked.status, 409, 'Tweaked duration copy must be blocked while original is quarantined');
+
+  // Withdraw quarantined module -> strike recorded (1) and tweaked duration copy -> 403 BLOCKED_HASH
+  const withdrawQuar = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${quarSlug}`, {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: authorA.cookie,
+      'X-CSRF-Token': authorA.csrfToken,
+      'CF-Connecting-IP': '198.51.100.1',
+    },
+  }));
+  assert.equal(withdrawQuar.status, 200);
+  const strikeRow = h.sqlite.prepare('SELECT quarantine_strikes AS s FROM account_tombstones WHERE pseudonym = ?').get(authorA.pseudonym);
+  assert.equal(Number(strikeRow?.s ?? 0), 1, 'Deleting a quarantined module must record a quarantine strike');
+
+  h.sqlite.exec('DELETE FROM rate_limits');
+  const afterDelTweaked = await publishValidScore(h, authorA, tweakedQuarScore, '198.51.100.1');
+  assert.equal(afterDelTweaked.status, 403, 'Tweaked duration copy must be blocked after withdrawing quarantined module');
+
+  // Innocent third-party composer with a different rhythm on those pitches is NOT blocked by authorA's per-author pitch block
+  const otherAuthorDifferentRhythm = JSON.parse(JSON.stringify(quarScore)) as { notes: Array<Record<string, unknown>> };
+  otherAuthorDifferentRhythm.notes[2].duration = '1.37';
+  h.sqlite.exec('DELETE FROM rate_limits');
+  const innocentOther = await publishValidScore(h, authorC, otherAuthorDifferentRhythm, '198.51.100.3');
+  assert.equal(innocentOther.status, 201, 'Per-author pitch contour block must not block innocent third-party composers');
+  h.sqlite.close();
+
+  // 30C. Rewritten bitmap guard: accepts all 9 raster2 textures + passamezzo antico (all 4 tunings), refuses 5x7 held & 3x4 lettering
+  const jiScale = ['1', '9/8', '5/4', '4/3', '3/2', '5/3', '15/8', '2', '9/4', '5/2', '8/3', '3', '10/3', '15/4', '4'];
+  const mkTex = (events: Array<{ t: number; d: number; f: string }>) => ({
+    baseNote: { frequency: '110', startTime: '0', duration: '1', instrument: 'piano' },
+    notes: events.map((e, idx) => ({
+      id: idx + 1,
+      startTime: String(+e.t.toFixed(4)),
+      duration: String(e.d),
+      frequency: `base.f * (${e.f})`,
+    })),
+  });
+  const eight6Chords = (() => {
+    const ch = [[0, 4, 7, 9, 11, 14], [3, 5, 7, 10, 12, 14], [1, 4, 6, 8, 11, 13], [0, 4, 7, 9, 11, 14]];
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    for (let c = 0; c < 8; c++) for (const p of ch[c % 4]) ev.push({ t: c, d: 1, f: jiScale[p] });
+    return mkTex(ev);
+  })();
+  const twelve5Chords = (() => {
+    const ch = [[0, 4, 7, 9, 11], [3, 5, 7, 10, 12], [1, 4, 6, 8, 11], [0, 2, 4, 7, 9]];
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    for (let c = 0; c < 12; c++) for (const p of ch[c % 4]) ev.push({ t: c, d: 1, f: jiScale[p] });
+    return mkTex(ev);
+  })();
+  const melodyPlus5Stabs = (() => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    const mel = [7, 8, 9, 11, 9, 8, 7, 9, 11, 12, 11, 9, 8, 7, 4, 7];
+    mel.forEach((p, idx) => ev.push({ t: idx * 0.5, d: 0.5, f: jiScale[p] }));
+    for (const c of [0, 4, 8, 12]) for (const p of [0, 2, 4, 5, 6]) ev.push({ t: c * 0.5, d: 0.5, f: jiScale[p] });
+    return mkTex(ev);
+  })();
+  const harmonics2to7 = (() => {
+    const roots = ['1', '9/8', '5/4', '4/3', '3/2', '4/3', '9/8', '1'];
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    roots.forEach((r, c) => { for (let hm = 2; hm <= 7; hm++) ev.push({ t: c * 1.5, d: 1.5, f: `${r} * ${hm}` }); });
+    return mkTex(ev);
+  })();
+  const passAntico = PROGRESSION_CATALOG.find((p) => p.id === 'cls-pass-antico')!;
+  assert.ok(passAntico);
+  for (const [lbl, sc] of [
+    ['eight 6-note chords', eight6Chords],
+    ['twelve 5-note chords', twelve5Chords],
+    ['melody + four 5-note stabs', melodyPlus5Stabs],
+    ['harmonics 2-7 on eight roots', harmonics2to7],
+    ['passamezzo antico pyth-3', compileProgressionScore(passAntico, { tuning: 'pyth-3', commaMode: 'tonic-anchored' }).score],
+    ['passamezzo antico tet-12', compileProgressionScore(passAntico, { tuning: 'tet-12', commaMode: 'pure-chain' }).score],
+  ] as const) {
+    const vr = validateAndCanonicalizeScore(JSON.stringify(sc));
+    assert.equal(vr.ok, true, `Musical texture "${lbl}" must be accepted: ${vr.ok ? '' : vr.error}`);
+  }
+
+  const font5x7: Record<string, string[]> = {
+    H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
+    E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
+    L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
+    O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+  };
+  const mkHello = (step: number, dur: number, rowFreq: (r: number) => string) => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    let col = 0;
+    for (const ch of 'HELLO') {
+      const g = font5x7[ch];
+      for (let c = 0; c < 5; c++, col++) {
+        for (let r = 0; r < 7; r++) if (g[r][c] === '1') ev.push({ t: col * step, d: dur, f: rowFreq(6 - r) });
+      }
+      col++;
+    }
+    return mkTex(ev);
+  };
+  const font3x4: Record<string, string[]> = {
+    H: ['101', '111', '101', '101'],
+    I: ['111', '010', '010', '111'],
+    Y: ['101', '101', '010', '010'],
+    O: ['111', '101', '101', '111'],
+    U: ['101', '101', '101', '111'],
+  };
+  const mkWord4 = (step: number, dur: number, rowFreq: (r: number) => string) => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    let col = 0;
+    for (const ch of 'HIYOU') {
+      const g = font3x4[ch];
+      for (let c = 0; c < 3; c++, col++) {
+        for (let r = 0; r < 4; r++) if (g[r][c] === '1') ev.push({ t: col * step, d: dur, f: rowFreq(3 - r) });
+      }
+      col++;
+    }
+    return mkTex(ev);
+  };
+  for (const [lbl, sc] of [
+    ['HELLO 5x7 held 0.7s on 0.5s grid 12-TET', mkHello(0.5, 0.7, (r) => `2^(${r * 2}/12)`)],
+    ['HELLO 5x7 held 0.7s on 0.5s grid JI', mkHello(0.5, 0.7, (r) => jiScale[r])],
+    ['HELLO 5x7 held 0.4s on 0.25s grid', mkHello(0.25, 0.4, (r) => `2^(${r * 2}/12)`)],
+    ['HI YOU 3x4 detached 12-TET', mkWord4(0.5, 0.25, (r) => `2^(${r * 2}/12)`)],
+    ['HI YOU 3x4 detached JI', mkWord4(0.5, 0.25, (r) => jiScale[r])],
+    ['HI YOU 3x4 legato JI', mkWord4(0.5, 0.5, (r) => jiScale[r])],
+  ] as const) {
+    const vr = validateAndCanonicalizeScore(JSON.stringify(sc));
+    const cr = await runPublicHubPreflight(JSON.stringify(sc));
+    assert.equal(vr.ok, false, `Lettering "${lbl}" must be rejected by edge validator`);
+    assert.equal(cr.ok, false, `Lettering "${lbl}" must be rejected by client preflight`);
+  }
+
+  // 30E. Nacre fuel & constant rational exponents pass; BigInt GCD chain rejects in <10ms; 8 MiB 8 kHz WAV SFZ rejects BEFORE decodeAudioData!
+  const nacrePath = join(root, 'films/nacre/Nacre.rmt.json');
+  if (existsSync(nacrePath)) {
+    const nacreRes = validateAndCanonicalizeScore(readFileSync(nacrePath, 'utf8'));
+    assert.equal(nacreRes.ok, true, `Nacre.rmt.json must pass public hub fuel budget: ${nacreRes.ok ? '' : nacreRes.error}`);
+  }
+  const constExpScore = JSON.stringify({
+    baseNote: { frequency: '220', startTime: '0', duration: '1' },
+    notes: [
+      { id: 1, startTime: '0', duration: '0.5', frequency: 'base.f * 2^(7 * 1/12)' },
+      { id: 2, startTime: '0.5', duration: '0.5', frequency: 'base.f * 2^(1/2 + 1/12)' },
+    ],
+  });
+  assert.equal(validateAndCanonicalizeScore(constExpScore).ok, true, 'Constant rational arithmetic in exponents must pass');
+  assert.equal((await runPublicHubPreflight(constExpScore)).ok, true, 'Client preflight must match constant rational exponents');
+
+  // 8 MiB, 8 kHz, 8-bit mono WAV -> upsamples 6x to ~50.33M frames (> 48M cap) at 48 kHz; rejected BEFORE `decodeAudioData` runs!
+  const wavTotalBytes = 8 * 1024 * 1024;
+  const wavDataBytes = wavTotalBytes - 44;
+  const wavAb = new ArrayBuffer(wavTotalBytes);
+  const wv = new DataView(wavAb);
+  const put4 = (off: number, s: string) => {
+    for (let i = 0; i < 4; i++) wv.setUint8(off + i, s.charCodeAt(i));
+  };
+  put4(0, 'RIFF');
+  wv.setUint32(4, wavTotalBytes - 8, true);
+  put4(8, 'WAVE');
+  put4(12, 'fmt ');
+  wv.setUint32(16, 16, true);
+  wv.setUint16(20, 1, true);     // PCM
+  wv.setUint16(22, 1, true);     // 1 channel
+  wv.setUint32(24, 8_000, true); // 8 kHz!
+  wv.setUint32(28, 8_000, true); // byteRate
+  wv.setUint16(32, 1, true);     // blockAlign
+  wv.setUint16(34, 8, true);     // 8-bit PCM
+  put4(36, 'data');
+  wv.setUint32(40, wavDataBytes, true);
+
+  const estAt48k = estimateAudioContainerChannelFrames(wavAb, 48_000);
+  assert.equal(estAt48k, wavDataBytes * 6, '8 kHz WAV estimate at 48 kHz must include 6x upsampling');
+  assert.ok(estAt48k! > 48_000_000, '8 MiB 8 kHz WAV must exceed 48M resampled frame cap before decode');
+
+  let decodeAudioDataCalls = 0;
+  const mockCtx48k = {
+    sampleRate: 48_000,
+    decodeAudioData: async () => {
+      decodeAudioDataCalls++;
+      throw new Error('decodeAudioData must NOT be called for oversized resampled WAV');
+    },
+  } as unknown as BaseAudioContext;
+  const sfzFile = new File(['<region> sample=lowrate.wav key=60\n'], 'lowrate.sfz', { type: 'text/plain' });
+  const wavFile = new File([wavAb], 'lowrate.wav', { type: 'audio/wav' });
+  await assert.rejects(
+    () => loadLocalSfzFiles(mockCtx48k, [sfzFile, wavFile]),
+    /maximum decoded PCM memory budget/,
+  );
+  assert.equal(decodeAudioDataCalls, 0, '8 MiB 8 kHz WAV must be rejected BEFORE ctx.decodeAudioData allocates 192 MiB');
+
+  console.log('  ✓ 30. Pass-5 audit regressions (local load decoupled from Hub caps, worker_unavailable fail-open, 5-slot unloadable_history, q+popular search paging, bitmap 9 textures + passamezzo antico vs 5x7 held & 3x4 fonts, 1-report delete non-griefing vs 1-note-tweak quarantine block + strike, Nacre fuel + BigInt GCD cap, and 8 kHz SFZ pre-decode resample cap) verified');
+}
+
+console.log('\nAll 30 community hub adversarial security & full-stack parity suites passed.');

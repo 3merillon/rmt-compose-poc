@@ -376,6 +376,7 @@ export interface PublicScoreAnalysis {
   ratioSignature: string | null;
   pitchClassesCents: number[];
   structuralCanonical: string;
+  pitchContourCanonical: string;
 }
 
 const EPS = 1e-9;
@@ -605,7 +606,7 @@ function classifyTuningAndSignature(
 export function detectPianoRollRaster(
   sounding: ReadonlyArray<PublicEvaluatedNote>,
 ): { raster: true; reason: string } | { raster: false } {
-  if (sounding.length < 24) return { raster: false };
+  if (sounding.length < 18) return { raster: false };
 
   let minStart = Infinity;
   let maxEnd = -Infinity;
@@ -615,20 +616,18 @@ export function detectPianoRollRaster(
     if (endSec > maxEnd) maxEnd = endSec;
   }
   const totalSpan = Math.max(0.01, maxEnd - minStart);
-  const maxPixelDur = Math.max(0.55 + EPS, Math.min(4.0, totalSpan / 4 + EPS));
+  const maxPixelDur = Math.max(0.85 + EPS, Math.min(4.0, totalSpan / 3 + EPS));
 
-  // Evaluate 2D pitch×time glyph/lattice geometry without requiring uniform note durations
-  // (defeating duration-jittered dot-matrix text like "HELLO" with 0.21-0.50s notes) while
-  // never rejecting ordinary staccato or detached 3/4-voice chord progressions:
+  // Evaluate 2D pitch×time glyph/lattice geometry across:
   //   1. Sub-250ms staccato subset (dilution-proof against long pedal/drone notes)
-  //   2. All bounded cell notes (<= maxPixelDur)
+  //   2. All bounded pixel-cell notes (<= maxPixelDur, including overlapping held dots)
   const candidates: PublicEvaluatedNote[][] = [];
   const shortNotes = sounding.filter((n) => n.durSec <= 0.25 + EPS);
-  if (shortNotes.length >= 24) {
+  if (shortNotes.length >= 18) {
     candidates.push(shortNotes);
   }
   const cellNotes = sounding.filter((n) => n.durSec <= maxPixelDur);
-  if (cellNotes.length >= 24 && cellNotes.length !== shortNotes.length) {
+  if (cellNotes.length >= 18 && cellNotes.length !== shortNotes.length) {
     candidates.push(cellNotes);
   }
 
@@ -647,7 +646,7 @@ export function detectPianoRollRaster(
   };
 
   for (const subset of candidates) {
-    if (subset.length < 24) continue;
+    if (subset.length < 18) continue;
 
     const sortedDurs = subset.map((n) => n.durSec).sort((a, b) => a - b);
     const medianDur = sortedDurs[sortedDurs.length >> 1];
@@ -681,7 +680,7 @@ export function detectPianoRollRaster(
 
     const numRows = rowCenters.length;
     const numCols = colCenters.length;
-    if (numRows < 5 || numCols < 6) continue;
+    if (numRows < 4 || numCols < 6) continue;
 
     const colRows = Array.from({ length: numCols }, () => new Set<number>());
     for (const n of subset) {
@@ -690,27 +689,35 @@ export function detectPianoRollRaster(
       colRows[cIdx].add(rIdx);
     }
 
+    const fullStemThreshold = numRows <= 4 ? 4 : Math.max(4, numRows - 2);
+    const crossbarMaxRows = numRows <= 4 ? 2 : 3;
+
     let occupiedCells = 0;
-    let colsWith4Plus = 0;
-    let colsWith5Plus = 0;
+    let nonEmptyCols = 0;
+    let fullStemCols = 0;
+    let thinCrossbarCols = 0;
+    let topRowCols = 0;
+    let bottomRowCols = 0;
     let maxRowsInCol = 0;
-    let minNonEmptyColRows = Infinity;
     let parity0 = 0;
     let parity1 = 0;
     for (let c = 0; c < numCols; c++) {
       const rows = colRows[c];
       if (rows.size === 0) continue;
+      nonEmptyCols++;
       occupiedCells += rows.size;
-      if (rows.size >= 4) colsWith4Plus++;
-      if (rows.size >= 5) colsWith5Plus++;
+      if (rows.size >= fullStemThreshold) fullStemCols++;
+      if (rows.size >= 1 && rows.size <= crossbarMaxRows) thinCrossbarCols++;
+      if (rows.has(numRows - 1)) topRowCols++;
+      if (rows.has(0)) bottomRowCols++;
       if (rows.size > maxRowsInCol) maxRowsInCol = rows.size;
-      if (rows.size < minNonEmptyColRows) minNonEmptyColRows = rows.size;
       for (const r of rows) {
         if (((c + r) & 1) === 0) parity0++;
         else parity1++;
       }
     }
-    if (occupiedCells < 24) continue;
+    const minOccupied = numRows === 4 ? 18 : 24;
+    if (occupiedCells < minOccupied || nonEmptyCols < 6) continue;
 
     const colGaps: number[] = [];
     for (let c = 1; c < numCols; c++) {
@@ -719,15 +726,26 @@ export function detectPianoRollRaster(
     colGaps.sort((a, b) => a - b);
     const medianColStep = colGaps.length > 0 ? colGaps[colGaps.length >> 1] : medianDur;
 
-    let cellBoundedCount = 0;
+    let gridAlignedGaps = 0;
+    for (const cg of colGaps) {
+      if (
+        Math.abs(cg - medianColStep) <= 0.22 * medianColStep + 0.01
+        || Math.abs(cg - 2 * medianColStep) <= 0.25 * medianColStep + 0.015
+      ) {
+        gridAlignedGaps++;
+      }
+    }
+    const gridAlignedGapShare = colGaps.length > 0 ? gridAlignedGaps / colGaps.length : 0;
+
+    let pixelBoundedCount = 0;
     let detachedCount = 0;
-    const cellDurLimit = Math.max(0.55 + EPS, 1.35 * medianColStep + EPS);
+    const pixelDurLimit = Math.max(0.80 + EPS, 2.1 * medianColStep + EPS);
     const detachedDurLimit = Math.max(0.22 + EPS, 0.72 * medianColStep + EPS);
     for (const n of subset) {
-      if (n.durSec <= cellDurLimit) cellBoundedCount++;
+      if (n.durSec <= pixelDurLimit) pixelBoundedCount++;
       if (n.durSec <= detachedDurLimit) detachedCount++;
     }
-    const cellBoundedShare = cellBoundedCount / subset.length;
+    const pixelBoundedShare = pixelBoundedCount / subset.length;
     const detachedShare = detachedCount / subset.length;
 
     const rowGaps: number[] = [];
@@ -742,28 +760,48 @@ export function detectPianoRollRaster(
     }
     const uniformRowGapShare = rowGaps.length > 0 ? uniformRowGaps / rowGaps.length : 0;
 
-    const meanColDensity = occupiedCells / numCols;
+    const meanColDensity = occupiedCells / nonEmptyCols;
     const maxParityShare = Math.max(parity0, parity1) / occupiedCells;
+    const topRowShare = topRowCols / nonEmptyCols;
+    const bottomRowShare = bottomRowCols / nonEmptyCols;
 
-    // 1. 2D checkerboard / dither parity lattice (e.g. (col + row) % 2 === 0):
-    const isCheckerboard = maxParityShare >= 0.82 && meanColDensity >= 1.5;
+    // 1. 2D checkerboard / dither parity lattice (detached staccato pixel dots with (col + row) % 2 === const;
+    //    requiring detachedShare >= 0.75 prevents false positives on legato stepwise diatonic progressions
+    //    like passamezzo antico i-bVII-i-V where 1-step chord motion preserves (col + scaleDegree) parity):
+    const isCheckerboard =
+      numRows >= 5
+      && occupiedCells >= 24
+      && detachedShare >= 0.75
+      && maxParityShare >= 0.82
+      && meanColDensity >= 1.5;
 
-    // 2. 2D dot-matrix text / glyph banner (vertical character stems of >= 5 rows mixed with
-    //    crossbars across >= 8 columns, independent of duration jitter — never matches 3/4-voice chords):
+    // 2. 2D dot-matrix text / glyph banner (4-row 3x4 fonts and 5..8+ row 5x7 fonts, detached, legato,
+    //    duration-jittered, or held longer than the grid step): full-height vertical character stems
+    //    interleaved with thin crossbars on a 1x/2x column lattice sharing a cap-line & baseline.
+    //    Never matches constant-density block chords (thinCrossbarCols === 0) or melodies over chord
+    //    stabs (melody peaks do not occupy >= 35% of cap-line columns and stems don't span >= numRows - 1).
+    const minBorderShare = numRows === 4 ? 0.45 : 0.35;
     const isGlyphBanner =
       numCols >= 8
-      && cellBoundedShare >= 0.75
-      && colsWith5Plus >= 3
-      && (minNonEmptyColRows <= 3 || (numRows >= 7 && occupiedCells >= 30));
+      && pixelBoundedShare >= 0.80
+      && gridAlignedGapShare >= 0.80
+      && maxRowsInCol >= Math.max(4, numRows - 1)
+      && fullStemCols >= 3
+      && thinCrossbarCols >= 3
+      && topRowShare >= minBorderShare
+      && bottomRowShare >= minBorderShare
+      && (topRowShare + bottomRowShare) >= (numRows === 4 ? 1.0 : 0.85);
 
-    // 3. Uniform equal-step pitch-row pixel matrix with mixed stem/crossbar column heights:
+    // 3. Uniform equal-step pitch-row pixel matrix with mixed full-height stem & crossbar columns:
     const isUniformPixelMatrix =
-      numCols >= 8
+      numRows >= 5
+      && numCols >= 8
+      && occupiedCells >= 24
       && detachedShare >= 0.75
       && uniformRowGapShare >= 0.85
-      && maxRowsInCol >= 4
-      && colsWith4Plus >= 3
-      && minNonEmptyColRows <= 2;
+      && maxRowsInCol >= Math.max(4, numRows - 1)
+      && fullStemCols >= 3
+      && thinCrossbarCols >= 2;
 
     if (isCheckerboard || isGlyphBanner || isUniformPixelMatrix) {
       return {
@@ -1019,6 +1057,30 @@ export function analyzePublicScoreEvents(
   tuples.sort((a, b) => a.s - b.s || a.p - b.p || a.d - b.d);
   const structuralCanonical = 'v1|' + tuples.map((t) => `${t.s},${t.p},${t.d}`).join(';');
 
+  // Duration- and rhythm-jitter-insensitive ordinal pitch-contour fingerprint (10-cent bins grouped by
+  // simultaneous onset clusters within 35 ms), used per-author to block trivial 1-note-length quarantine evasion.
+  const onsetOrder = sounding
+    .map((n, idx) => ({ startSec: n.startSec, cents: relCents[idx] - meanCents }))
+    .sort((a, b) => a.startSec - b.startSec || a.cents - b.cents);
+  const contourSteps: string[] = [];
+  let clusterStart = onsetOrder[0].startSec;
+  let clusterBins: number[] = [];
+  const flushCluster = () => {
+    if (clusterBins.length === 0) return;
+    clusterBins.sort((a, b) => a - b);
+    contourSteps.push(clusterBins.join(','));
+    clusterBins = [];
+  };
+  for (const item of onsetOrder) {
+    if (item.startSec - clusterStart > 0.035 && clusterBins.length > 0) {
+      flushCluster();
+      clusterStart = item.startSec;
+    }
+    clusterBins.push(snapRound(item.cents / 10));
+  }
+  flushCluster();
+  const pitchContourCanonical = 'pc1|' + contourSteps.join(';');
+
   return {
     ok: true,
     analysis: {
@@ -1033,6 +1095,7 @@ export function analyzePublicScoreEvents(
       ratioSignature,
       pitchClassesCents,
       structuralCanonical,
+      pitchContourCanonical,
     },
   };
 }
@@ -1091,11 +1154,12 @@ export function computeStructureSha256(structuralCanonical: string): Promise<str
 
 // ---- Shared zero-dependency fuel-capped canonical DSL expression parser/emitter ----
 
-export const PUBLIC_MAX_EXPR_LEN = 360;
+export const PUBLIC_MAX_EXPR_LEN = 320;
 export const PUBLIC_MAX_EXPR_FUEL = 540;
-export const PUBLIC_MAX_TOTAL_FUEL = 28_000;
+export const PUBLIC_MAX_TOTAL_FUEL = 90_000;
 export const PUBLIC_MAX_AST_DEPTH = 48;
-export const PUBLIC_MAX_NUMBER_DIGITS = 256;
+export const PUBLIC_MAX_NUMBER_DIGITS = 20;
+export const PUBLIC_MAX_BIG_GCD_BITS = 12_000;
 export const PUBLIC_MAX_NOTE_ID = 0xFFFFFF;
 
 export interface PublicExprBudget {

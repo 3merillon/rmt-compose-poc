@@ -27,6 +27,8 @@ import {
   PUBLIC_MAX_EXPR_LEN,
   PUBLIC_MAX_EXPR_FUEL,
   PUBLIC_MAX_TOTAL_FUEL,
+  PUBLIC_MAX_NUMBER_DIGITS,
+  PUBLIC_MAX_BIG_GCD_BITS,
   PUBLIC_MAX_START_SEC,
   PUBLIC_MAX_DURATION_SEC,
   PUBLIC_MIN_NOTE_DUR_SEC,
@@ -124,6 +126,7 @@ export type PublicEdgeValidationResult =
       derivedTitle: string;
       tuning: PublicTuningSlug;
       structuralCanonical: string;
+      pitchContourCanonical: string;
     }
   | { ok: false; error: string };
 
@@ -136,6 +139,7 @@ export type EdgeValidationResult =
       derivedTitle?: string;
       tuning?: PublicTuningSlug;
       structuralCanonical?: string;
+      pitchContourCanonical?: string;
     }
   | { ok: false; error: string };
 
@@ -296,13 +300,12 @@ function isIntNumNode(n: AstNode): n is { t: 'num'; raw: string; val: number } {
   return n.t === 'num' && !n.raw.includes('.');
 }
 
-function isApproxLiteralAst(n: AstNode): boolean {
+function isPureRationalArithAst(n: AstNode): boolean {
   if (n.t === 'num') return true;
-  if (n.t === 'unary' && n.op === '-') return isApproxLiteralAst(n.child);
-  if (n.t === 'paren') return isApproxLiteralAst(n.child);
-  if (n.t === 'bin' && n.op === '/') {
-    const isSignedInt = (x: AstNode): boolean => isIntNumNode(x) || (x.t === 'unary' && x.op === '-' && isIntNumNode(x.child));
-    return isSignedInt(n.l) && isSignedInt(n.r);
+  if (n.t === 'unary' && n.op === '-') return isPureRationalArithAst(n.child);
+  if (n.t === 'paren') return isPureRationalArithAst(n.child);
+  if (n.t === 'bin' && (n.op === '+' || n.op === '-' || n.op === '*' || n.op === '/')) {
+    return isPureRationalArithAst(n.l) && isPureRationalArithAst(n.r);
   }
   return false;
 }
@@ -381,6 +384,7 @@ export function canonicalizeExpressionFuelCapped(
   src: string,
   budget: Budget,
   maxExprLen = MAX_EXPR_LEN,
+  maxNumberDigits = MAX_NUMBER_DIGITS,
 ): { canonical: string; refs: number[]; ast: AstNode } {
   if (src.length === 0) throw new Error('Empty expression.');
   if (src.length > maxExprLen) throw new Error(`Expression exceeds ${maxExprLen} chars.`);
@@ -408,13 +412,13 @@ export function canonicalizeExpressionFuelCapped(
       const start = i;
       let digits = 0;
       while (i < src.length && src.charCodeAt(i) >= 48 && src.charCodeAt(i) <= 57) {
-        if (++digits > MAX_NUMBER_DIGITS) throw new Error('Numeric literal too long.');
+        if (++digits > maxNumberDigits) throw new Error('Numeric literal too long.');
         i++;
       }
       if (i + 1 < src.length && src.charCodeAt(i) === 46 && src.charCodeAt(i + 1) >= 48 && src.charCodeAt(i + 1) <= 57) {
         i++; // consume '.'
         while (i < src.length && src.charCodeAt(i) >= 48 && src.charCodeAt(i) <= 57) {
-          if (++digits > MAX_NUMBER_DIGITS) throw new Error('Numeric literal too long.');
+          if (++digits > maxNumberDigits) throw new Error('Numeric literal too long.');
           i++;
         }
       }
@@ -513,7 +517,12 @@ export function canonicalizeExpressionFuelCapped(
     }
     if (p.k === 'lp') {
       const grp = parsePrimary(d + 1);
-      if (!isApproxLiteralAst(grp)) throw new Error('"~" can only mark a numeric or fraction literal.');
+      const isApproxLit = (x: AstNode): boolean =>
+        x.t === 'num'
+        || (x.t === 'unary' && x.op === '-' && isApproxLit(x.child))
+        || (x.t === 'paren' && isApproxLit(x.child))
+        || (x.t === 'bin' && x.op === '/' && (isIntNumNode(x.l) || (x.l.t === 'unary' && x.l.op === '-' && isIntNumNode(x.l.child))) && (isIntNumNode(x.r) || (x.r.t === 'unary' && x.r.op === '-' && isIntNumNode(x.r.child))));
+      if (!isApproxLit(grp)) throw new Error('"~" can only mark a numeric or fraction literal.');
       return { t: 'unary', op: '~', child: grp };
     }
     throw new Error('Expected numeric literal after "~".');
@@ -616,7 +625,17 @@ interface CheckedVal {
   radDepth: number;
   approx: boolean;
 }
-interface EvalBudgetState { radOps: number; cancelOps: number }
+interface EvalBudgetState { radOps: number; cancelOps: number; bigGcdBits: number }
+
+function chargeBigGcdCost(state: EvalBudgetState, aBits: number, bBits: number): void {
+  const minSide = Math.min(aBits, bBits);
+  if (minSide > 53) {
+    state.bigGcdBits += minSide;
+    if (state.bigGcdBits > PUBLIC_MAX_BIG_GCD_BITS) {
+      throw new Error('Expression exceeds exact BigInt cancellation budget.');
+    }
+  }
+}
 
 function checkCostBits(bits: number): void {
   if (!Number.isFinite(bits) || bits > MAX_EXACT_BITS) {
@@ -749,6 +768,7 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
         const outVal = node.op === '+' ? l.val + r.val : l.val - r.val;
         if (approx) return makeApproxVal(outVal);
         if (l.rat && r.rat) {
+          chargeBigGcdCost(state, l.costBits, r.costBits);
           const num = node.op === '+'
             ? l.rat.n * r.rat.d + r.rat.n * l.rat.d
             : l.rat.n * r.rat.d - r.rat.n * l.rat.d;
@@ -772,6 +792,7 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
         const outVal = node.op === '*' ? l.val * r.val : l.val / r.val;
         if (approx) return makeApproxVal(outVal);
         if (l.rat && r.rat) {
+          chargeBigGcdCost(state, l.costBits, r.costBits);
           const rat = node.op === '*'
             ? mulReducedRats(l.rat, r.rat)
             : divReducedRats(l.rat, r.rat);
@@ -802,10 +823,10 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
         checkCostBits(costBits);
         return { val: outVal, costBits, rat: null, smooth: null, terms: Math.min(terms, MAX_EXACT_TERMS), radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
       }
-      // Exponentiation (`^`): require a syntactic literal rational exponent and enforce all
-      // bounds in exact BigInt arithmetic (never floating-point double rounding) to prevent H2 DoS.
-      if (!isApproxLiteralAst(node.r) || r.approx || r.rat === null) {
-        throw new Error('Exponent must be a literal rational number (e.g. 2, -1, 1/12).');
+      // Exponentiation (`^`): require a pure constant rational exponent (no note refs, no nested powers, no approx)
+      // and enforce all bounds in exact BigInt arithmetic (never floating-point double rounding) to prevent H2 DoS.
+      if (!isPureRationalArithAst(node.r) || r.approx || r.rat === null) {
+        throw new Error('Exponent must be a constant rational number (e.g. 2, -1, 1/12).');
       }
       const absN = bigAbs(r.rat.n);
       const den = r.rat.d;
@@ -996,6 +1017,7 @@ export function validateAndCanonicalizeScore(
   }
 
   const maxExprLen = isPublic ? PUBLIC_MAX_EXPR_LEN : MAX_EXPR_LEN;
+  const maxNumberDigits = isPublic ? PUBLIC_MAX_NUMBER_DIGITS : MAX_NUMBER_DIGITS;
   const maxExprFuel = isPublic ? PUBLIC_MAX_EXPR_FUEL : MAX_EXPR_FUEL;
   let totalFuel = isPublic ? PUBLIC_MAX_TOTAL_FUEL : MAX_TOTAL_FUEL;
   const nodes = new Map<number, { refs: number[]; ast: AstNode }>();
@@ -1004,7 +1026,7 @@ export function validateAndCanonicalizeScore(
     if (raw === undefined || raw === null || raw === '') return undefined;
     if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error(`${label} must be a string.`);
     const budget: Budget = { expr: maxExprFuel, total: totalFuel };
-    const res = canonicalizeExpressionFuelCapped(String(raw).trim(), budget, maxExprLen);
+    const res = canonicalizeExpressionFuelCapped(String(raw).trim(), budget, maxExprLen, maxNumberDigits);
     totalFuel = budget.total;
     nodes.set(noteId * 8 + vIdx, { refs: res.refs, ast: res.ast });
     return res.canonical;
@@ -1193,7 +1215,7 @@ export function validateAndCanonicalizeScore(
     [0, 120],       // attack
     [0, 120],       // release
   ];
-  const evalState: EvalBudgetState = { radOps: 0, cancelOps: 0 };
+  const evalState: EvalBudgetState = { radOps: 0, cancelOps: 0, bigGcdBits: 0 };
   let repeatVal: number | undefined;
   try {
     for (const key of order) {
@@ -1326,6 +1348,7 @@ export function validateAndCanonicalizeScore(
       derivedTitle,
       tuning: analysis.tuningSlug,
       structuralCanonical: analysis.structuralCanonical,
+      pitchContourCanonical: analysis.pitchContourCanonical,
       stats: {
         noteCount: cleanNotes.length,
         soundingCount: analysis.soundingCount,

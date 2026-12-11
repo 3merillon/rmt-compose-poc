@@ -26,6 +26,13 @@ const STORE = 'autosave';
 const MODULE_KEY = 'module';
 const CHUNK_PREFIX = 'module:chunk:';
 const UNLOADABLE_KEY = 'unloadable';
+const UNLOADABLE_HISTORY_KEY = 'unloadable_history';
+const MAX_UNLOADABLE_HISTORY = 5;
+
+export interface UnloadableSnapshotEntry {
+  savedAt: string;
+  text: string;
+}
 /** Threshold above which autosaves split into 1 MiB IndexedDB slices, bypassing single-value browser caps. */
 const CHUNK_THRESHOLD_CHARS = 4 * 1024 * 1024;
 const CHUNK_SIZE_CHARS = 1024 * 1024;
@@ -356,15 +363,79 @@ export async function replaceSavedModule(text: string) {
   settle();
 }
 
-/** Keep a session that could not be loaded, beside the autosave. */
+/** Keep a session that could not be loaded, beside the autosave (preserving up to 5 snapshots without overwriting older incidents). */
 export async function keepUnloadable(text: string) {
+  const savedAt = new Date().toISOString();
   try {
+    let history: UnloadableSnapshotEntry[] = [];
+    try {
+      const existing = await request('readonly', (s) => s.get(UNLOADABLE_HISTORY_KEY));
+      if (Array.isArray(existing)) {
+        history = existing.filter(
+          (item): item is UnloadableSnapshotEntry =>
+            !!item && typeof item === 'object' && typeof (item as UnloadableSnapshotEntry).text === 'string',
+        );
+      } else {
+        const prevSingle = await request('readonly', (s) => s.get(UNLOADABLE_KEY));
+        if (typeof prevSingle === 'string' && prevSingle !== text) {
+          history = [{ savedAt, text: prevSingle }];
+        }
+      }
+    } catch {}
+    if (!history.length || history[history.length - 1].text !== text) {
+      history.push({ savedAt, text });
+      if (history.length > MAX_UNLOADABLE_HISTORY) {
+        history = history.slice(history.length - MAX_UNLOADABLE_HISTORY);
+      }
+    }
     await idbPut(UNLOADABLE_KEY, text);
-    return 'IndexedDB (rmt-compose / autosave / "unloadable")';
+    await idbPut(UNLOADABLE_HISTORY_KEY, history);
+    return `IndexedDB (rmt-compose / autosave / "unloadable" + "unloadable_history"[${history.length}])`;
   } catch {
-    try { localStorage.setItem(`${LEGACY_KEY}:unloadable`, text); return `localStorage ${LEGACY_KEY}:unloadable`; } catch {}
+    try {
+      localStorage.setItem(`${LEGACY_KEY}:unloadable`, text);
+      try {
+        const rawHist = localStorage.getItem(`${LEGACY_KEY}:unloadable_history`);
+        const parsed = rawHist ? JSON.parse(rawHist) : [];
+        const hist: UnloadableSnapshotEntry[] = Array.isArray(parsed)
+          ? parsed.filter((x: unknown): x is UnloadableSnapshotEntry => !!x && typeof x === 'object' && typeof (x as UnloadableSnapshotEntry).text === 'string')
+          : [];
+        if (!hist.length || hist[hist.length - 1].text !== text) {
+          hist.push({ savedAt, text });
+          while (hist.length > MAX_UNLOADABLE_HISTORY) hist.shift();
+          localStorage.setItem(`${LEGACY_KEY}:unloadable_history`, JSON.stringify(hist));
+        }
+      } catch {}
+      return `localStorage ${LEGACY_KEY}:unloadable`;
+    } catch {}
   }
   return null;
+}
+
+/** Read preserved unloadable recovery snapshots (newest last). */
+export async function loadUnloadableHistory(): Promise<UnloadableSnapshotEntry[]> {
+  try {
+    const existing = await request('readonly', (s) => s.get(UNLOADABLE_HISTORY_KEY));
+    if (Array.isArray(existing)) {
+      return existing.filter(
+        (item): item is UnloadableSnapshotEntry =>
+          !!item && typeof item === 'object' && typeof (item as UnloadableSnapshotEntry).text === 'string',
+      );
+    }
+  } catch {}
+  try {
+    const raw = localStorage.getItem(`${LEGACY_KEY}:unloadable_history`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (item: unknown): item is UnloadableSnapshotEntry =>
+            !!item && typeof item === 'object' && typeof (item as UnloadableSnapshotEntry).text === 'string',
+        );
+      }
+    }
+  } catch {}
+  return [];
 }
 
 // A write that waits for a frame goes out at once when the page is hidden or left

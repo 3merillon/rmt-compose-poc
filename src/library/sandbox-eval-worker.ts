@@ -9,9 +9,12 @@ import { isMeasureNote } from '../note.ts';
 import { isInputScore, type InputScore } from '../model-types.ts';
 import * as X from '../value/exact.ts';
 
+export type SandboxEvalFailureKind = 'timeout' | 'worker_unavailable' | 'eval_error' | 'cancelled';
+
 export type SandboxEvalRequest =
   | { mode: 'stats'; score: InputScore }
-  | { mode: 'audition'; score: InputScore };
+  | { mode: 'audition'; score: InputScore }
+  | { mode: 'watchdog'; score: InputScore };
 
 export type SandboxEvalResponse =
   | {
@@ -30,7 +33,11 @@ export type SandboxEvalResponse =
       mode: 'audition';
       notes: Array<{ startSec: number; durSec: number; freqHz: number; amp: number; instrument?: string }>;
     }
-  | { ok: false; error: string };
+  | {
+      ok: true;
+      mode: 'watchdog';
+    }
+  | { ok: false; error: string; failureKind?: SandboxEvalFailureKind };
 
 const MAX_STATS_WARNINGS = 20;
 const AUDITION_MIN_HZ = 27.5;
@@ -38,9 +45,12 @@ const AUDITION_MAX_HZ = 8000;
 const AUDITION_MIN_DUR_SEC = 0.02;
 
 self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
+  try {
+    self.postMessage({ __rmtWorkerReady: true });
+  } catch {}
   const payload = ev.data;
-  if (!payload || (payload.mode !== 'stats' && payload.mode !== 'audition') || !isInputScore(payload.score)) {
-    const res: SandboxEvalResponse = { ok: false, error: 'Invalid score payload.' };
+  if (!payload || (payload.mode !== 'stats' && payload.mode !== 'audition' && payload.mode !== 'watchdog') || !isInputScore(payload.score)) {
+    const res: SandboxEvalResponse = { ok: false, error: 'Invalid score payload.', failureKind: 'eval_error' };
     self.postMessage(res);
     return;
   }
@@ -55,7 +65,17 @@ self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
     mod.evaluateModule();
 
     if (evalErrors.some((e) => /cycle/i.test(e))) {
-      const res: SandboxEvalResponse = { ok: false, error: 'Dependency cycle detected — cyclic modules cannot be uploaded.' };
+      const res: SandboxEvalResponse = {
+        ok: false,
+        error: 'Dependency cycle detected — cyclic modules cannot be uploaded.',
+        failureKind: 'eval_error',
+      };
+      self.postMessage(res);
+      return;
+    }
+
+    if (mode === 'watchdog') {
+      const res: SandboxEvalResponse = { ok: true, mode: 'watchdog' };
       self.postMessage(res);
       return;
     }
@@ -143,7 +163,11 @@ self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
     const res: SandboxEvalResponse = { ok: true, mode: 'stats', errors, warnings, events, soundingCount, maxEnd, minHz, maxHz };
     self.postMessage(res);
   } catch (e) {
-    const res: SandboxEvalResponse = { ok: false, error: `Evaluation failed: ${e instanceof Error ? e.message : String(e)}` };
+    const res: SandboxEvalResponse = {
+      ok: false,
+      error: `Evaluation failed: ${e instanceof Error ? e.message : String(e)}`,
+      failureKind: 'eval_error',
+    };
     self.postMessage(res);
   } finally {
     console.error = prevErr;

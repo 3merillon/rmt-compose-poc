@@ -69,7 +69,7 @@ When connected to the Community Hub, RMT Compose lets composers share and remix 
 
 - **Expression Lanes:** open **Expression Lanes** from the `+` menu to inspect and paint per-note **Amplitude**, **Attack**, and **Release** values in a collapsible bottom drawer.
 - **Voices & Layers and Command Palette (`Ctrl/Cmd + K`):** manage instrument voices in one modal, and trigger relational score transforms (inversion, retrograde, duration scaling, splitting, tail repeat, and pitch rationalization) from the palette.
-- **Local-first verification & storage:** all active workspace scores, imported files, and audio stay on your device in `IndexedDB` (autosave snapshots and **My Library**), with client-side safety checks guarding both local and remote modules against malformed syntax, prototype pollution, dependency cycles, and unsafe expression blowup.
+- **Local-first verification, Safe Mode (`?safe=1`) & storage:** all active workspace scores, imported files, and audio stay on your device in `IndexedDB` (autosave snapshots and **My Library**), with timeout-bounded Web Worker watchdog checks guarding against malformed syntax, prototype pollution, dependency cycles, and runaway evaluations without restricting local files to Community Hub limits. If you ever want to open the shipped default piece without restoring your last autosaved session, visit `/?safe=1` — your local library and up to five recovery snapshots (`unloadable_history`) remain intact.
 
 ## Mobile & PWA Support
 

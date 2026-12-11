@@ -805,13 +805,20 @@ function renderTab() {
 }
 
 function buildResetActions() {
+  const wrap = document.createDocumentFragment();
+  const safeTip = el(
+    'div',
+    'rmt-set-note',
+    'Safe Mode recovery: open ?safe=1 in the URL bar to start the default piece without restoring your last autosaved session (your local library is preserved).',
+  );
   const actions = el('div', 'rmt-set-actions');
   const resetTab = el('button', 'rmt-set-btn', 'Reset this tab');
   resetTab.addEventListener('click', confirmResetTab);
   const resetAll = el('button', 'rmt-set-btn rmt-set-btn-danger', 'Reset all');
   resetAll.addEventListener('click', confirmResetAll);
   actions.append(resetTab, resetAll);
-  return actions;
+  wrap.append(safeTip, actions);
+  return wrap;
 }
 
 // Drop everything the outgoing tab owned.

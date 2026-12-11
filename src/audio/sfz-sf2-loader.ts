@@ -459,11 +459,26 @@ export function parseSf2Zones(ctx: BaseAudioContext, arrayBuffer: ArrayBuffer, m
 }
 
 /**
- * Pre-decode header inspection for RIFF WAVE and AIFF/AIFC files so oversized
- * uncompressed PCM files are rejected BEFORE `ctx.decodeAudioData()` allocates
- * hundreds of megabytes on the audio decode heap.
+ * Parse an 80-bit big-endian IEEE 754 extended float (used in AIFF/AIFC `COMM` chunks for sampleRate).
  */
-export function estimateAudioContainerChannelFrames(ab: ArrayBuffer): number | null {
+function readIeee80BigEndian(view: DataView, off: number): number {
+  const signAndExp = view.getUint16(off, false);
+  const sign = (signAndExp & 0x8000) !== 0 ? -1 : 1;
+  const exp = signAndExp & 0x7fff;
+  const hi = view.getUint32(off + 2, false);
+  const lo = view.getUint32(off + 6, false);
+  if (exp === 0 && hi === 0 && lo === 0) return 0;
+  if (exp === 0x7fff) return NaN;
+  const mant = hi * Math.pow(2, -31) + lo * Math.pow(2, -63);
+  return sign * mant * Math.pow(2, exp - 16383);
+}
+
+/**
+ * Pre-decode header inspection for RIFF WAVE, AIFF/AIFC, and FLAC files (accounting
+ * for `ctx.decodeAudioData()` upsampling to `targetSampleRate`, e.g. 8 kHz -> 48 kHz = 6x)
+ * so oversized audio files are rejected BEFORE allocating hundreds of MiB on the decode heap.
+ */
+export function estimateAudioContainerChannelFrames(ab: ArrayBuffer, targetSampleRate = 48_000): number | null {
   if (ab.byteLength < 36) return null;
   const view = new DataView(ab);
   const fourcc = (off: number) => String.fromCharCode(
@@ -472,10 +487,15 @@ export function estimateAudioContainerChannelFrames(ab: ArrayBuffer): number | n
     view.getUint8(off + 2),
     view.getUint8(off + 3),
   );
+  const scaleForRate = (fileRate: number): number => {
+    if (!Number.isFinite(fileRate) || fileRate <= 0) return Number.POSITIVE_INFINITY;
+    return targetSampleRate > 0 ? Math.max(1, targetSampleRate / fileRate) : 1;
+  };
   const magic = fourcc(0);
   if (magic === 'RIFF' && fourcc(8) === 'WAVE') {
     let formatTag = 0;
     let channels = 0;
+    let sampleRate = 0;
     let bitsPerSample = 0;
     let factSampleFrames = 0;
     let dataBytes = 0;
@@ -487,6 +507,7 @@ export function estimateAudioContainerChannelFrames(ab: ArrayBuffer): number | n
       if (id === 'fmt ' && size >= 16 && body + 16 <= ab.byteLength) {
         formatTag = view.getUint16(body, true);
         channels = view.getUint16(body + 2, true);
+        sampleRate = view.getUint32(body + 4, true);
         bitsPerSample = view.getUint16(body + 14, true);
       } else if (id === 'fact' && size >= 4 && body + 4 <= ab.byteLength) {
         factSampleFrames = view.getUint32(body, true);
@@ -498,16 +519,19 @@ export function estimateAudioContainerChannelFrames(ab: ArrayBuffer): number | n
       pos = next;
     }
     if (channels > 0 && dataBytes > 0) {
+      const scale = scaleForRate(sampleRate);
+      let rawFrames: number;
       if (formatTag === 1 || formatTag === 3 || formatTag === 0xfffe) {
         const bytesPerSample = Math.max(1, bitsPerSample >> 3);
         const sampleFrames = Math.floor(dataBytes / Math.max(1, channels * bytesPerSample));
-        return sampleFrames * channels;
+        rawFrames = sampleFrames * channels;
+      } else if (formatTag === 6 || formatTag === 7) {
+        rawFrames = dataBytes; // 8-bit A-law / mu-law: 1 byte per channel-sample
+      } else {
+        const bitEst = bitsPerSample > 0 ? Math.floor((dataBytes * 8) / bitsPerSample) : dataBytes * 4;
+        rawFrames = Math.max(factSampleFrames * channels, bitEst);
       }
-      if (formatTag === 6 || formatTag === 7) {
-        return dataBytes; // 8-bit A-law / mu-law: 1 byte per channel-sample
-      }
-      const bitEst = bitsPerSample > 0 ? Math.floor((dataBytes * 8) / bitsPerSample) : dataBytes * 4;
-      return Math.max(factSampleFrames * channels, bitEst);
+      return Math.ceil(rawFrames * scale);
     }
   } else if (magic === 'FORM') {
     const formType = fourcc(8);
@@ -520,11 +544,33 @@ export function estimateAudioContainerChannelFrames(ab: ArrayBuffer): number | n
         if (id === 'COMM' && size >= 18 && body + 18 <= ab.byteLength) {
           const channels = view.getUint16(body, false);
           const sampleFrames = view.getUint32(body + 2, false);
-          if (channels > 0) return sampleFrames * channels;
+          const sampleRate = readIeee80BigEndian(view, body + 8);
+          if (channels > 0) {
+            return Math.ceil(sampleFrames * channels * scaleForRate(sampleRate));
+          }
         }
         const next = body + size + (size & 1);
         if (next <= pos) break;
         pos = next;
+      }
+    }
+  } else if (magic === 'fLaC' && ab.byteLength >= 42) {
+    // FLAC STREAMINFO is mandatory first metadata block at offset 4 (4-byte header + 34-byte body)
+    const blockType = view.getUint8(4) & 0x7f;
+    const blockLen = (view.getUint8(5) << 16) | (view.getUint8(6) << 8) | view.getUint8(7);
+    if (blockType === 0 && blockLen >= 34) {
+      // Offset 18..25 (8 bytes): 20-bit sampleRate | 3-bit (channels-1) | 5-bit (bps-1) | 36-bit totalSamples
+      const b18 = view.getUint8(18);
+      const b19 = view.getUint8(19);
+      const b20 = view.getUint8(20);
+      const b21 = view.getUint8(21);
+      const sampleRate = (b18 << 12) | (b19 << 4) | (b20 >> 4);
+      const channels = ((b20 >> 1) & 0x07) + 1;
+      const totalSamplesHi = b21 & 0x0f;
+      const totalSamplesLo = view.getUint32(22, false);
+      const totalSamples = totalSamplesHi * 0x100000000 + totalSamplesLo;
+      if (totalSamples > 0 && channels > 0) {
+        return Math.ceil(totalSamples * channels * scaleForRate(sampleRate));
       }
     }
   }
@@ -588,7 +634,7 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
         throw new Error('SFZ instrument exceeds the maximum decoded PCM memory budget.');
       }
       const rawAb = await match.arrayBuffer();
-      const preEstFrames = estimateAudioContainerChannelFrames(rawAb);
+      const preEstFrames = estimateAudioContainerChannelFrames(rawAb, ctx.sampleRate || 48_000);
       if (preEstFrames !== null && cumulativeFrames + preEstFrames > MAX_LOCAL_SFZ_TOTAL_FRAMES) {
         throw new Error('SFZ instrument exceeds the maximum decoded PCM memory budget.');
       }
@@ -827,7 +873,7 @@ export async function loadRemoteStudioPack(
     const assetUrl = uniqueUrls[i];
     onProgress?.({ stage: 'downloading', loaded: i, total: uniqueUrls.length });
     const bytes = await fetchCachedBytes(assetUrl, expectedOrigin, MAX_ASSET_BYTES);
-    const preEstFrames = estimateAudioContainerChannelFrames(bytes);
+    const preEstFrames = estimateAudioContainerChannelFrames(bytes, ctx.sampleRate || 48_000);
     if (preEstFrames !== null && remoteCumulativeFrames + preEstFrames > MAX_REMOTE_PACK_TOTAL_FRAMES) {
       throw new Error(`Sample pack "${pack.name}" exceeds the maximum decoded PCM memory budget.`);
     }

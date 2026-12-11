@@ -26,6 +26,7 @@ import {
   PUBLIC_MAX_EXPR_LEN,
   PUBLIC_MAX_EXPR_FUEL,
   PUBLIC_MAX_TOTAL_FUEL,
+  PUBLIC_MAX_BIG_GCD_BITS,
   PUBLIC_MAX_START_SEC,
   PUBLIC_MAX_DURATION_SEC,
   PUBLIC_MIN_NOTE_DUR_SEC,
@@ -61,6 +62,12 @@ export * from './hub-policy.ts';
 
 export const HUB_EVAL_TIMEOUT_MS = 1_500;
 
+/** Compute a generous timeout for local workspace watchdog checks that still cuts off runaway stalls. */
+export function localWatchdogTimeoutMs(score: InputScore): number {
+  const count = Array.isArray(score.notes) ? score.notes.length : 0;
+  return Math.min(8_000, Math.max(3_500, Math.ceil(count * 0.06) + 2_500));
+}
+
 /** Evaluate a score inside a dedicated Web Worker killed on timeout so the UI thread can never stall. */
 export function evaluateScoreInWorker(
   req: SandboxEvalRequest,
@@ -69,18 +76,19 @@ export function evaluateScoreInWorker(
 ): Promise<SandboxEvalResponse> | null {
   if (typeof Worker === 'undefined') return null;
   if (signal?.aborted) {
-    return Promise.resolve({ ok: false, error: 'Evaluation cancelled.' });
+    return Promise.resolve({ ok: false, error: 'Evaluation cancelled.', failureKind: 'cancelled' });
   }
   return new Promise((resolve) => {
     let settled = false;
+    let workerReady = false;
     let worker: Worker;
     try {
       worker = new Worker(new URL('./sandbox-eval-worker.ts', import.meta.url), { type: 'module' });
     } catch {
-      resolve({ ok: false, error: 'Could not start isolated score verifier worker.' });
+      resolve({ ok: false, error: 'Could not start isolated score verifier worker.', failureKind: 'worker_unavailable' });
       return;
     }
-    const onAbort = () => finish({ ok: false, error: 'Evaluation cancelled.' });
+    const onAbort = () => finish({ ok: false, error: 'Evaluation cancelled.', failureKind: 'cancelled' });
     const finish = (res: SandboxEvalResponse) => {
       if (settled) return;
       settled = true;
@@ -91,15 +99,38 @@ export function evaluateScoreInWorker(
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
-      finish({ ok: false, error: `Score evaluation timed out (exceeded ${(timeoutMs / 1000).toFixed(1)} s safety limit).` });
+      finish({
+        ok: false,
+        error: `Score evaluation timed out (exceeded ${(timeoutMs / 1000).toFixed(1)} s safety limit).`,
+        failureKind: workerReady ? 'timeout' : 'worker_unavailable',
+      });
     }, timeoutMs);
-    worker.onmessage = (ev: MessageEvent<SandboxEvalResponse>) => finish(ev.data);
-    worker.onmessageerror = () => finish({ ok: false, error: 'Score verifier worker returned an unreadable message.' });
-    worker.onerror = (ev) => finish({ ok: false, error: ev.message || 'Score verifier worker crashed.' });
+    worker.onmessage = (ev: MessageEvent<SandboxEvalResponse | { __rmtWorkerReady?: boolean }>) => {
+      const data = ev.data;
+      if (data && typeof data === 'object' && '__rmtWorkerReady' in data && data.__rmtWorkerReady === true) {
+        workerReady = true;
+        return;
+      }
+      finish(data as SandboxEvalResponse);
+    };
+    worker.onmessageerror = () => finish({
+      ok: false,
+      error: 'Score verifier worker returned an unreadable message.',
+      failureKind: workerReady ? 'eval_error' : 'worker_unavailable',
+    });
+    worker.onerror = (ev) => finish({
+      ok: false,
+      error: ev.message || 'Score verifier worker crashed.',
+      failureKind: workerReady ? 'eval_error' : 'worker_unavailable',
+    });
     try {
       worker.postMessage(req);
     } catch (e) {
-      finish({ ok: false, error: e instanceof Error ? e.message : 'Failed to send score to verifier worker.' });
+      finish({
+        ok: false,
+        error: e instanceof Error ? e.message : 'Failed to send score to verifier worker.',
+        failureKind: 'worker_unavailable',
+      });
     }
   });
 }
@@ -117,14 +148,14 @@ const HUB_MAX_EXPR_NODES = 1_200;
 const HUB_MAX_TOTAL_NODES = 1_500_000;
 const HUB_MAX_STATS_WARNINGS = 20;
 
-function isLiteralRationalDslAst(n: DslAstNode): boolean {
+function isPureRationalArithDslAst(n: DslAstNode): boolean {
   if (n.type === NodeType.NumberLiteral || n.type === NodeType.FractionLiteral) return true;
-  if (n.type === NodeType.UnaryOp && n.operator === '-') return isLiteralRationalDslAst(n.operand);
-  if (n.type === NodeType.BinaryOp && n.operator === '/') {
-    const isSignedInt = (x: DslAstNode): boolean =>
-      (x.type === NodeType.NumberLiteral && x.denominator === 1n)
-      || (x.type === NodeType.UnaryOp && x.operator === '-' && x.operand.type === NodeType.NumberLiteral && x.operand.denominator === 1n);
-    return isSignedInt(n.left) && isSignedInt(n.right);
+  if (n.type === NodeType.UnaryOp && n.operator === '-') return isPureRationalArithDslAst(n.operand);
+  if (
+    n.type === NodeType.BinaryOp
+    && (n.operator === '+' || n.operator === '-' || n.operator === '*' || n.operator === '/')
+  ) {
+    return isPureRationalArithDslAst(n.left) && isPureRationalArithDslAst(n.right);
   }
   return false;
 }
@@ -162,7 +193,16 @@ interface BudgetVal {
   radDepth: number;
   approx: boolean;
 }
-interface BudgetEvalState { exprNodes: number; totalNodes: number; radOps: number; cancelOps: number }
+interface BudgetEvalState { exprNodes: number; totalNodes: number; radOps: number; cancelOps: number; bigGcdBits: number }
+function chargeBudgetBigGcd(state: BudgetEvalState, aBits: number, bBits: number): void {
+  const minSide = Math.min(aBits, bBits);
+  if (minSide > 53) {
+    state.bigGcdBits += minSide;
+    if (state.bigGcdBits > PUBLIC_MAX_BIG_GCD_BITS) {
+      throw new Error('Expression exceeds exact BigInt cancellation budget.');
+    }
+  }
+}
 function checkBudgetCost(bits: number): void {
   if (!Number.isFinite(bits) || bits > HUB_MAX_EXACT_BITS) {
     throw new Error(`Expression exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
@@ -278,6 +318,7 @@ function evalBudgetAst(node: DslAstNode, lookup: (packed: number) => BudgetVal, 
         const outVal = node.operator === '+' ? l.val + r.val : l.val - r.val;
         if (approx) return makeBudgetApprox(outVal);
         if (l.rat && r.rat) {
+          chargeBudgetBigGcd(state, l.costBits, r.costBits);
           const num = node.operator === '+'
             ? l.rat.n * r.rat.d + r.rat.n * l.rat.d
             : l.rat.n * r.rat.d - r.rat.n * l.rat.d;
@@ -301,6 +342,7 @@ function evalBudgetAst(node: DslAstNode, lookup: (packed: number) => BudgetVal, 
         const outVal = node.operator === '*' ? l.val * r.val : l.val / r.val;
         if (approx) return makeBudgetApprox(outVal);
         if (l.rat && r.rat) {
+          chargeBudgetBigGcd(state, l.costBits, r.costBits);
           let rat: BudgetRat;
           if (node.operator === '*') {
             if (l.rat.n === 0n || r.rat.n === 0n) rat = { n: 0n, d: 1n };
@@ -357,9 +399,9 @@ function evalBudgetAst(node: DslAstNode, lookup: (packed: number) => BudgetVal, 
         checkBudgetCost(costBits);
         return { val: outVal, costBits, rat: null, smooth: null, terms: Math.min(terms, HUB_MAX_EXACT_TERMS), radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
       }
-      // Require syntactic literal rational exponents and exact BigInt scaling (mirrors worker/src/validator.ts).
-      if (!isLiteralRationalDslAst(node.right) || r.approx || r.rat === null) {
-        throw new Error('Exponent must be a literal rational number (e.g. 2, -1, 1/12).');
+      // Require pure constant rational exponents and exact BigInt scaling (mirrors worker/src/validator.ts).
+      if (!isPureRationalArithDslAst(node.right) || r.approx || r.rat === null) {
+        throw new Error('Exponent must be a constant rational number (e.g. 2, -1, 1/12).');
       }
       const absN = bigAbs(r.rat.n);
       const den = r.rat.d;
@@ -525,7 +567,7 @@ function evaluateScoreExactBudget(
       const dep = resolveDep(rawDep);
       return values.get(dep) ?? def(dep);
     };
-    const evalState: BudgetEvalState = { exprNodes: 0, totalNodes: 0, radOps: 0, cancelOps: 0 };
+    const evalState: BudgetEvalState = { exprNodes: 0, totalNodes: 0, radOps: 0, cancelOps: 0, bigGcdBits: 0 };
     for (const key of order) {
       evalState.exprNodes = 0;
       const res = evalBudgetAst(nodes.get(key)!.ast, lookup, evalState);
