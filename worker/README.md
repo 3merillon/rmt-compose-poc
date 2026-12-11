@@ -1,7 +1,7 @@
 # RMT Compose Community Hub — Architecture & Operator Runbook (`hub.rmt.world`)
 
-> **Default Operating Mode: Fail-Closed (`HUB_MODE: "off"`, `workers_dev: false`).**
-> The Cloudflare Worker defaults to `HUB_MODE = "off"`, returning HTTP `503` on every `/api/v1/*` route except `GET` / `HEAD /api/v1/health` (which reports `{ "ok": true, "hubMode": "off", "service": "rmt-compose-hub" }` without advertising OAuth providers or Turnstile keys). Switch to `"read_only"` or `"public"` only after completing the pre-launch checklist below — including verifying external mail delivery to **`abuse@rmt.world`**.
+> **Fail-Closed Runtime Default (`HUB_MODE` fallback: `"off"`, `workers_dev: false`).**
+> Whenever `HUB_MODE` is unset or unrecognized (or explicitly set to `"off"`), the Worker fails closed with HTTP `503` on every `/api/v1/*` route except `GET` / `HEAD /api/v1/health` and Bearer-authenticated `/api/v1/admin/*`. Production `worker/wrangler.jsonc` sets `"HUB_MODE": "public"` for `hub.rmt.world`; if you fork or self-host this repository, replace `database_id` / `routes` / `TURNSTILE_SITE_KEY` in `worker/wrangler.jsonc` and start with `"HUB_MODE": "off"` or `"read_only"` until you complete the pre-launch checklist below (including verifying external mail delivery to your abuse contact).
 
 `rmt-compose-hub` is an unsupervised, zero-trust edge service (Cloudflare Workers + D1 + optional R2) paired with `https://rmt.world`. It accepts **pure symbolic Relative Music Theory (RMT) scores dedicated under `CC0-1.0`** — never executable scripts, HTML, SVG, user audio binaries, or public user-authored free-form text.
 

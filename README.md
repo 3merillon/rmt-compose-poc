@@ -2,7 +2,7 @@
 
 RMT Compose is a browser instrument for writing music in relationships. A pitch can be a fifth above another pitch. A phrase can begin when another ends. Change the note they follow and hear how the music moves.
 
-**[Open the app](https://www.rmt.world/) · [Make your first change](docs/getting-started/first-composition.md) · [Documentation](https://docs.rmt.world/)**
+**[Open RMT Compose](https://rmt.world/) · [What is Relative Music Theory?](https://docs.rmt.world/relative-music-theory) · [v3 Studio Guide](https://docs.rmt.world/v3-guide) · [Documentation](https://docs.rmt.world/)**
 
 ![The opening of the canon, with a blue bass note selected and its relationships visible](docs/public/img/workspace-overview.png)
 
@@ -25,12 +25,13 @@ Select a blue bass note and look at the frequency, start and duration in its wid
 
 - To change a relationship, edit the note’s **Raw** expression and press **Save** in that row. Replay the passage and use **Undo** to compare. [First composition](docs/getting-started/first-composition.md)
 - Shift-drag across a phrase or use touch selection to work with notes and measure markers together. [Selection and group editing](docs/user-guide/notes/selection.md)
-- Pull down the library and drop a progression onto the BaseNote or a note. Browse eight progressions and cadences, or try the complete canon and its two parts under **Custom**. [Module library](docs/user-guide/modules/module-library.md)
-- **Save Module** downloads the editable score. Autosave resumes the current browser session. **Export MIDI** creates a performance for another instrument or DAW. [Saving and history](docs/user-guide/modules/saving-modules.md) · [MIDI export](docs/user-guide/modules/exporting-midi.md)
+- Pull down the library (or press **`L`**) and drop an interval, chord, or progression onto the BaseNote or any note — anchored forward (`After` / `On Start`) or backward (`Before note` / `Land on`) so a cadence resolves directly onto a target note. Browse **249 classified intervals**, **60 parametric chord shapes**, and **118 progressions** compiled live in 5-limit JI, 7-limit JI, Pythagorean, or exact 12-TET (`2^(k/12)`), clearly separated from **User-Made** local uploads and `CC0-1.0` Community Hub shares. [Module library](docs/user-guide/modules/module-library.md) · [v3 Studio Guide](docs/v3-guide.md)
+- Open **Studio Mixer (`M`)** from the library toolbar to play multisampled acoustic **Upright Piano** and **Solo Violin** (VSCO-2 CC0), core Web Audio voices, local `.sf2` / `.sfz` microtonal sample banks, or 6 phase-locked Rust/WASM DSP synths (`rmt_dsp.wasm`) through live acoustic space IRs, stereo delay, and tilt EQ — or bounce deterministic 16/24/32-bit stereo WAV mixes and per-instrument stem `.zip` archives faster than real time.
+- **Save Module** downloads the editable score, and IndexedDB autosave resumes your browser session locally. Export to external DAWs and synths via **MIDI Type 1**, **MPE**, **MIDI 2.0 Clip (`.midi2`)**, **Scala (`.scl` / `.kbm`)**, **AnaMark (`.tun`)**, **MTS SysEx (`.syx`)**, **`.dawproject`**, or **MusicXML 4.0**. [Saving and history](docs/user-guide/modules/saving-modules.md) · [MIDI export](docs/user-guide/modules/exporting-midi.md)
 
-## What changed in v2
+## What changed in v3
 
-Hear the retuned canon and eight revoiced progressions, use a later pitch as a reference, and take the result into a DAW with pitch-bent MIDI. The [ranked release notes](docs/release-notes.md) cover the musical changes, editing, playback and large-score work from the previous release to 2.0.0.
+Release **3.0.0** expands RMT Compose into a complete local-first Just Intonation and microtonal studio: a 427-item parametric harmony catalog with backward resolution anchoring, a live Studio Mixer unifying acoustic multisamples and Rust/WASM DSP with offline WAV/stem bounce, bidirectional MIDI/MPE/Scala and DAW interop, Expression Lanes and Command Palette transforms, and an optional zero-free-form-text **`CC0-1.0` Community Hub** (`hub.rmt.world`) with isolated read-only `/?m=<slug>` Sandbox previews. See the [v3 Studio Guide](docs/v3-guide.md) and [Release Notes](docs/release-notes.md) for the full tour (alongside everything introduced in v2).
 
 ## Run locally
 
@@ -41,7 +42,7 @@ npm ci
 npm run dev
 ```
 
-Open the address Vite prints (normally `http://localhost:3000`). From the repository root, `npm run typecheck` checks the TypeScript projects, `npm test` checks the application and shipped modules, `npm run build` builds the app and `npm run docs:build` builds the documentation. The two outputs deploy separately. [Developer setup](docs/developer/contributing/setup.md) · [Build and deployment](docs/developer/contributing/build-and-deploy.md) · [Measured performance and limits](docs/developer/performance.md)
+Open the address Vite prints (normally `http://localhost:3000`). From the repository root, `npm run typecheck` checks the app, scripts, Worker, and docs TypeScript projects; `npm test` and `npm run test:v3` run the core, exact-math, audio, interop, and adversarial hub security suites; `npm run build` builds the web app; and `npm run docs:build` builds the VitePress documentation site. For self-hosting or operating the optional Cloudflare Workers + D1 Community Hub, see [worker/README.md](worker/README.md). [Developer setup](docs/developer/contributing/setup.md) · [Build and deployment](docs/developer/contributing/build-and-deploy.md) · [Measured performance and limits](docs/developer/performance.md)
 
 ## License
 

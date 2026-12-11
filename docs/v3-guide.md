@@ -14,8 +14,7 @@ Press **`L`** (or choose **Library Browser…** from the `+` menu, or tap **+ Li
 - **249 classified intervals** covering 3-limit Pythagorean, 5-limit, 7-limit, 11-limit, and 13-limit JI, commas, Indian 22 shruti, Partch 43, maqam, Bohlen–Pierce, and equal temperaments.
 - **60 parametric chord shapes** voiced in **Close**, **Drop-2**, **Bass + Triad**, or **Voice-led** styles across inversions.
 - **118 cadences and chord progressions** across classical/galant, pop/rock, jazz/blues, modal/folk, film/epic, electronic, and microtonal traditions.
-- **Melodies, Scales, Pieces, and My Library (local `IndexedDB`)** — save and organize your own verified reusable phrases, chords, and pieces directly in your browser with no account required.
-- **Community & My Modules (`hub.rmt.world`)** — browse, audition, star, and publish pure symbolic RMT scores dedicated under `CC0-1.0`, or manage your own published modules and private working notes.
+- **Official vs. User-Made separation:** Official curated tabs (**Progressions**, **Chords**, **Intervals**, **Melodies**, **Scales**, **Custom**, **All Official**) are visually separated from **User-Made** tabs (**My Uploads** stored locally in `IndexedDB` with no account required, and **Community Hub** on `hub.rmt.world` for browsing, auditioning, starring, and publishing pure symbolic RMT scores under `CC0-1.0`).
 
 ### Tuning profiles and comma modes
 
@@ -33,19 +32,19 @@ Every chord and progression compiles live into exact DSL relations:
 
 ## Forward & Backward Drop Anchoring
 
-In the module-bar toolbar — or persistently inside **Settings** (where you can set your default backward-drop anchor and early-arrival overflow preferences) — choose where dropped modules anchor relative to the hovered note:
+In the module-bar toolbar — or persistently inside **Settings** (where you can set your default early-arrival overflow preference) — choose where dropped modules anchor relative to the hovered note:
 
-- **After / On Start (forward):** inserts starting at the target note's start or end time.
-- **End before / Land on (backward):** **Land on** aligns the module's final harmonic root anchor and matches its evaluated final pitch ratio onto the target note. **End before** finishes the module at the target note's start, allowing open cadences flagged `resolvesToBase` to resolve *toward* the target pitch as `1/1` while other phrases resolve against their final root.
+- **After / Same start (forward):** inserts starting at the target note's start or end time.
+- **Before note / Land on (backward):** automatically adapts pitch to the target note — **Land on** aligns the module's final harmonic root onto the target note's time and pitch, while **Before note** finishes the module at the target note's start so cadences flagged `resolvesToBase` lead directly *toward* the target pitch as `1/1`.
 - **Early-arrival overflow handling:** if dropping backward pushes notes earlier than `base.t`, RMT Compose follows your configured Settings preference or opens a dialog **upon drop** letting you shift the existing piece forward (optionally aligned to a whole opening measure), compress the module into the remaining space, or cancel.
 
 ## Studio Mixer & Rust/WASM DSP (`M`)
 
-Press **`M`** (or open **Studio Mixer & Bounce… (M)** from the `+` menu) to shape audio output and render files:
+Press **`M`** (or tap the **Studio Mixer** button between Library and Search in the module-bar toolbar, or open **Studio Mixer & Bounce… (M)** from the `+` menu) to shape audio output and render files:
 
-- **6 built-in Studio DSP instruments** powered by `rmt_dsp.wasm` (~88 KB, compiled from `rust-dsp`) inside an `AudioWorkletProcessor`, available both for live playback and in **Settings → Audio → Default instrument** (including audition buttons directly in the mixer).
-- **Per-instrument channels:** **Mute (`M`)**, **Solo (`S`)**, **Gain**, and **Pan** work live across every instrument in your score. **Reverb** and **Delay** send controls and the **`Pure` / `Expr`** tuning-purity switch apply to the 6 built-in Studio DSP instruments.
-- **Global space presets** (4-line Hadamard FDN reverb), stereo delay, sympathetic string resonance, tilt EQ, stereo peak/RMS metering, and a brickwall ceiling limiter for the Studio DSP bus.
+- **Sampled acoustic instruments & Studio DSP engines:** switch effortlessly between bundled VSCO-2 CC0 multisamples (**Upright Piano** `piano` with 14 zones & damper physics, **Solo Violin** `violin` with 15 looped zones & legato bow slurs), expressive Web Audio voices (`vibraphone`, `fm-epiano`, `harmonium`, `sine-wave`), and **6 built-in Studio DSP synths** powered by `rmt_dsp.wasm` (~88 KB) inside an `AudioWorkletProcessor`.
+- **Live per-instrument channels:** **Mute (`M`)**, **Solo (`S`)**, **Gain**, **Pan**, **Reverb Send**, and **Delay Send** update live in real time across every instrument in your score (including held sampled piano and violin chords), plus a **`Pure` / `Expr`** tuning-purity toggle on Studio DSP synths.
+- **Global acoustic space & master bus:** acoustic space presets (`chamber`, `studio`, `recital`, `hall`, `cathedral`, `plate`), stereo feedback delay, tilt EQ, ceiling trim/limiter, and real-time stereo Peak / dB RMS output metering across all sampled, Web Audio, SF2/SFZ, and Rust DSP voices (plus sympathetic string resonance on the Studio DSP bus).
 - **Local SFZ / SF2 sample loader:** load local multisampled `.sfz` folders (alongside their audio files) or `.sf2` SoundFonts directly from disk in the browser with full microtonal retuning — everything runs offline and files never leave your device.
 - **Deterministic WAV & stem export:** bounce bit-identical 16-bit, 24-bit, or 32-bit float stereo WAV mixes or a multi-track per-instrument WAV stems `.zip` offline directly through the Rust DSP engine. Parts assigned to Web Audio or sampled instruments are rendered using built-in Studio DSP stand-in voices during offline WAV/stem bounce.
 
@@ -68,10 +67,10 @@ When connected to the Community Hub, RMT Compose lets composers share and remix 
 
 ## Expression Lanes, Transforms & Local Storage
 
-- **Expression Lanes:** open **Expression Lanes** from the `+` menu (or the mobile bottom dock) to inspect and paint per-note **Amplitude**, **Attack**, and **Release** values in a collapsible bottom drawer.
+- **Expression Lanes:** open **Expression Lanes** from the `+` menu to inspect and paint per-note **Amplitude**, **Attack**, and **Release** values in a collapsible bottom drawer.
 - **Voices & Layers and Command Palette (`Ctrl/Cmd + K`):** manage instrument voices in one modal, and trigger relational score transforms (inversion, retrograde, duration scaling, splitting, tail repeat, and pitch rationalization) from the palette.
 - **Local-first verification & storage:** all active workspace scores, imported files, and audio stay on your device in `IndexedDB` (autosave snapshots and **My Library**), with client-side safety checks guarding both local and remote modules against malformed syntax, prototype pollution, dependency cycles, and unsafe expression blowup.
 
 ## Mobile & PWA Support
 
-On narrow screens or touch devices, RMT Compose displays a bottom quick dock giving one-tap access to the Library Browser, drop mode cycling, Undo/Redo, Studio Mixer, Expression Lanes (positioned cleanly above the dock), and the Command Palette. A network-first service worker keeps unhashed stylesheets, WASM binaries, worklets, and modules fresh across deployments while caching immutable hashed bundles for fast reloads and offline resilience.
+On narrow screens or touch devices, the top module-bar toolbar scales compactly down to 360px phones (giving direct access to Library Browser, Studio Mixer, Search, Live Tempo, Drop Anchoring, and Undo/Redo without obscuring the bottom of the score canvas), paired with an on-screen **Fraction Keypad** for editing ratios without summoning a full OS keyboard. A network-first service worker keeps unhashed stylesheets, WASM binaries, worklets, and modules fresh across deployments while caching immutable hashed bundles for fast reloads and offline resilience.
