@@ -1,13 +1,8 @@
 /**
  * Touch-first mobile ergonomics:
  *   - Compact Fraction & Expression Keypad popover (avoids summoning the giant OS QWERTY)
- *   - Thumb-reachable bottom action dock on phones/tablets (<= 820px or coarse pointer)
  *   - PWA Service Worker registration (offline shell caching)
  */
-import { eventBus } from '../utils/event-bus.ts';
-import { getPlayerBridge } from '../store/player-bridge.ts';
-import { menuBar } from '../menu/menu-bar.ts';
-import type { DropMode } from '../module-placement.ts';
 
 let keypadEl: HTMLDivElement | null = null;
 let targetInput: HTMLInputElement | HTMLTextAreaElement | null = null;
@@ -91,55 +86,10 @@ export function openFractionKeypad(input: HTMLInputElement | HTMLTextAreaElement
   input.focus();
 }
 
-const MODE_ORDER: readonly DropMode[] = ['before', 'land-on', 'start', 'after'];
-const MODE_META: Record<DropMode, { ico: string; lbl: string }> = {
-  'before': { ico: '→|', lbl: 'Before' },
-  'land-on': { ico: '→●', lbl: 'Land' },
-  'start': { ico: '|→', lbl: 'Start' },
-  'after': { ico: '●→', lbl: 'After' },
-};
-
 export function initMobileDockAndPwa(): void {
+  document.querySelectorAll('.rmt-mobile-dock').forEach((el) => el.remove());
   if (initialized) return;
   initialized = true;
-  if (!document.querySelector('.rmt-mobile-dock')) {
-    const dock = document.createElement('nav');
-    dock.className = 'rmt-mobile-dock';
-    dock.setAttribute('aria-label', 'Mobile quick actions');
-    const sync = () => {
-      const m = menuBar.getModuleDropMode();
-      const meta = MODE_META[m];
-      dock.innerHTML = `
-        <button type="button" class="rmt-dock-item" data-m="lib"><span class="ico">📚</span><span>Library</span></button>
-        <button type="button" class="rmt-dock-item active" data-m="drop"><span class="ico">${meta.ico}</span><span>${meta.lbl}</span></button>
-        <button type="button" class="rmt-dock-item" data-m="undo"><span class="ico">↶</span><span>Undo</span></button>
-        <button type="button" class="rmt-dock-item" data-m="redo"><span class="ico">↷</span><span>Redo</span></button>
-        <button type="button" class="rmt-dock-item" data-m="mixer"><span class="ico">🎚</span><span>Mixer</span></button>
-        <button type="button" class="rmt-dock-item" data-m="lanes"><span class="ico">▂▅▇</span><span>Lanes</span></button>
-        <button type="button" class="rmt-dock-item" data-m="cmd"><span class="ico">⌘</span><span>Tools</span></button>
-      `;
-    };
-    dock.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-m]');
-      if (!btn) return;
-      const act = btn.dataset.m;
-      if (act === 'lib') eventBus.emit('library:openBrowser', {});
-      else if (act === 'drop') {
-        const cur = menuBar.getModuleDropMode();
-        const next = MODE_ORDER[(MODE_ORDER.indexOf(cur) + 1) % MODE_ORDER.length];
-        menuBar.setModuleDropMode(next);
-        getPlayerBridge()?.notify(`Drop mode: ${MODE_META[next].lbl}`, 'info', 1400);
-        sync();
-      } else if (act === 'undo') eventBus.emit('history:undo');
-      else if (act === 'redo') eventBus.emit('history:redo');
-      else if (act === 'mixer') eventBus.emit('mixer:toggle', {});
-      else if (act === 'lanes') eventBus.emit('lanes:toggle', {});
-      else if (act === 'cmd') eventBus.emit('palette:open');
-    });
-    document.body.appendChild(dock);
-    sync();
-    eventBus.on('library:dropModeChanged', sync);
-  }
 
   // Register PWA service worker only in production builds.
   // In Vite dev mode (localhost / Wi-Fi LAN testing), unregister any stale SW so edits and audio assets are always fresh.
