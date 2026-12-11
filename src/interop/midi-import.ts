@@ -30,6 +30,7 @@ export interface ParsedMidiNote {
   startSec: number;
   endSec: number;
   program: number;
+  inMpeZone?: boolean;
 }
 
 export interface ParsedMidiTrackInfo {
@@ -50,7 +51,9 @@ export interface ParsedMidiFile {
   notes: ParsedMidiNote[];
   tempos: Array<{ tick: number; usPerQuarter: number }>;
   smpteTicksPerSec?: number;
+  sequenceName?: string;
   isMpe?: boolean;
+  mpeMemberChannels?: number[];
   ch9HasBend?: boolean;
 }
 
@@ -93,7 +96,7 @@ function gmProgramToInstrument(program: number): string {
   if (program <= 31) return 'studio-plucked-wg';
   if (program <= 39) return 'studio-plucked-wg';
   if (program <= 51) return 'violin';
-  if (program <= 79) return 'soft-harmonium';
+  if (program <= 79) return 'harmonium-soft';
   if (program <= 87) return 'studio-va-lead';
   return 'studio-tz-fm';
 }
@@ -118,13 +121,22 @@ function readVlq(bytes: Uint8Array, ref: { pos: number }, end: number): number {
   return val >>> 0;
 }
 
+const MAX_PARSED_NOTES = 100_000;
+const MAX_PARSED_TEMPOS = 50_000;
+
 export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.byteLength < 14 || String.fromCharCode(...bytes.subarray(0, 4)) !== 'MThd') {
     throw new Error('Not a valid Standard MIDI File (missing MThd header).');
   }
   const headerLen = view.getUint32(4, false);
+  if (headerLen < 6 || 8 + headerLen > bytes.byteLength) {
+    throw new Error(`Invalid Standard MIDI File header length (${headerLen}).`);
+  }
   const format = view.getUint16(8, false);
+  if (format !== 0 && format !== 1) {
+    throw new Error(`Unsupported Standard MIDI File format ${format} (only Format 0 and 1 are supported).`);
+  }
   const numTracks = view.getUint16(10, false);
   const division = view.getUint16(12, false);
   let ppq: number;
@@ -141,8 +153,16 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
     ppq = Math.max(1, division);
   }
 
-  let isMpe = false;
   let ch9HasBend = false;
+  let sequenceName: string | undefined;
+  const mpeMemberSet = new Set<number>();
+  let t0LowerZoneCount = 0;
+  let t0UpperZoneCount = 0;
+  const t0BendRangeSemi = new Float64Array(16).fill(2);
+  const t0BendRangeCents = new Float64Array(16);
+  const t0BendRangeOverridden = new Uint8Array(16);
+  let capturedTrack0Defaults = false;
+  let pendingNotes = 0;
   let pos = 8 + headerLen;
   const tempos: Array<{ tick: number; usPerQuarter: number }> = [{ tick: 0, usPerQuarter: 500_000 }];
   let timeSigNum = 4;
@@ -150,6 +170,7 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
   let sawTimeSig = false;
   const tracks: ParsedMidiTrackInfo[] = [];
   const rawNotes: ParsedMidiNote[] = [];
+  const decoder = new TextDecoder();
 
   for (let t = 0; t < numTracks && pos + 8 <= bytes.byteLength; t++) {
     const tag = String.fromCharCode(...bytes.subarray(pos, pos + 4));
@@ -169,13 +190,66 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
     const openedAtTick: Array<{ tick: number; notes: ParsedMidiNote[] }> = Array.from({ length: 16 }, () => ({ tick: -1, notes: [] }));
     const chProgram = new Uint8Array(16);
     const chBend = new Float64Array(16); // normalized [-1..1]
-    const chBendRange = new Float64Array(16).fill(2);
+    let lowerZoneCount = format === 1 && capturedTrack0Defaults ? t0LowerZoneCount : 0;
+    let upperZoneCount = format === 1 && capturedTrack0Defaults ? t0UpperZoneCount : 0;
+    const chBendRangeSemi = format === 1 && capturedTrack0Defaults ? Float64Array.from(t0BendRangeSemi) : new Float64Array(16).fill(2);
+    const chBendRangeCents = format === 1 && capturedTrack0Defaults ? Float64Array.from(t0BendRangeCents) : new Float64Array(16);
+    const chBendRangeOverridden = format === 1 && capturedTrack0Defaults ? Uint8Array.from(t0BendRangeOverridden) : new Uint8Array(16);
     const chRpnMsb = new Int16Array(16).fill(127);
     const chRpnLsb = new Int16Array(16).fill(127);
     const chSustain = new Uint8Array(16);
     const active = new Map<string, ParsedMidiNote[]>();
     const sustained = new Map<number, ParsedMidiNote[]>();
     let trackNotes = 0;
+
+    const isLowerMember = (c: number) => lowerZoneCount > 0 && c >= 1 && c <= lowerZoneCount;
+    const isUpperMember = (c: number) => upperZoneCount > 0 && c >= 15 - upperZoneCount && c <= 14;
+    const isMpeMember = (c: number) => isLowerMember(c) || isUpperMember(c);
+    const getBendRange = (c: number) => chBendRangeSemi[c] + chBendRangeCents[c] / 100;
+    const effectiveBendSemi = (c: number) => {
+      let total = chBend[c] * getBendRange(c);
+      if (isLowerMember(c)) total += chBend[0] * getBendRange(0);
+      else if (isUpperMember(c)) total += chBend[15] * getBendRange(15);
+      return total;
+    };
+    const refreshSameTickBend = (c: number) => {
+      const bucket = openedAtTick[c];
+      if (bucket.tick === tick) {
+        const bendSemi = effectiveBendSemi(c);
+        for (const n of bucket.notes) n.bendSemitones = bendSemi;
+      }
+    };
+    const applyRpnBendRange = (c: number, msb: number | null, lsb: number | null) => {
+      const updateCh = (target: number) => {
+        if (msb !== null) {
+          chBendRangeSemi[target] = msb;
+          chBendRangeCents[target] = 0;
+        }
+        if (lsb !== null) {
+          chBendRangeCents[target] = lsb;
+        }
+        chBendRangeOverridden[target] = 1;
+        refreshSameTickBend(target);
+      };
+      if (isLowerMember(c)) {
+        for (let m = 1; m <= lowerZoneCount; m++) updateCh(m);
+      } else if (isUpperMember(c)) {
+        for (let m = 15 - upperZoneCount; m <= 14; m++) updateCh(m);
+      } else {
+        updateCh(c);
+        if (c === 0 && lowerZoneCount > 0) {
+          for (let m = 1; m <= lowerZoneCount; m++) refreshSameTickBend(m);
+        } else if (c === 15 && upperZoneCount > 0) {
+          for (let m = 15 - upperZoneCount; m <= 14; m++) refreshSameTickBend(m);
+        }
+      }
+    };
+    const pushRawNote = (n: ParsedMidiNote) => {
+      pendingNotes = Math.max(0, pendingNotes - 1);
+      if (rawNotes.length >= MAX_PARSED_NOTES) return;
+      rawNotes.push(n);
+      trackNotes++;
+    };
 
     const closeNote = (ch: number, key: number, endTick: number) => {
       const k = `${ch}:${key}`;
@@ -188,8 +262,7 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
         sustained.set(ch, sArr);
       } else {
         n.endTick = Math.max(n.startTick + 1, endTick);
-        rawNotes.push(n);
-        trackNotes++;
+        pushRawNote(n);
       }
     };
 
@@ -199,26 +272,32 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
       let status = bytes[ref.pos];
       if (status < 0x80) {
         status = runningStatus;
+        if (status === 0) break;
       } else {
         ref.pos++;
-        if (status < 0xF0) runningStatus = status;
+        runningStatus = status < 0xF0 ? status : 0;
       }
       if (status === 0xFF) {
+        if (ref.pos >= end) break;
         const metaType = bytes[ref.pos++];
         const mLen = readVlq(bytes, ref, end);
         const mEnd = Math.min(end, ref.pos + mLen);
-        if (metaType === 0x51 && mLen === 3) {
+        if (metaType === 0x51 && mLen === 3 && ref.pos + 3 <= mEnd) {
           const us = (bytes[ref.pos] << 16) | (bytes[ref.pos + 1] << 8) | bytes[ref.pos + 2];
           if (us > 0) {
             if (tick === 0) tempos[0].usPerQuarter = us;
-            else tempos.push({ tick, usPerQuarter: us });
+            else if (tempos.length < MAX_PARSED_TEMPOS) tempos.push({ tick, usPerQuarter: us });
           }
-        } else if (metaType === 0x58 && mLen >= 2 && !sawTimeSig) {
+        } else if (metaType === 0x58 && mLen >= 2 && ref.pos + 2 <= mEnd && !sawTimeSig) {
           timeSigNum = Math.max(1, bytes[ref.pos]);
           timeSigDen = 1 << Math.min(5, bytes[ref.pos + 1]);
           sawTimeSig = true;
         } else if (metaType === 0x03 && mLen > 0) {
-          trackName = new TextDecoder().decode(bytes.subarray(ref.pos, mEnd)).trim() || trackName;
+          const decoded = decoder.decode(bytes.subarray(ref.pos, mEnd)).trim();
+          if (decoded) {
+            trackName = decoded;
+            if (!capturedTrack0Defaults && !sequenceName) sequenceName = decoded;
+          }
         }
         ref.pos = mEnd;
         if (metaType === 0x2F) break;
@@ -229,24 +308,37 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
         ref.pos = Math.min(end, ref.pos + sLen);
         continue;
       }
+      if (status >= 0xF0) {
+        const sysNeed = (status === 0xF1 || status === 0xF3) ? 1 : status === 0xF2 ? 2 : 0;
+        if (ref.pos + sysNeed > end) break;
+        ref.pos += sysNeed;
+        continue;
+      }
       const hi = status & 0xF0;
       const ch = status & 0x0F;
-      const d1 = bytes[ref.pos++] ?? 0;
-      const d2 = (hi === 0xC0 || hi === 0xD0) ? 0 : (bytes[ref.pos++] ?? 0);
+      const need = (hi === 0xC0 || hi === 0xD0) ? 1 : 2;
+      if (ref.pos + need > end) break;
+      const d1 = bytes[ref.pos++];
+      const d2 = need === 2 ? bytes[ref.pos++] : 0;
 
       if (hi === 0x90 && d2 > 0) {
+        if (rawNotes.length + pendingNotes >= MAX_PARSED_NOTES) continue;
+        const inZone = isMpeMember(ch);
+        if (inZone) mpeMemberSet.add(ch);
         const n: ParsedMidiNote = {
           track: t,
           channel: ch,
           key: d1,
-          bendSemitones: chBend[ch] * chBendRange[ch],
+          bendSemitones: effectiveBendSemi(ch),
           velocity: d2,
           startTick: tick,
           endTick: tick + Math.max(1, ppq >> 2),
           startSec: 0,
           endSec: 0,
           program: chProgram[ch],
+          inMpeZone: inZone,
         };
+        pendingNotes++;
         const k = `${ch}:${d1}`;
         const q = active.get(k) ?? [];
         q.push(n);
@@ -263,11 +355,13 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
         const raw14 = ((d2 << 7) | d1) - 8192;
         chBend[ch] = raw14 / 8192;
         if (ch === 9 && raw14 !== 0) ch9HasBend = true;
-        // O(1) bind for notes opened at the exact same tick on this channel (MPE/DAW convention).
-        const bucket = openedAtTick[ch];
-        if (bucket.tick === tick) {
-          const bendSemi = chBend[ch] * chBendRange[ch];
-          for (const n of bucket.notes) n.bendSemitones = bendSemi;
+        // O(1) bind for notes opened at the exact same tick on this channel (MPE/DAW convention),
+        // plus active member channels when a zone master channel bends.
+        refreshSameTickBend(ch);
+        if (ch === 0 && lowerZoneCount > 0) {
+          for (let m = 1; m <= lowerZoneCount; m++) refreshSameTickBend(m);
+        } else if (ch === 15 && upperZoneCount > 0) {
+          for (let m = 15 - upperZoneCount; m <= 14; m++) refreshSameTickBend(m);
         }
       } else if (hi === 0xB0) {
         if (d1 === 64) {
@@ -275,27 +369,94 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
           if (chSustain[ch] && !down) {
             for (const n of sustained.get(ch) ?? []) {
               n.endTick = Math.max(n.startTick + 1, tick);
-              rawNotes.push(n);
-              trackNotes++;
+              pushRawNote(n);
             }
             sustained.delete(ch);
           }
           chSustain[ch] = down;
-        } else if (d1 === 101) chRpnMsb[ch] = d2;
-        else if (d1 === 100) chRpnLsb[ch] = d2;
-        else if (d1 === 6 && chRpnMsb[ch] === 0 && chRpnLsb[ch] === 0 && d2 > 0) {
-          chBendRange[ch] = d2;
-        } else if (d1 === 6 && chRpnMsb[ch] === 0 && chRpnLsb[ch] === 6 && d2 > 0) {
-          isMpe = true; // RPN 0x0006: MPE Configuration Message (MCM)
+        } else if (d1 === 101) {
+          chRpnMsb[ch] = d2;
+        } else if (d1 === 100) {
+          chRpnLsb[ch] = d2;
+        } else if (d1 === 98 || d1 === 99) {
+          chRpnMsb[ch] = 127;
+          chRpnLsb[ch] = 127;
+        } else if (d1 === 6 && chRpnMsb[ch] === 0 && chRpnLsb[ch] === 0) {
+          applyRpnBendRange(ch, d2, null);
+        } else if (d1 === 38 && chRpnMsb[ch] === 0 && chRpnLsb[ch] === 0) {
+          applyRpnBendRange(ch, null, d2);
+        } else if (d1 === 6 && chRpnMsb[ch] === 0 && chRpnLsb[ch] === 6 && (ch === 0 || ch === 15)) {
+          // RPN 0x0006: MPE Configuration Message (MCM), strictly on Lower (ch 0) or Upper (ch 15) master.
+          const nextCount = d2 === 0 ? 0 : Math.min(15, d2);
+          if (ch === 0) {
+            const prevCount = lowerZoneCount;
+            for (let m = nextCount + 1; m <= prevCount; m++) {
+              if (!chBendRangeOverridden[m]) {
+                chBendRangeSemi[m] = 2;
+                chBendRangeCents[m] = 0;
+              }
+            }
+            lowerZoneCount = nextCount;
+            if (lowerZoneCount === 15) {
+              upperZoneCount = 0;
+            } else if (lowerZoneCount > 0 && upperZoneCount > 0 && lowerZoneCount >= 15 - upperZoneCount) {
+              upperZoneCount = Math.max(0, 14 - lowerZoneCount);
+            }
+            for (let m = 1; m <= lowerZoneCount; m++) {
+              if (!chBendRangeOverridden[m]) {
+                chBendRangeSemi[m] = 48;
+                chBendRangeCents[m] = 0;
+              }
+            }
+          } else {
+            const prevCount = upperZoneCount;
+            const prevLow = Math.max(0, 15 - prevCount);
+            const nextLow = Math.max(0, 15 - nextCount);
+            if (prevCount > 0) {
+              const resetHi = nextCount === 0 ? 15 : nextLow;
+              for (let m = prevLow; m < resetHi; m++) {
+                if (!chBendRangeOverridden[m]) {
+                  chBendRangeSemi[m] = 2;
+                  chBendRangeCents[m] = 0;
+                }
+              }
+            }
+            upperZoneCount = nextCount;
+            if (upperZoneCount === 15) {
+              lowerZoneCount = 0;
+            } else if (upperZoneCount > 0 && lowerZoneCount > 0 && nextLow <= lowerZoneCount) {
+              lowerZoneCount = Math.max(0, nextLow - 1);
+            }
+            if (upperZoneCount > 0) {
+              for (let m = nextLow; m <= 14; m++) {
+                if (!chBendRangeOverridden[m]) {
+                  chBendRangeSemi[m] = 48;
+                  chBendRangeCents[m] = 0;
+                }
+              }
+            }
+          }
+          for (let c = 0; c < 16; c++) refreshSameTickBend(c);
         }
       }
     }
     // Flush unterminated active/sustained notes cleanly.
     for (const q of active.values()) {
-      for (const n of q) { n.endTick = Math.max(n.startTick + 1, tick); rawNotes.push(n); trackNotes++; }
+      for (const n of q) { n.endTick = Math.max(n.startTick + 1, tick); pushRawNote(n); }
     }
     for (const list of sustained.values()) {
-      for (const n of list) { n.endTick = Math.max(n.startTick + 1, tick); rawNotes.push(n); trackNotes++; }
+      for (const n of list) { n.endTick = Math.max(n.startTick + 1, tick); pushRawNote(n); }
+    }
+    if (format === 1 && !capturedTrack0Defaults) {
+      t0LowerZoneCount = lowerZoneCount;
+      t0UpperZoneCount = upperZoneCount;
+      t0BendRangeSemi.set(chBendRangeSemi);
+      t0BendRangeCents.set(chBendRangeCents);
+      t0BendRangeOverridden.set(chBendRangeOverridden);
+      capturedTrack0Defaults = true;
+    }
+    for (let c = 0; c < 16; c++) {
+      if (isMpeMember(c)) mpeMemberSet.add(c);
     }
     if (trackNotes > 0) {
       tracks.push({ index: t, name: trackName, noteCount: trackNotes, program: firstProgram, instrument: gmProgramToInstrument(firstProgram) });
@@ -312,18 +473,20 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
       dedupTempos.push(tp);
     }
   }
+  const cumSec = new Float64Array(dedupTempos.length);
+  for (let i = 1; i < dedupTempos.length; i++) {
+    cumSec[i] = cumSec[i - 1] + ((dedupTempos[i].tick - dedupTempos[i - 1].tick) / ppq) * (dedupTempos[i - 1].usPerQuarter / 1_000_000);
+  }
   const tickToSec = (tk: number): number => {
     if (smpteTicksPerSec != null) return tk / smpteTicksPerSec;
-    let sec = 0;
-    let prevTick = 0;
-    let us = dedupTempos[0].usPerQuarter;
-    for (let i = 1; i < dedupTempos.length && dedupTempos[i].tick < tk; i++) {
-      sec += ((dedupTempos[i].tick - prevTick) / ppq) * (us / 1_000_000);
-      prevTick = dedupTempos[i].tick;
-      us = dedupTempos[i].usPerQuarter;
+    let lo = 0;
+    let hi = dedupTempos.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (dedupTempos[mid].tick < tk) lo = mid;
+      else hi = mid - 1;
     }
-    sec += ((tk - prevTick) / ppq) * (us / 1_000_000);
-    return sec;
+    return cumSec[lo] + ((tk - dedupTempos[lo].tick) / ppq) * (dedupTempos[lo].usPerQuarter / 1_000_000);
   };
   for (const n of rawNotes) {
     n.startSec = tickToSec(n.startTick);
@@ -333,10 +496,22 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
   const bpm = smpteTicksPerSec != null
     ? 120
     : Math.round((60_000_000 / dedupTempos[0].usPerQuarter) * 100) / 100;
-  return { format, ppq, bpm, timeSigNum, timeSigDen, tracks, notes: rawNotes, tempos: dedupTempos, smpteTicksPerSec, isMpe, ch9HasBend };
+  const mpeMemberChannels = [...mpeMemberSet].sort((a, b) => a - b);
+  const isMpe = mpeMemberChannels.length > 0;
+  return { format, ppq, bpm, timeSigNum, timeSigDen, tracks, notes: rawNotes, tempos: dedupTempos, smpteTicksPerSec, sequenceName, isMpe, mpeMemberChannels, ch9HasBend };
 }
 
-const gcd = (a: number, b: number): number => (b === 0 ? Math.abs(a) || 1 : gcd(b, a % b));
+function gcd(a: number, b: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
 
 const JI_TABLES: Record<MidiPrimeLimit, ReadonlyArray<[number, number]>> = {
   5: [[1,1],[16,15],[9,8],[6,5],[5,4],[4,3],[45,32],[3,2],[8,5],[5,3],[16,9],[15,8]],
@@ -393,8 +568,8 @@ function estimateTonicMidi(notes: readonly ParsedMidiNote[]): number {
 function ratioOctShift(pair: [number, number], oct: number): [number, number] {
   let n = pair[0];
   let d = pair[1];
-  if (oct > 0) n *= 1 << Math.min(8, oct);
-  else if (oct < 0) d *= 1 << Math.min(8, -oct);
+  if (oct > 0) n *= 1 << Math.min(10, oct);
+  else if (oct < 0) d *= 1 << Math.min(10, -oct);
   const g = gcd(n, d);
   return [n / g, d / g];
 }
@@ -416,21 +591,26 @@ export function interpretMidiToRmt(parsed: ParsedMidiFile, opts: MidiInterpretOp
   const tonicAnchored = opts.tonicAnchored !== false;
   const tolCents = opts.toleranceCents ?? 1.5;
   const grid: MidiRhythmGrid = opts.rhythmGrid ?? 'tuplets';
-  const a4 = opts.a4Hz ?? 440;
+  const a4 = typeof opts.a4Hz === 'number' && Number.isFinite(opts.a4Hz) && opts.a4Hz > 0 ? opts.a4Hz : 440;
   const maxNotes = Math.min(opts.maxNotes ?? 12_000, 50_000);
   const allowed = opts.selectedTracks ? new Set(opts.selectedTracks) : null;
 
-  // Channel 10 (index 9) is a pitched member channel in MPE streams; only filter GM percussion in non-MPE files.
-  const keepChannel10 = pitchMode === 'mpe-rational' || parsed.isMpe === true || parsed.ch9HasBend === true;
+  // Channel 10 (index 9) is a pitched member channel only when inside an active MPE zone (or explicit mpe-rational mode).
+  const keepChannel10Note = (n: ParsedMidiNote): boolean => {
+    if (pitchMode === 'mpe-rational') return true;
+    if (n.inMpeZone !== undefined) return n.inMpeZone;
+    if (Array.isArray(parsed.mpeMemberChannels)) return parsed.mpeMemberChannels.includes(9);
+    return parsed.isMpe === true;
+  };
   const chosen = parsed.notes
-    .filter((n) => (!allowed || allowed.has(n.track)) && (keepChannel10 || n.channel !== 9))
+    .filter((n) => (!allowed || allowed.has(n.track)) && (n.channel !== 9 || keepChannel10Note(n)))
     .slice(0, maxNotes);
   const hasTempoMap = parsed.smpteTicksPerSec != null || parsed.tempos.length > 1;
 
   const tonicMidi = opts.tonicMidi != null ? opts.tonicMidi : estimateTonicMidi(chosen);
   const tonicHz = Math.round(a4 * Math.pow(2, (tonicMidi - 69) / 12) * 1000) / 1000;
   const beatSec = 60 / Math.max(10, parsed.bpm);
-  const beatNum = Math.round(beatSec * 10000);
+  const beatNum = Math.max(1, Math.round(beatSec * 10000));
   const bg = gcd(beatNum, 10000);
   const baseDurStr = `${beatNum / bg}/${10000 / bg}`;
 
@@ -536,7 +716,7 @@ export function interpretMidiToRmt(parsed: ParsedMidiFile, opts: MidiInterpretOp
           interpHz = approxHz;
           exactCount++;
         } else {
-          const scaled = Math.round(ratioFromBase * 100_000);
+          const scaled = Math.max(1, Math.round(ratioFromBase * 100_000));
           freqExpr = `~(${scaled}/100000) * base.f`;
           interpHz = origHz;
         }
@@ -630,24 +810,6 @@ export function interpretMidiToRmt(parsed: ParsedMidiFile, opts: MidiInterpretOp
   const maxCentShift = centShifts.length ? Math.round(centShifts[centShifts.length - 1] * 100) / 100 : 0;
   const medianCentShift = centShifts.length ? Math.round(centShifts[Math.floor(centShifts.length / 2)] * 100) / 100 : 0;
 
-  const tempoCurve = parsed.tempos.length > 1 && parsed.smpteTicksPerSec == null
-    ? parsed.tempos.map((tp, idx) => {
-        let sec = 0;
-        let pt = 0;
-        let us = parsed.tempos[0].usPerQuarter;
-        for (let i = 1; i <= idx; i++) {
-          sec += ((parsed.tempos[i].tick - pt) / parsed.ppq) * (us / 1_000_000);
-          pt = parsed.tempos[i].tick;
-          us = parsed.tempos[i].usPerQuarter;
-        }
-        return {
-          scoreSec: Math.round(sec * 10_000) / 10_000,
-          bpm: Math.round((60_000_000 / tp.usPerQuarter) * 100) / 100,
-          curve: 'step' as const,
-        };
-      })
-    : undefined;
-
   return {
     score: {
       baseNote: {
@@ -657,10 +819,9 @@ export function interpretMidiToRmt(parsed: ParsedMidiFile, opts: MidiInterpretOp
       },
       notes: scoreNotes,
       meta: {
-        title: parsed.tracks[0]?.name || 'Imported MIDI',
+        title: parsed.sequenceName || parsed.tracks[0]?.name || 'Imported MIDI',
         tuning: pitchMode === 'adaptive-ji' ? `${primeLimit}-limit adaptive JI` : pitchMode,
         tags: ['midi-import', pitchMode],
-        ...(tempoCurve ? { tempoCurve } : {}),
       },
     },
     rawAudition,

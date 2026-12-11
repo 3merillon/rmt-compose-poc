@@ -15,7 +15,7 @@ type VariablesTarget = { [NOTE_OF]: Note; [FNS_OF]?: Map<string, () => Fraction 
 export interface SavedNoteText {
   id: number; text: string; color: unknown; instrument: string | null; measure: boolean; timeSignature?: string | null;
   v3Meta?: Partial<ScoreFields>;
-  pan?: number; brightness?: number; vibrato?: number; articulation?: string; voice?: string;
+  pan?: number; brightness?: number; vibrato?: number; articulation?: string; voice?: string; sustain?: boolean;
   s0: string | null; s1: string | null; s2: string | null; s3: string | null;
   s4: string | null; s5: string | null;
 }
@@ -23,6 +23,7 @@ export interface SavedNoteText {
 import { eventBus } from './utils/event-bus.ts';
 import { BinaryExpression, EMPTY_EXPRESSION } from './binary-note.ts';
 import { compiler, decompiler } from './expression-compiler.ts';
+import { isForbiddenObjectKey } from './audio/mix-sanitize.ts';
 
 /**
  * The evaluated variables of a note. The first three are the language (each a
@@ -161,6 +162,8 @@ export class Note {
    */
   _initFromVariables(variables: InputFields) {
     for (const [key, value] of Object.entries(variables)) {
+      if (isForbiddenObjectKey(key)) continue;
+      if (key === 'instrument' && typeof value === 'string' && isForbiddenObjectKey(value.trim().toLowerCase())) continue;
       // A *String property is the source for its variable. When the plain key is
       // present too, that key's branch below reads it; when it comes ALONE (the
       // add-note form passes only startTimeString, durationString, frequencyString)
@@ -168,7 +171,7 @@ export class Note {
       // created from the form an empty one.
       if (key.endsWith('String')) {
         const base = key.slice(0, -6);
-        if (isExpressionName(base) && !(base in variables) && typeof value === 'string' && value.trim() !== '') {
+        if (isExpressionName(base) && !Object.hasOwn(variables, base) && typeof value === 'string' && value.trim() !== '') {
           try {
             this.expressions[base] = compiler.compile(value, base);
           } catch (e) {
@@ -318,7 +321,7 @@ export class Note {
     // Handle *String properties - compile to binary
     if (name.endsWith('String')) {
       const baseName = name.slice(0, -6);
-      if (typeof value === 'string') {
+      if (isExpressionName(baseName) && typeof value === 'string') {
         this._setExpression(baseName, value);
       }
       return;
@@ -350,6 +353,7 @@ export class Note {
   }
 
   _replaceExpression(name: string, next: BinaryExpression) {
+    if (!isExpressionName(name)) return;
     this.module?.noteExpressionChanged?.(this.id, this.expressions[name], next);
     this.expressions[name] = next;
   }
@@ -358,6 +362,7 @@ export class Note {
    * Internal: Set expression from text
    */
   _setExpression(name: string, exprText: string) {
+    if (!isExpressionName(name)) return;
     try {
       this._replaceExpression(name, compiler.compile(exprText, name));
       this._depsEpoch++;
@@ -373,6 +378,7 @@ export class Note {
    * Caller is responsible for marking notes dirty.
    */
   _setExpressionSilent(name: string, exprText: string) {
+    if (!isExpressionName(name)) return;
     try {
       this._replaceExpression(name, compiler.compile(exprText, name));
       this._depsEpoch++;
@@ -389,6 +395,7 @@ export class Note {
    * @returns {boolean} whether there was an expression to remove
    */
   clearExpression(name: string) {
+    if (!isExpressionName(name)) return false;
     const expr = this.expressions[name];
     if (!expr || expr.isEmpty()) return false;
     this._replaceExpression(name, EMPTY_EXPRESSION);

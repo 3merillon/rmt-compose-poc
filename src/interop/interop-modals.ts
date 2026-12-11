@@ -26,14 +26,17 @@ import {
   exportMidi2Ump,
   exportPortableRmtZip,
 } from './project-exchange.ts';
-import { connectWebMidi, getWebMidiTuningMode, setWebMidiTuningMode } from './web-midi.ts';
+import { connectWebMidi, getWebMidiTuningMode, panicWebMidi, setWebMidiTuningMode } from './web-midi.ts';
 import { planMidi, encodeMidi } from '../midi/midi-export.ts';
 import { auditionNotes, stopAudition } from '../library/audition.ts';
 import { saveLocalUserModule } from '../library/pins-store.ts';
-import { encodeScoreBinary } from '../wasm/core-bridge.ts';
 import { getPlayerBridge } from '../store/player-bridge.ts';
+import { bindModalStack } from '../ui/modal-stack.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
+
+const MAX_SCL_BYTES = 1 * 1024 * 1024;
+const MAX_MIDI_BYTES = 25 * 1024 * 1024;
 
 function triggerDownload(data: Uint8Array | string, filename: string, mime: string): void {
   let blob: Blob;
@@ -51,11 +54,12 @@ function triggerDownload(data: Uint8Array | string, filename: string, mime: stri
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
 }
 
-let importModal: HTMLDivElement | null = null;
-let exportModal: HTMLDivElement | null = null;
+let closeActiveImport: (() => void) | null = null;
+let closeActiveExport: (() => void) | null = null;
+let initialized = false;
 
 export function openMidiImportWizard(): void {
-  importModal?.remove();
+  closeActiveImport?.();
   let parsed: ParsedMidiFile | null = null;
   let result: MidiInterpretResult | null = null;
   let filename = '';
@@ -68,9 +72,18 @@ export function openMidiImportWizard(): void {
   const overlay = document.createElement('div');
   overlay.className = 'rmt-modal-backdrop open';
   document.body.appendChild(overlay);
-  importModal = overlay;
 
-  const close = () => { stopAudition(); overlay.remove(); importModal = null; };
+  let closed = false;
+  let unbindStack = () => {};
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    unbindStack();
+    stopAudition();
+    overlay.remove();
+    if (closeActiveImport === close) closeActiveImport = null;
+  };
+  closeActiveImport = close;
   const recompute = () => {
     if (!parsed) return;
     result = interpretMidiToRmt(parsed, {
@@ -87,7 +100,7 @@ export function openMidiImportWizard(): void {
       <section class="rmt-modal-card wide" role="dialog" aria-modal="true" aria-label="Import MIDI or Scala">
         <div class="rmt-modal-head">
           <h3>Smart MIDI &amp; Scala Importer</h3>
-          <button type="button" class="rmt-close-x" data-close>×</button>
+          <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
         </div>
         <div class="rmt-modal-body">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -150,11 +163,17 @@ export function openMidiImportWizard(): void {
     fileInput.addEventListener('change', async () => {
       const f = fileInput.files?.[0];
       if (!f) return;
-      filename = f.name;
       const bridge = getPlayerBridge();
       try {
         if (/\.scl$/i.test(f.name)) {
-          const scl = parseScalaScl(await f.text());
+          if (f.size > MAX_SCL_BYTES) {
+            bridge?.notify('Scala .scl file is too large (max 1 MB).', 'error', 4500);
+            return;
+          }
+          const text = await f.text();
+          if (!overlay.isConnected) return;
+          const scl = parseScalaScl(text);
+          filename = f.name;
           const baseHz = bridge?.getModule()?.baseNote.getVariable('frequency')?.valueOf() || 263;
           const score = scalaToRmtScore(scl, baseHz);
           await saveLocalUserModule({
@@ -165,12 +184,20 @@ export function openMidiImportWizard(): void {
             noteCount: score.notes.length,
             score,
           });
+          if (!overlay.isConnected) return;
           bridge?.notify(`Imported Scala scale "${scl.description}" (${scl.count} steps) into My Library!`, 'success', 4500);
           close();
           eventBus.emit('library:openBrowser', { tab: 'local' });
           return;
         }
-        parsed = parseMidiBytes(new Uint8Array(await f.arrayBuffer()));
+        if (f.size > MAX_MIDI_BYTES) {
+          bridge?.notify('MIDI file is too large (max 25 MB).', 'error', 4500);
+          return;
+        }
+        const buf = await f.arrayBuffer();
+        if (!overlay.isConnected) return;
+        parsed = parseMidiBytes(new Uint8Array(buf));
+        filename = f.name;
         recompute();
         render();
       } catch (e) {
@@ -208,45 +235,53 @@ export function openMidiImportWizard(): void {
     overlay.querySelector('[data-open-ws]')?.addEventListener('click', async () => {
       if (!result) return;
       const bridge = getPlayerBridge();
-      const existingCount = Object.keys(bridge?.getModule()?.notes ?? {}).filter((k) => k !== '0').length;
-      if (existingCount > 0 && !window.confirm(`Replace your current workspace (${existingCount} notes) with "${filename || 'MIDI Import'}"?`)) {
-        return;
+      try {
+        const inSandbox = bridge != null && bridge.getSandboxState() !== null;
+        const existingCount = Object.keys(bridge?.getModule()?.notes ?? {}).filter((k) => k !== '0').length;
+        if (
+          (inSandbox || existingCount > 0)
+          && !window.confirm(
+            inSandbox
+              ? `Exit sandbox preview and replace your workspace with "${filename || 'MIDI Import'}"?`
+              : `Replace your current workspace (${existingCount} notes) with "${filename || 'MIDI Import'}"?`,
+          )
+        ) {
+          return;
+        }
+        await bridge?.loadScoreObject(result.score, filename || 'MIDI Import');
+        close();
+      } catch (e) {
+        bridge?.notify(e instanceof Error ? e.message : 'Failed to open imported MIDI in workspace.', 'error');
       }
-      await bridge?.loadScoreObject(result.score, filename || 'MIDI Import');
-      close();
     });
     overlay.querySelector('[data-save-lib]')?.addEventListener('click', async () => {
       if (!result) return;
-      const name = filename.replace(/\.(mid|midi)$/i, '') || 'MIDI Import';
-      await saveLocalUserModule({
-        name,
-        kind: result.stats.noteCount > 24 ? 'piece' : 'module',
-        description: `${result.stats.noteCount} notes interpreted via ${pitchMode} (${result.stats.bpm} BPM).`,
-        tags: ['midi-import', pitchMode],
-        noteCount: result.score.notes.length,
-        score: result.score,
-      });
-      getPlayerBridge()?.notify(`Saved "${name}" to My Library`, 'success');
-      close();
+      const bridge = getPlayerBridge();
+      try {
+        const name = filename.replace(/\.(mid|midi)$/i, '') || 'MIDI Import';
+        await saveLocalUserModule({
+          name,
+          kind: result.stats.noteCount > 24 ? 'piece' : 'module',
+          description: `${result.stats.noteCount} notes interpreted via ${pitchMode} (${result.stats.bpm} BPM).`,
+          tags: ['midi-import', pitchMode],
+          noteCount: result.score.notes.length,
+          score: result.score,
+        });
+        bridge?.notify(`Saved "${name}" to My Library`, 'success');
+        close();
+      } catch (e) {
+        bridge?.notify(e instanceof Error ? e.message : 'Failed to save imported MIDI to My Library.', 'error');
+      }
     });
   };
 
   overlay.addEventListener('click', (e) => { if (e.target === overlay || (e.target as HTMLElement).closest('[data-close]')) close(); });
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key !== 'Escape' || !overlay.isConnected) return;
-    const modals = document.querySelectorAll<HTMLElement>('.rmt-modal-backdrop.open');
-    if (modals.length > 0 && modals[modals.length - 1] !== overlay) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    document.removeEventListener('keydown', onKey, true);
-    close();
-  };
-  document.addEventListener('keydown', onKey, true);
   render();
+  unbindStack = bindModalStack(overlay, close);
 }
 
 export function openExportBridgeModal(): void {
-  exportModal?.remove();
+  closeActiveExport?.();
   const bridge = getPlayerBridge();
   const mod = bridge?.getModule();
   if (!bridge || !mod) return;
@@ -257,7 +292,7 @@ export function openExportBridgeModal(): void {
     <section class="rmt-modal-card wide" role="dialog" aria-modal="true" aria-label="Export DAW, Tuning, and Bundles">
       <div class="rmt-modal-head">
         <h3>DAW, Microtonal Tuning &amp; Hardware Bridge</h3>
-        <button type="button" class="rmt-close-x" data-close>×</button>
+        <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
       </div>
       <div class="rmt-modal-body">
         <label class="rmt-field"><span>Export Title</span><input type="text" data-title value="rmt-composition" maxlength="64"></label>
@@ -272,13 +307,12 @@ export function openExportBridgeModal(): void {
           `).join('')}
         </div>
 
-        <strong>2. DAW Exchange, Notation, MIDI 2.0 &amp; Binary Archive</strong>
+        <strong>2. DAW Exchange, Notation, MIDI 2.0 &amp; Archive</strong>
         <div style="display:flex;flex-wrap:wrap;gap:6px">
           <button type="button" class="rmt-btn-sec" data-exp="dawproject">DAWproject (.dawproject)</button>
           <button type="button" class="rmt-btn-sec" data-exp="musicxml">MusicXML 4.0 (.musicxml)</button>
-          <button type="button" class="rmt-btn-sec" data-exp="ump">MIDI 2.0 UMP Pitch 7.9 (.ump)</button>
+          <button type="button" class="rmt-btn-sec" data-exp="ump">MIDI 2.0 Clip (.midi2)</button>
           <button type="button" class="rmt-btn-sec" data-exp="rmtzip">Portable Bundle (.rmt.zip)</button>
-          <button type="button" class="rmt-btn-sec" data-exp="rmtb">Rust Binary Cache (.rmtb)</button>
           <button type="button" class="rmt-btn-accent" data-exp="mixer">Audio WAV / Stems…</button>
         </div>
 
@@ -289,9 +323,10 @@ export function openExportBridgeModal(): void {
           <button type="button" class="rmt-btn-sec" data-exp="syx">MIDI Tuning Standard (.syx)</button>
         </div>
 
-        <strong>4. Live Web MIDI Keyboard / MPE Input</strong>
+        <strong>4. Live Web MIDI Keyboard Input</strong>
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
           <button type="button" class="rmt-btn-sec" data-webmidi>Connect MIDI Controller</button>
+          <button type="button" class="rmt-btn-sec" data-wm-panic>Panic (All Notes Off)</button>
           <select class="rmt-lib-select" data-wm-mode aria-label="Live MIDI tuning snap">
             <option value="ji-5" ${getWebMidiTuningMode() === 'ji-5' ? 'selected' : ''}>Live Auto-Tune: Pure 5-Limit JI</option>
             <option value="ji-7" ${getWebMidiTuningMode() === 'ji-7' ? 'selected' : ''}>Live Auto-Tune: 7-Limit Septimal</option>
@@ -306,20 +341,21 @@ export function openExportBridgeModal(): void {
     </section>
   `;
   document.body.appendChild(overlay);
-  exportModal = overlay;
-  const onDocKey = (e: KeyboardEvent) => {
-    if (e.key !== 'Escape' || !overlay.isConnected) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    close();
-  };
+  let closed = false;
+  let unbindStack = () => {};
   const close = () => {
-    document.removeEventListener('keydown', onDocKey, true);
+    if (closed) return;
+    closed = true;
+    unbindStack();
     overlay.remove();
-    exportModal = null;
+    if (closeActiveExport === close) closeActiveExport = null;
   };
-  document.addEventListener('keydown', onDocKey, true);
-  const slug = () => (overlay.querySelector<HTMLInputElement>('[data-title]')?.value.trim() || 'rmt-composition').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase();
+  closeActiveExport = close;
+  unbindStack = bindModalStack(overlay, close);
+  const slug = () => (overlay.querySelector<HTMLInputElement>('[data-title]')?.value.trim() || 'rmt-composition')
+    .replace(/[^a-z0-9_-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase() || 'rmt-composition';
   const title = () => overlay.querySelector<HTMLInputElement>('[data-title]')?.value.trim() || 'RMT Composition';
 
   overlay.addEventListener('click', (e) => { if (e.target === overlay || (e.target as HTMLElement).closest('[data-close]')) close(); });
@@ -338,36 +374,40 @@ export function openExportBridgeModal(): void {
   overlay.querySelectorAll<HTMLButtonElement>('[data-exp]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const kind = btn.dataset.exp;
-      if (kind === 'mixer') { close(); eventBus.emit('mixer:toggle', { open: true }); return; }
-      if (kind === 'dawproject') {
-        triggerDownload(exportDawProjectZip(mod, title()), `${slug()}.dawproject`, 'application/zip');
-      } else if (kind === 'musicxml') {
-        triggerDownload(exportMusicXml(mod, title()), `${slug()}.musicxml`, 'application/vnd.recordare.musicxml+xml');
-      } else if (kind === 'ump') {
-        triggerDownload(exportMidi2Ump(mod), `${slug()}.ump`, 'application/octet-stream');
-      } else if (kind === 'scl') {
-        const { scl, kbm, stepCount } = exportScalaScl(mod, title());
-        triggerDownload(scl, `${slug()}.scl`, 'text/plain;charset=utf-8');
-        triggerDownload(kbm, `${slug()}.kbm`, 'text/plain;charset=utf-8');
-        bridge.notify(`Exported ${stepCount}-note Scala .scl and .kbm`, 'success');
-        return;
-      } else if (kind === 'tun') {
-        triggerDownload(exportAnaMarkTun(mod, title()), `${slug()}.tun`, 'text/plain;charset=utf-8');
-      } else if (kind === 'syx') {
-        triggerDownload(exportMtsSysex(mod, title()), `${slug()}.syx`, 'application/octet-stream');
-      } else if (kind === 'rmtb') {
-        const encoded = await encodeScoreBinary(JSON.stringify(mod.createModuleJSON()));
-        triggerDownload(encoded.bytes, `${slug()}.${encoded.format}`, 'application/octet-stream');
-      } else if (kind === 'rmtzip') {
-        const encoded = await encodeScoreBinary(JSON.stringify(mod.createModuleJSON())).catch(() => null);
-        triggerDownload(exportPortableRmtZip(mod, title(), encoded?.format === 'rmtb' ? encoded.bytes : null), `${slug()}.rmt.zip`, 'application/zip');
+      try {
+        if (kind === 'mixer') { close(); eventBus.emit('mixer:toggle', { open: true }); return; }
+        if (kind === 'dawproject') {
+          triggerDownload(exportDawProjectZip(mod, title()), `${slug()}.dawproject`, 'application/zip');
+        } else if (kind === 'musicxml') {
+          triggerDownload(exportMusicXml(mod, title()), `${slug()}.musicxml`, 'application/vnd.recordare.musicxml+xml');
+        } else if (kind === 'ump') {
+          triggerDownload(exportMidi2Ump(mod), `${slug()}.midi2`, 'application/octet-stream');
+        } else if (kind === 'scl') {
+          const { scl, kbm, stepCount } = exportScalaScl(mod, title());
+          triggerDownload(scl, `${slug()}.scl`, 'text/plain;charset=utf-8');
+          triggerDownload(kbm, `${slug()}.kbm`, 'text/plain;charset=utf-8');
+          bridge.notify(`Exported ${stepCount}-note Scala .scl and .kbm`, 'success');
+          return;
+        } else if (kind === 'tun') {
+          triggerDownload(exportAnaMarkTun(mod, title()), `${slug()}.tun`, 'text/plain;charset=utf-8');
+        } else if (kind === 'syx') {
+          triggerDownload(exportMtsSysex(mod, title()), `${slug()}.syx`, 'application/octet-stream');
+        } else if (kind === 'rmtzip') {
+          triggerDownload(exportPortableRmtZip(mod, title()), `${slug()}.rmt.zip`, 'application/zip');
+        }
+        bridge.notify(`Exported ${kind}`, 'success');
+      } catch (e) {
+        bridge.notify(e instanceof Error ? e.message : `Export (${kind ?? 'unknown'}) failed.`, 'error');
       }
-      bridge.notify(`Exported ${kind}`, 'success');
     });
   });
 
   overlay.querySelector('[data-wm-mode]')?.addEventListener('change', (e) => {
     setWebMidiTuningMode((e.target as HTMLSelectElement).value as '12-tet' | 'ji-5' | 'ji-7');
+  });
+  overlay.querySelector('[data-wm-panic]')?.addEventListener('click', () => {
+    panicWebMidi();
+    bridge.notify('Stopped all active live MIDI notes.', 'info', 2000);
   });
   overlay.querySelector('[data-webmidi]')?.addEventListener('click', async () => {
     const st = overlay.querySelector<HTMLElement>('[data-wm-status]')!;
@@ -381,6 +421,8 @@ export function openExportBridgeModal(): void {
 }
 
 export function initInteropModals(): void {
+  if (initialized) return;
+  initialized = true;
   eventBus.on('midi:openImportWizard', openMidiImportWizard);
   document.getElementById('openExportBridgeBtn')?.addEventListener('click', () => {
     const gw = document.getElementById('general-widget');

@@ -3,6 +3,7 @@
   "name": "rmt-compose-hub",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-10",
+  "workers_dev": false,
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,
@@ -19,7 +20,15 @@
   "routes": [
     { "pattern": "hub.rmt.world", "custom_domain": true }
   ],
+  "triggers": {
+    "crons": ["0 */2 * * *"]
+  },
   "vars": {
+    "PUBLIC_HUB_ENABLED": "false",
+    "TRUST_AUTO_PROMOTE": "false",
+    "MAX_PENDING_PER_USER": "5",
+    "MAX_PENDING_GLOBAL": "200",
+    "D1_TOTAL_BLOB_MAX_BYTES": "400000000",
     "ALLOWED_ORIGIN": "https://rmt.world,https://www.rmt.world",
     "PUBLIC_APP_URL": "https://rmt.world",
     "TURNSTILE_HOSTNAMES": "rmt.world,www.rmt.world",

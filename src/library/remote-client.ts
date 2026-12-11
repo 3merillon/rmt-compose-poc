@@ -11,7 +11,9 @@ import { Module } from '../module.ts';
 import { EXPRESSION_VARS, isMeasureNote } from '../note.ts';
 import { isInputScore, isRecord, type InputScore, type ModuleAnchors, type ScoreMixState, type ScoreNote } from '../model-types.ts';
 import { validateExpressionSyntax } from '../utils/safe-expression-validator.ts';
-import { compiler, decompiler } from '../expression-compiler.ts';
+import { isForbiddenObjectKey, sanitizeMixState, SAFE_INSTRUMENT_RE } from '../audio/mix-sanitize.ts';
+import { compiler } from '../expression-compiler.ts';
+import { decompileToDSL } from '../dsl/index.ts';
 import { DSLLexer } from '../dsl/lexer.ts';
 import { parse as parseDsl } from '../dsl/parser.ts';
 import { NodeType, type AstNode } from '../dsl/ast.ts';
@@ -24,8 +26,12 @@ export const HUB_EVAL_TIMEOUT_MS = 1_500;
 export function evaluateScoreInWorker(
   req: SandboxEvalRequest,
   timeoutMs = HUB_EVAL_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<SandboxEvalResponse> | null {
   if (typeof Worker === 'undefined') return null;
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, error: 'Evaluation cancelled.' });
+  }
   return new Promise((resolve) => {
     let settled = false;
     let worker: Worker;
@@ -35,17 +41,21 @@ export function evaluateScoreInWorker(
       resolve({ ok: false, error: 'Could not start isolated score verifier worker.' });
       return;
     }
+    const onAbort = () => finish({ ok: false, error: 'Evaluation cancelled.' });
     const finish = (res: SandboxEvalResponse) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       try { worker.terminate(); } catch {}
       resolve(res);
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       finish({ ok: false, error: `Score evaluation timed out (exceeded ${(timeoutMs / 1000).toFixed(1)} s safety limit).` });
     }, timeoutMs);
     worker.onmessage = (ev: MessageEvent<SandboxEvalResponse>) => finish(ev.data);
+    worker.onmessageerror = () => finish({ ok: false, error: 'Score verifier worker returned an unreadable message.' });
     worker.onerror = (ev) => finish({ ok: false, error: ev.message || 'Score verifier worker crashed.' });
     try {
       worker.postMessage(req);
@@ -65,6 +75,8 @@ const HUB_MAX_SMOOTH_EXP = 256;
 const HUB_MAX_SMOOTH_EXP_DEN_BITS = 64;
 const HUB_MAX_AST_DEPTH = 48;
 const HUB_MAX_EXPR_NODES = 1_200;
+const HUB_MAX_TOTAL_NODES = 1_500_000;
+const HUB_MAX_STATS_WARNINGS = 20;
 
 function isLiteralRationalDslAst(n: AstNode): boolean {
   if (n.type === NodeType.NumberLiteral || n.type === NodeType.FractionLiteral) return true;
@@ -77,10 +89,7 @@ function isLiteralRationalDslAst(n: AstNode): boolean {
   }
   return false;
 }
-const FORBIDDEN_MIX_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SAFE_RULE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
-const SAFE_PRESET_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
-const ALLOWED_IR_PRESETS = new Set(['chamber', 'studio', 'recital', 'hall', 'cathedral', 'plate', 'algorithmic']);
 
 function bigAbs(n: bigint): bigint { return n < 0n ? -n : n; }
 function bigGcd(a: bigint, b: bigint): bigint {
@@ -103,7 +112,7 @@ interface BudgetVal {
   radDepth: number;
   approx: boolean;
 }
-interface BudgetEvalState { exprNodes: number; radOps: number }
+interface BudgetEvalState { exprNodes: number; totalNodes: number; radOps: number; cancelOps: number }
 function checkBudgetCost(bits: number): void {
   if (!Number.isFinite(bits) || bits > HUB_MAX_EXACT_BITS) {
     throw new Error(`Expression exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
@@ -162,7 +171,9 @@ function collectAstRefs(node: AstNode, out: number[]): void {
 }
 function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, state: BudgetEvalState, depth = 0): BudgetVal {
   if (depth > HUB_MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
-  if (++state.exprNodes > HUB_MAX_EXPR_NODES) throw new Error('Expression exceeds complexity budget.');
+  if (++state.exprNodes > HUB_MAX_EXPR_NODES || ++state.totalNodes > HUB_MAX_TOTAL_NODES) {
+    throw new Error('Expression exceeds complexity budget.');
+  }
   switch (node.type) {
     case NodeType.NumberLiteral:
       return budgetFromRat(node.value, makeBudgetRat(node.numerator, node.denominator));
@@ -197,6 +208,13 @@ function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, sta
             ? l.rat.n * r.rat.d + r.rat.n * l.rat.d
             : l.rat.n * r.rat.d - r.rat.n * l.rat.d;
           return budgetFromRat(outVal, makeBudgetRat(num, l.rat.d * r.rat.d));
+        }
+        const mag = Math.abs(l.val) + Math.abs(r.val);
+        if (mag > 0 && Math.abs(outVal) < 1e-6 * mag) {
+          state.cancelOps += l.terms + r.terms;
+          if (state.cancelOps > 24) {
+            throw new Error('Expression contains excessive near-cancelling radical sums.');
+          }
         }
         const terms = l.terms + r.terms;
         if (terms > HUB_MAX_EXACT_TERMS) throw new Error(`Symbolic sum exceeds safe term limit (${HUB_MAX_EXACT_TERMS}).`);
@@ -278,7 +296,7 @@ function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, sta
       const ceilExp = Number(ceilExpBig);
       const isUnitSmooth = l.smooth !== null && l.smooth.cBits === 0;
       if (den > 1n) {
-        if (!isUnitSmooth || den > 1200n) {
+        if (!isUnitSmooth || den > 1200n || absN > 1_200n) {
           if (++state.radOps > HUB_MAX_RAD_OPS) {
             throw new Error(`Too many radical root operations in score (max ${HUB_MAX_RAD_OPS}).`);
           }
@@ -340,7 +358,11 @@ export function checkScoreExactBudget(score: InputScore): { ok: true } | { ok: f
     };
     EXPRESSION_VARS.forEach((k, vi) => addExpr(0, vi, score.baseNote[k]));
     if (typeof score.baseNote.repeat === 'string' && score.baseNote.repeat.trim()) {
-      repeatAst = parseDsl(new DSLLexer(score.baseNote.repeat.trim()).tokenize());
+      const repeatStr = score.baseNote.repeat.trim();
+      if (repeatStr.length > HUB_MAX_EXPR_LEN) {
+        throw new Error(`Expression exceeds ${HUB_MAX_EXPR_LEN} characters.`);
+      }
+      repeatAst = parseDsl(new DSLLexer(repeatStr).tokenize());
     }
     for (const raw of score.notes) {
       if (!isRecord(raw)) continue;
@@ -384,7 +406,7 @@ export function checkScoreExactBudget(score: InputScore): { ok: true } | { ok: f
       if (v === 1 || v === 3) return budgetFromRat(1, { n: 1n, d: 1n });
       return budgetFromRat(0, { n: 0n, d: 1n });
     };
-    const evalState: BudgetEvalState = { exprNodes: 0, radOps: 0 };
+    const evalState: BudgetEvalState = { exprNodes: 0, totalNodes: 0, radOps: 0, cancelOps: 0 };
     for (const key of order) {
       evalState.exprNodes = 0;
       const res = evalBudgetAst(nodes.get(key)!.ast, (dep) => values.get(dep) ?? def(dep), evalState);
@@ -497,13 +519,17 @@ export interface SafetyCheckResult {
   stats?: HubModuleStats;
 }
 
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 
 /** Strip bidirectional override and ASCII control characters from plain text. */
 export function sanitizePlainText(input: unknown, maxLen: number): string {
   if (typeof input !== 'string') return '';
   return input.normalize('NFC').replace(BIDI_CONTROL_RE, '').trim().slice(0, maxLen);
+}
+
+function sanitizeSingleLineText(input: unknown, maxLen: number): string {
+  if (typeof input !== 'string') return '';
+  return sanitizePlainText(input.replace(/[\r\n\u2028\u2029]+/g, ' '), maxLen);
 }
 
 /** Check parsed JSON tree depth and forbid prototype-pollution keys anywhere. */
@@ -545,7 +571,7 @@ export function inspectJsonSafety(rawText: string, maxBytes = HUB_MAX_BYTES, max
           for (const item of cur) stack.push(item);
         } else {
           for (const key of Object.keys(cur)) {
-            if (FORBIDDEN_KEYS.has(key)) {
+            if (isForbiddenObjectKey(key)) {
               return { ok: false, error: `Rejected forbidden key "${key}".`, byteLength };
             }
             stack.push((cur as Record<string, unknown>)[key]);
@@ -608,11 +634,6 @@ function normalizeSafeRgba(raw: unknown): string | undefined {
   return undefined;
 }
 
-function clampMixFinite(raw: unknown, lo: number, hi: number): number | undefined {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
-  return Math.round(Math.max(lo, Math.min(hi, raw)) * 10_000) / 10_000;
-}
-
 function sanitizeClientAnchors(raw: unknown): ModuleAnchors | undefined {
   if (!isRecord(raw)) return undefined;
   const out: ModuleAnchors = {};
@@ -625,57 +646,9 @@ function sanitizeClientAnchors(raw: unknown): ModuleAnchors | undefined {
 }
 
 function sanitizeClientMix(raw: unknown): ScoreMixState | undefined {
-  if (!isRecord(raw)) return undefined;
-  const out: ScoreMixState = {};
-  if (typeof raw.preset === 'string' && SAFE_PRESET_RE.test(raw.preset.trim())) out.preset = raw.preset.trim();
-  if (typeof raw.irPreset === 'string' && ALLOWED_IR_PRESETS.has(raw.irPreset)) {
-    out.irPreset = raw.irPreset as ScoreMixState['irPreset'];
-  }
-  const rev = clampMixFinite(raw.reverbWet, 0, 1); if (rev !== undefined) out.reverbWet = rev;
-  const dt = clampMixFinite(raw.delayTimeSec, 0.01, 2.0); if (dt !== undefined) out.delayTimeSec = dt;
-  const df = clampMixFinite(raw.delayFeedback, 0, 0.92); if (df !== undefined) out.delayFeedback = df;
-  const dw = clampMixFinite(raw.delayWet, 0, 1); if (dw !== undefined) out.delayWet = dw;
-  const tilt = clampMixFinite(raw.masterTiltDb, -6, 6); if (tilt !== undefined) out.masterTiltDb = tilt;
-  const glue = clampMixFinite(raw.masterGlue, 0, 1); if (glue !== undefined) out.masterGlue = glue;
-  const ceil = clampMixFinite(raw.masterCeilingDb, -6, -0.1); if (ceil !== undefined) out.masterCeilingDb = ceil;
-  if (isRecord(raw.channels)) {
-    const chans: NonNullable<ScoreMixState['channels']> = {};
-    let count = 0;
-    for (const [k, v] of Object.entries(raw.channels)) {
-      if (count >= 32) break;
-      const key = k.trim().toLowerCase();
-      if (!key || FORBIDDEN_MIX_KEYS.has(key) || !SAFE_INSTRUMENT_RE.test(key) || !isRecord(v)) continue;
-      const co: Record<string, unknown> = {};
-      const gain = clampMixFinite(v.gain, 0, 2); if (gain !== undefined) co.gain = gain;
-      if (typeof v.mute === 'boolean') co.mute = v.mute;
-      if (typeof v.solo === 'boolean') co.solo = v.solo;
-      const pan = clampMixFinite(v.pan, -1, 1); if (pan !== undefined) co.pan = pan;
-      const width = clampMixFinite(v.width, 0, 2); if (width !== undefined) co.width = width;
-      const eqL = clampMixFinite(v.eqLowDb, -12, 12); if (eqL !== undefined) co.eqLowDb = eqL;
-      const eqLM = clampMixFinite(v.eqLowMidDb, -12, 12); if (eqLM !== undefined) co.eqLowMidDb = eqLM;
-      const eqHM = clampMixFinite(v.eqHighMidDb, -12, 12); if (eqHM !== undefined) co.eqHighMidDb = eqHM;
-      const eqH = clampMixFinite(v.eqHighDb, -12, 12); if (eqH !== undefined) co.eqHighDb = eqH;
-      const comp = clampMixFinite(v.compAmount, 0, 1); if (comp !== undefined) co.compAmount = comp;
-      const rs = clampMixFinite(v.reverbSend, 0, 1); if (rs !== undefined) co.reverbSend = rs;
-      const ds = clampMixFinite(v.delaySend, 0, 1); if (ds !== undefined) co.delaySend = ds;
-      if (v.purityMode === 'pure' || v.purityMode === 'expressive') co.purityMode = v.purityMode;
-      const hc = clampMixFinite(v.humanizeCents, 0, 15); if (hc !== undefined) co.humanizeCents = hc;
-      const hm = clampMixFinite(v.humanizeMs, 0, 25); if (hm !== undefined) co.humanizeMs = hm;
-      const vd = clampMixFinite(v.vibratoDepthCents, 0, 100); if (vd !== undefined) co.vibratoDepthCents = vd;
-      const vr = clampMixFinite(v.vibratoRateHz, 0.1, 20); if (vr !== undefined) co.vibratoRateHz = vr;
-      if (v.engine === 'auto' || v.engine === 'worklet' || v.engine === 'webaudio') co.engine = v.engine;
-      if (typeof v.synthPreset === 'string' && SAFE_PRESET_RE.test(v.synthPreset.trim())) co.synthPreset = v.synthPreset.trim();
-      if (Object.keys(co).length > 0) {
-        chans[key] = co;
-        count++;
-      }
-    }
-    if (count > 0) out.channels = chans;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
+  return sanitizeMixState(raw);
 }
 
-const SAFE_INSTRUMENT_RE = /^[a-z0-9][a-z0-9 _-]{0,47}$/i;
 const SAFE_TIMESIG_RE = /^([1-9]\d?)\/(1|2|4|8|16|32)$/;
 
 /**
@@ -721,7 +694,7 @@ export async function runModuleSafetyPreflight(
     if (!canonicalize) return str;
     try {
       const bin = compiler.compile(str);
-      return decompiler.decompile(bin);
+      return decompileToDSL(bin);
     } catch (e) {
       errors.push(`${label}: bytecode round-trip failed (${e instanceof Error ? e.message : String(e)}).`);
       return undefined;
@@ -733,8 +706,13 @@ export async function runModuleSafetyPreflight(
     const c = checkExpr(data.baseNote[key], `baseNote.${key}`);
     if (c !== undefined) cleanBase[key] = c;
   }
-  if (typeof data.baseNote.instrument === 'string' && SAFE_INSTRUMENT_RE.test(data.baseNote.instrument.trim())) {
-    cleanBase.instrument = data.baseNote.instrument.trim().toLowerCase();
+  if (typeof data.baseNote.instrument === 'string') {
+    const inst = data.baseNote.instrument.trim().toLowerCase();
+    if (isForbiddenObjectKey(inst)) {
+      errors.push('baseNote.instrument: forbidden instrument name.');
+    } else if (SAFE_INSTRUMENT_RE.test(inst)) {
+      cleanBase.instrument = inst;
+    }
   }
   const baseColor = normalizeSafeRgba(data.baseNote.color);
   if (baseColor) cleanBase.color = baseColor;
@@ -767,8 +745,13 @@ export async function runModuleSafetyPreflight(
     }
     const col = normalizeSafeRgba(raw.color);
     if (col) out.color = col;
-    if (typeof raw.instrument === 'string' && SAFE_INSTRUMENT_RE.test(raw.instrument.trim())) {
-      out.instrument = raw.instrument.trim().toLowerCase();
+    if (typeof raw.instrument === 'string') {
+      const inst = raw.instrument.trim().toLowerCase();
+      if (isForbiddenObjectKey(inst)) {
+        errors.push(`[${id}].instrument: forbidden instrument name.`);
+      } else if (SAFE_INSTRUMENT_RE.test(inst)) {
+        out.instrument = inst;
+      }
     }
     if (raw.measure === true) out.measure = true;
     if (typeof raw.timeSignature === 'string' && SAFE_TIMESIG_RE.test(raw.timeSignature.trim())) {
@@ -854,6 +837,7 @@ export async function runModuleSafetyPreflight(
       return { ok: false, errors: ['Dependency cycle detected — cyclic modules cannot be uploaded.'], warnings, byteLength: inspected.byteLength };
     }
 
+    let suppressedWarnings = 0;
     for (const key of Object.keys(mod.notes)) {
       const id = Number(key);
       if (id === 0) continue;
@@ -869,14 +853,26 @@ export async function runModuleSafetyPreflight(
         continue;
       }
       if (f <= 0 || d <= 0) {
-        warnings.push(`Note [${id}] has non-positive pitch or duration and will be silent.`);
+        if (warnings.length < HUB_MAX_STATS_WARNINGS) {
+          warnings.push(`Note [${id}] has non-positive pitch or duration and will be silent.`);
+        } else {
+          suppressedWarnings++;
+        }
         continue;
       }
       soundingCount++;
       if (minHz === null || f < minHz) minHz = f;
       if (maxHz === null || f > maxHz) maxHz = f;
-      maxEnd = Math.max(maxEnd, s + d);
-      events.push({ t: s, delta: 1 }, { t: s + d, delta: -1 });
+      const end = s + d;
+      if (Number.isFinite(end)) {
+        maxEnd = Math.max(maxEnd, end);
+        events.push({ t: s, delta: 1 }, { t: end, delta: -1 });
+      } else {
+        events.push({ t: s, delta: 1 });
+      }
+    }
+    if (suppressedWarnings > 0) {
+      warnings.push(`…and ${suppressedWarnings} more warnings.`);
     }
   }
   if (errors.length > 0) {
@@ -893,6 +889,11 @@ export async function runModuleSafetyPreflight(
   if (heavyWarning) {
     warnings.push(`Heavy score (${cleanNotes.length} notes, peak ${maxPolyphony} simultaneous voices) — viewers will see a performance badge.`);
   }
+  const safeRound = (v: number, scale: number): number => {
+    if (!Number.isFinite(v)) return 0;
+    const scaled = v * scale;
+    return Number.isFinite(scaled) ? Math.round(scaled) / scale : v;
+  };
   const canonicalJson = JSON.stringify(canonicalScore);
   return {
     ok: true,
@@ -905,9 +906,9 @@ export async function runModuleSafetyPreflight(
       noteCount: cleanNotes.length,
       soundingCount,
       maxPolyphony,
-      durationSec: Math.round(maxEnd * 1000) / 1000,
-      minHz: minHz != null ? Math.round(minHz * 100) / 100 : null,
-      maxHz: maxHz != null ? Math.round(maxHz * 100) / 100 : null,
+      durationSec: safeRound(maxEnd, 1000),
+      minHz: minHz != null && Number.isFinite(minHz) ? safeRound(minHz, 100) : null,
+      maxHz: maxHz != null && Number.isFinite(maxHz) ? safeRound(maxHz, 100) : null,
       heavyWarning,
     },
   };
@@ -916,43 +917,215 @@ export async function runModuleSafetyPreflight(
 // ---- Remote Hub HTTP Client ----
 
 const HUB_URL_STORAGE = 'rmt:v3:hubApiUrl';
+const MAX_HUB_RESPONSE_BYTES = Math.floor(2.6 * 1024 * 1024);
+const HUB_FETCH_TIMEOUT_MS = 15_000;
+const HUB_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/i;
+const HUB_ID_RE = /^[a-z0-9_-]{1,128}$/i;
+
+function isDevMode(): boolean {
+  return (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV === true;
+}
+
+export function normalizeHubUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const isHttps = parsed.protocol === 'https:';
+  const isLocalHttp = parsed.protocol === 'http:'
+    && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]');
+  if (!isHttps && !isLocalHttp) return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function hasCustomHubApiOverride(): boolean {
+  if (!isDevMode()) return false;
+  try {
+    const override = normalizeHubUrl(localStorage.getItem(HUB_URL_STORAGE));
+    if (!override) return false;
+    const envUrl = normalizeHubUrl((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_HUB_API_URL);
+    return override !== envUrl;
+  } catch {
+    return false;
+  }
+}
 
 export function getHubApiBaseUrl(): string | null {
-  try {
-    const override = localStorage.getItem(HUB_URL_STORAGE);
-    if (override && /^https?:\/\//i.test(override.trim())) return override.trim().replace(/\/+$/, '');
-  } catch {}
+  if (isDevMode()) {
+    try {
+      const override = normalizeHubUrl(localStorage.getItem(HUB_URL_STORAGE));
+      if (override) return override;
+    } catch {}
+  }
   const envUrl = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_HUB_API_URL;
-  if (envUrl && /^https?:\/\//i.test(envUrl.trim())) return envUrl.trim().replace(/\/+$/, '');
-  return null;
+  return normalizeHubUrl(envUrl);
 }
 
 export function setHubApiBaseUrl(url: string | null): void {
   try {
-    if (!url || !url.trim()) localStorage.removeItem(HUB_URL_STORAGE);
-    else if (/^https?:\/\//i.test(url.trim())) localStorage.setItem(HUB_URL_STORAGE, url.trim().replace(/\/+$/, ''));
+    if (!url || !url.trim()) {
+      localStorage.removeItem(HUB_URL_STORAGE);
+      return;
+    }
+    if (!isDevMode()) return;
+    const normalized = normalizeHubUrl(url);
+    if (normalized) localStorage.setItem(HUB_URL_STORAGE, normalized);
   } catch {}
 }
 
-async function hubFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+function assertSlug(s: string): string {
+  if (typeof s !== 'string' || !HUB_SLUG_RE.test(s)) throw new Error('Invalid module slug.');
+  return s;
+}
+
+function assertVersion(v: number): number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1 || v > 1e9) throw new Error('Invalid module version.');
+  return v;
+}
+
+function assertId(id: string): string {
+  if (typeof id !== 'string' || !HUB_ID_RE.test(id)) throw new Error('Invalid identifier.');
+  return id;
+}
+
+function normalizeModuleSummary(item: HubModuleSummary): HubModuleSummary {
+  return {
+    ...item,
+    title: sanitizeSingleLineText(item.title, 120),
+    description: sanitizePlainText(item.description, 1000),
+    authorHandle: sanitizeSingleLineText(item.authorHandle, 64),
+    license: sanitizeSingleLineText(item.license, 32) as HubLicense,
+    tags: Array.isArray(item.tags)
+      ? item.tags.map((t) => sanitizeSingleLineText(t, 40)).filter(Boolean).slice(0, 20)
+      : [],
+  };
+}
+
+function normalizeModPendingItem(item: ModQueuePendingItem): ModQueuePendingItem {
+  return {
+    ...item,
+    title: sanitizeSingleLineText(item.title, 120),
+    description: sanitizePlainText(item.description, 1000),
+    author_handle: sanitizeSingleLineText(item.author_handle, 64),
+    license: sanitizeSingleLineText(item.license, 32) as HubLicense,
+  };
+}
+
+function normalizeModReportItem(item: ModQueueReportItem): ModQueueReportItem {
+  return {
+    ...item,
+    reason: sanitizeSingleLineText(item.reason, 80),
+    details: sanitizePlainText(item.details, 1000),
+    reporter_handle: sanitizeSingleLineText(item.reporter_handle, 64),
+    module_title: sanitizeSingleLineText(item.module_title, 120),
+  };
+}
+
+async function readBoundedResponseUtf8(resp: Response, maxBytes: number): Promise<string> {
+  const lenHeader = resp.headers.get('content-length');
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try { await resp.body?.cancel(); } catch {}
+      throw new Error(`Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`);
+    }
+  }
+  if (!resp.body) {
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`);
+    }
+    return new TextDecoder().decode(buf);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let out = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw new Error(`Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`);
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+    }
+    out += decoder.decode();
+    return out;
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+}
+
+async function hubFetch<T>(path: string, init: RequestInit = {}, callerSignal?: AbortSignal): Promise<T> {
   const base = getHubApiBaseUrl();
   if (!base) throw new Error('Community Hub endpoint is not configured yet.');
-  const resp = await fetch(`${base}${path}`, {
-    ...init,
-    credentials: 'include',
-    headers: {
-      Accept: 'application/json',
-      ...(init.headers || {}),
-    },
-  });
-  const text = await resp.text();
-  let json: unknown = null;
-  try { json = text ? JSON.parse(text) : null; } catch {}
-  if (!resp.ok) {
-    const msg = isRecord(json) && typeof json.error === 'string' ? json.error : `Hub request failed (${resp.status})`;
-    throw new Error(msg);
+  const extSignal = callerSignal ?? init.signal ?? undefined;
+  const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(HUB_FETCH_TIMEOUT_MS)
+    : undefined;
+  let signal: AbortSignal | undefined = extSignal ?? timeoutSignal;
+  let fallbackCtrl: AbortController | null = null;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let onExtAbort: (() => void) | null = null;
+
+  if (extSignal && timeoutSignal && typeof AbortSignal.any === 'function') {
+    signal = AbortSignal.any([extSignal, timeoutSignal]);
+  } else if (!timeoutSignal || (extSignal && timeoutSignal)) {
+    fallbackCtrl = new AbortController();
+    if (extSignal) {
+      onExtAbort = () => fallbackCtrl!.abort(extSignal.reason);
+      if (extSignal.aborted) fallbackCtrl.abort(extSignal.reason);
+      else extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+    fallbackTimer = setTimeout(() => fallbackCtrl!.abort(new Error('Hub request timed out.')), HUB_FETCH_TIMEOUT_MS);
+    signal = fallbackCtrl.signal;
   }
-  return json as T;
+
+  try {
+    const resp = await fetch(`${base}${path}`, {
+      ...init,
+      signal,
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        ...(init.headers || {}),
+      },
+    });
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (resp.ok && !/\bapplication\/(?:[a-z0-9.+-]+\+)?json\b/.test(contentType)) {
+      try { await resp.body?.cancel(); } catch {}
+      throw new Error(`Unexpected hub response type (${sanitizeSingleLineText(contentType || 'missing', 64)}); expected application/json.`);
+    }
+    const text = await readBoundedResponseUtf8(resp, MAX_HUB_RESPONSE_BYTES);
+    let json: unknown = null;
+    if (text.trim()) {
+      const inspected = inspectJsonSafety(text, MAX_HUB_RESPONSE_BYTES, 20);
+      if (inspected.ok) {
+        json = inspected.value;
+      } else if (resp.ok) {
+        throw new Error(`Rejected invalid hub JSON response: ${inspected.error}`);
+      }
+    }
+    if (!resp.ok) {
+      const rawErr = isRecord(json) && typeof json.error === 'string' ? sanitizeSingleLineText(json.error, 300) : '';
+      throw new Error(rawErr || `Hub request failed (${resp.status})`);
+    }
+    return json as T;
+  } finally {
+    if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+    if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
+  }
 }
 
 export const remoteLibraryClient = {
@@ -965,13 +1138,13 @@ export const remoteLibraryClient = {
       : '';
     return `${base}/auth/${provider}${ret}`;
   },
-  getHealth: () => hubFetch<HubHealth>('/health'),
-  getMe: () => hubFetch<{ user: HubUser | null }>('/auth/me'),
+  getHealth: (signal?: AbortSignal) => hubFetch<HubHealth>('/health', {}, signal),
+  getMe: (signal?: AbortSignal) => hubFetch<{ user: HubUser | null }>('/auth/me', {}, signal),
   logout: (csrfToken: string) => hubFetch<{ ok: boolean }>('/auth/logout', {
     method: 'POST',
     headers: { 'X-CSRF-Token': csrfToken },
   }),
-  listModules: (query: { q?: string; kind?: string; sort?: string; limit?: number; offset?: number } = {}) => {
+  listModules: async (query: { q?: string; kind?: string; sort?: string; limit?: number; offset?: number } = {}, signal?: AbortSignal) => {
     const sp = new URLSearchParams();
     if (query.q) sp.set('q', query.q);
     if (query.kind && query.kind !== 'all') sp.set('kind', query.kind);
@@ -979,15 +1152,24 @@ export const remoteLibraryClient = {
     if (query.limit) sp.set('limit', String(query.limit));
     if (query.offset) sp.set('offset', String(query.offset));
     const qs = sp.toString();
-    return hubFetch<{ items: HubModuleSummary[]; total: number }>(`/modules${qs ? '?' + qs : ''}`);
+    const res = await hubFetch<{ items: HubModuleSummary[]; total: number }>(`/modules${qs ? '?' + qs : ''}`, {}, signal);
+    const items = isRecord(res) && Array.isArray(res.items)
+      ? res.items.filter((it): it is HubModuleSummary => isRecord(it)).map(normalizeModuleSummary)
+      : [];
+    const total = isRecord(res) && typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : items.length;
+    return { items, total };
   },
-  getModuleVersion: async (slug: string, version?: number) => {
-    const vPath = version != null ? `/v/${version}` : '/latest';
-    const meta = await hubFetch<{ module: HubModuleSummary; score: InputScore }>(`/modules/${encodeURIComponent(slug)}${vPath}`);
+  getModuleVersion: async (slug: string, version?: number, signal?: AbortSignal) => {
+    const safeSlug = assertSlug(slug);
+    const vPath = version != null ? `/v/${assertVersion(version)}` : '/latest';
+    const meta = await hubFetch<{ module: HubModuleSummary; score: InputScore }>(`/modules/${encodeURIComponent(safeSlug)}${vPath}`, {}, signal);
+    if (!isRecord(meta) || !isRecord(meta.module)) {
+      throw new Error('Invalid community module response metadata.');
+    }
     // Client-side defense in depth: re-verify even signed hub payloads and return the canonical sanitized score.
     const check = await runModuleSafetyPreflight(meta.score, { canonicalizeExpressions: false });
     if (!check.ok || !check.canonicalScore) throw new Error(`Blocked unsafe community module: ${check.errors[0] ?? 'Validation failed.'}`);
-    return { module: meta.module, score: check.canonicalScore };
+    return { module: normalizeModuleSummary(meta.module as HubModuleSummary), score: check.canonicalScore };
   },
   publishModule: (payload: {
     title: string;
@@ -1004,22 +1186,31 @@ export const remoteLibraryClient = {
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
     body: JSON.stringify(payload),
   }),
-  toggleStar: (slug: string, csrfToken: string) => hubFetch<{ starred: boolean; starsCount: number }>(`/modules/${encodeURIComponent(slug)}/star`, {
+  toggleStar: async (slug: string, csrfToken: string) => hubFetch<{ starred: boolean; starsCount: number }>(`/modules/${encodeURIComponent(assertSlug(slug))}/star`, {
     method: 'POST',
     headers: { 'X-CSRF-Token': csrfToken },
   }),
-  reportModule: (slug: string, reason: string, details: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId?: string }>(`/modules/${encodeURIComponent(slug)}/report`, {
+  reportModule: async (slug: string, reason: string, details: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId?: string }>(`/modules/${encodeURIComponent(assertSlug(slug))}/report`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
     body: JSON.stringify({ reason, details }),
   }),
-  getModQueue: () => hubFetch<{ pending: ModQueuePendingItem[]; reports: ModQueueReportItem[] }>('/mod/queue'),
-  decideModModule: (moduleId: string, decision: ModDecision, reason: string, csrfToken: string) => hubFetch<{ ok: boolean; decision: ModDecision }>(`/mod/modules/${encodeURIComponent(moduleId)}/decision`, {
+  getModQueue: async (signal?: AbortSignal) => {
+    const res = await hubFetch<{ pending: ModQueuePendingItem[]; reports: ModQueueReportItem[] }>('/mod/queue', {}, signal);
+    const pending = isRecord(res) && Array.isArray(res.pending)
+      ? res.pending.filter((it): it is ModQueuePendingItem => isRecord(it)).map(normalizeModPendingItem)
+      : [];
+    const reports = isRecord(res) && Array.isArray(res.reports)
+      ? res.reports.filter((it): it is ModQueueReportItem => isRecord(it)).map(normalizeModReportItem)
+      : [];
+    return { pending, reports };
+  },
+  decideModModule: async (moduleId: string, decision: ModDecision, reason: string, csrfToken: string) => hubFetch<{ ok: boolean; decision: ModDecision }>(`/mod/modules/${encodeURIComponent(assertId(moduleId))}/decision`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
     body: JSON.stringify({ decision, reason }),
   }),
-  dismissModReport: (reportId: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId: string }>(`/mod/reports/${encodeURIComponent(reportId)}/dismiss`, {
+  dismissModReport: async (reportId: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId: string }>(`/mod/reports/${encodeURIComponent(assertId(reportId))}/dismiss`, {
     method: 'POST',
     headers: { 'X-CSRF-Token': csrfToken },
   }),

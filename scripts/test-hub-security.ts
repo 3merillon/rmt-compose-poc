@@ -238,6 +238,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   };
   const env: WorkerEnv = {
     DB: fakeDb,
+    PUBLIC_HUB_ENABLED: 'true',
     ALLOWED_ORIGIN: 'https://rmt.world',
     PUBLIC_APP_URL: 'https://rmt.world',
     MAX_UPLOADS_PER_HOUR: '10',
@@ -245,17 +246,32 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   };
   const healthResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), env);
   assert.equal(healthResp.status, 200);
-  const health = (await healthResp.json()) as { ok: boolean; storage: string; providers: { github: boolean; google: boolean }; turnstileSiteKey: string | null };
+  const health = (await healthResp.json()) as { ok: boolean; hubEnabled: boolean; storage: string; providers: { github: boolean; google: boolean }; turnstileSiteKey: string | null };
   assert.equal(health.ok, true);
+  assert.equal(health.hubEnabled, true);
   assert.equal(health.storage, 'd1');
   assert.equal(health.providers.github, false);
   assert.equal(health.turnstileSiteKey, null);
+
+  // Fail-closed kill switch when PUBLIC_HUB_ENABLED is unset or 'false'
+  for (const flag of [undefined, 'false']) {
+    const disabledEnv: WorkerEnv = { ...env, PUBLIC_HUB_ENABLED: flag };
+    const hGet = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), disabledEnv);
+    assert.equal(hGet.status, 200);
+    const hJson = (await hGet.json()) as { ok: boolean; hubEnabled: boolean };
+    assert.equal(hJson.ok, true);
+    assert.equal(hJson.hubEnabled, false);
+    const hHead = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health', { method: 'HEAD' }), disabledEnv);
+    assert.equal(hHead.status, 200);
+    const modResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules'), disabledEnv);
+    assert.equal(modResp.status, 503);
+  }
 
   const badReport = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules/demo-mod/report', {
     method: 'POST',
     headers: {
       Origin: 'https://rmt.world',
-      Cookie: 'rmt_hub_session=' + 'a'.repeat(64),
+      Cookie: '__Host-rmt_hub_session=' + 'a'.repeat(64),
       'X-CSRF-Token': adminRow.csrf_token,
       'Content-Type': 'application/json',
     },
@@ -267,7 +283,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
     method: 'POST',
     headers: {
       Origin: 'https://rmt.world',
-      Cookie: 'rmt_hub_session=' + 'a'.repeat(64),
+      Cookie: '__Host-rmt_hub_session=' + 'a'.repeat(64),
       'X-CSRF-Token': adminRow.csrf_token,
       'Content-Type': 'application/json',
     },
@@ -362,6 +378,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   };
   const env: WorkerEnv = {
     DB: fakeDb,
+    PUBLIC_HUB_ENABLED: 'true',
     ALLOWED_ORIGIN: 'https://rmt.world',
     PUBLIC_APP_URL: 'https://rmt.world',
     MAX_UPLOADS_PER_HOUR: '10',
@@ -394,7 +411,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
     method: 'POST',
     headers: {
       Origin: 'https://rmt.world',
-      Cookie: 'rmt_hub_session=' + 'b'.repeat(64),
+      Cookie: '__Host-rmt_hub_session=' + 'b'.repeat(64),
       'X-CSRF-Token': 'csrf-token-1234567890',
       'Content-Type': 'application/json',
     },
@@ -452,6 +469,13 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
       frequency: 'base.f / (' + Array.from({ length: 12 }, (_, i) => `2^(${2 * i + 1}/12)`).join(' + ') + ' - 1)',
     }]),
     makeScore([{ id: 1, frequency: '100000000000 * (2^(1/16383) - 2^(1/16384))' }]),
+    // C-3: repeated near-cancelling 14-term 2^(k/31) radical sum & large absN > 1200
+    makeScore(Array.from({ length: 50 }, (_, i) => ({
+      id: i + 1,
+      frequency: '263 + (' + Array.from({ length: 14 }, (__, k) => `2^(${k + 1}/31)`).join(' + ')
+        + ') - (' + Array.from({ length: 14 }, (__, k) => `2^(${k + 1}/31)`).join(' + ') + ')',
+    }))),
+    makeScore([{ id: 1, frequency: 'base.f * (2^(2045/2) / 2^(2045/2))' }]),
   ];
   const t0 = performance.now();
   for (const [idx, s] of hostile.entries()) {
@@ -462,11 +486,11 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   }
   assert.ok(performance.now() - t0 < 500, 'Hostile H2 checks should reject in well under 500 ms');
 
-  // Positive: 500-note chained 12-TET melody, 20 nested parens, and 70-term sum pass both validators
+  // Positive: 500-note chained 12-TET melody (oscillating to stay inside the 100 kHz ceiling), 20 nested parens, and 70-term sum pass both validators
   const melody = makeScore(
     Array.from({ length: 500 }, (_, i) => ({
       id: i + 1,
-      frequency: i === 0 ? 'base.f * 2^(1/12)' : `[${i}].f * 2^(1/12)`,
+      frequency: i === 0 ? 'base.f * 2^(1/12)' : `[${i}].f * 2^(${i % 2 === 1 ? '-1' : '1'}/12)`,
     })),
   );
   assert.equal(validateAndCanonicalizeScore(JSON.stringify(melody)).ok, true, '500-note 12-TET melody should pass Worker');
@@ -535,6 +559,33 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   assert.equal(restored, true);
   assert.equal(undone.createModuleJSON().notes[0].pan, 0.6, 'restoreHistoryVersion must preserve v3Meta');
   console.log('  ✓ 18. H2 irrational bypasses blocked, 12-TET/paren/sum parity verified, trivial M4 folds hashed equally, Module serializes mix/anchors/v3Meta');
+}
+
+// 19. C-2 forbidden instrument names rejected/stripped & H-3 client canonicalization strips # comments
+{
+  for (const badInst of ['__proto__', 'constructor', 'prototype']) {
+    const score = {
+      baseNote: { startTime: '0', duration: '1', frequency: '263', instrument: badInst },
+      notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f', instrument: badInst }],
+    };
+    const srv = validateAndCanonicalizeScore(JSON.stringify(score));
+    if (srv.ok) {
+      assert.ok(!srv.canonicalJson.includes(`"${badInst}"`), `Worker must strip forbidden instrument ${badInst}`);
+    }
+    const cli = await runModuleSafetyPreflight(score);
+    if (cli.ok) {
+      assert.ok(!(cli.canonicalJson ?? '').includes(`"${badInst}"`), `Client preflight must strip forbidden instrument ${badInst}`);
+    }
+  }
+  const withComment = await runModuleSafetyPreflight({
+    baseNote: { startTime: '0', duration: '1', frequency: '263' },
+    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f * (3/2) # secret comment' }],
+  });
+  assert.equal(withComment.ok, true);
+  if (withComment.ok) {
+    assert.ok(!(withComment.canonicalJson ?? '').includes('secret comment'), 'Client canonicalization must strip # comments');
+  }
+  console.log('  ✓ 19. C-2 forbidden instruments blocked/stripped and H-3 client canonicalization strips # comments');
 }
 
 console.log('\nAll community hub security tests passed.');

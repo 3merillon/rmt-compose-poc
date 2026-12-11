@@ -157,6 +157,7 @@ export function buildEvaluationCache(moduleInstance: Module | null | undefined) 
     // Add all notes
     if (moduleInstance.notes) {
         for (const id in moduleInstance.notes) {
+            if (!Object.hasOwn(moduleInstance.notes, id)) continue;
             const noteId = parseInt(id, 10);
             if (isNaN(noteId) || cache.has(noteId)) continue;
 

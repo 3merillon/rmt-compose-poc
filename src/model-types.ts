@@ -40,6 +40,7 @@ export interface ScoreMixState {
   delayTimeSec?: number;
   delayFeedback?: number;
   delayWet?: number;
+  sympatheticAmount?: number;
   masterTiltDb?: number;
   masterGlue?: number;
   masterCeilingDb?: number;

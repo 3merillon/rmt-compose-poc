@@ -33,18 +33,33 @@ import {
   createUnaryOp,
 } from './ast.ts';
 
+const MAX_PARSE_DEPTH = 48;
+
 /**
  * DSL Parser class
  */
 export class DSLParser {
   declare tokens: Token[];
   declare current: number;
+  declare depth: number;
   /**
    * @param {Array} tokens - Array of tokens from lexer
    */
   constructor(tokens: Token[]) {
     this.tokens = tokens;
     this.current = 0;
+    this.depth = 0;
+  }
+
+  private enterDepth<T>(fn: () => T): T {
+    if (++this.depth > MAX_PARSE_DEPTH) {
+      throw new Error('Expression nesting too deep.');
+    }
+    try {
+      return fn();
+    } finally {
+      this.depth--;
+    }
   }
 
   /**
@@ -56,6 +71,7 @@ export class DSLParser {
       throw new DSLParseError(ErrorMessages.emptyExpression());
     }
 
+    this.depth = 0;
     const ast = this.expression();
 
     if (!this.isAtEnd()) {
@@ -114,7 +130,7 @@ export class DSLParser {
    */
   unary(): AstNode {
     if (this.match(TokenType.MINUS)) {
-      const operand = this.unary();
+      const operand = this.enterDepth(() => this.unary());
       return createUnaryOp('-', operand);
     }
 
@@ -129,7 +145,7 @@ export class DSLParser {
     const base = this.primary();
 
     if (this.match(TokenType.CARET)) {
-      const exponent = this.unary(); // Right-associative
+      const exponent = this.enterDepth(() => this.unary()); // Right-associative
       return createBinaryOp('^', base, exponent);
     }
 
@@ -190,7 +206,7 @@ export class DSLParser {
     } else if (this.check(TokenType.NUMBER)) {
       literal = this.numberLiteral(this.advance());
     } else if (this.check(TokenType.LPAREN)) {
-      const node = this.fractionOrGrouped();
+      const node = this.enterDepth(() => this.fractionOrGrouped());
       const isLit = (n: AstNode): n is SignedLiteral => n && (n.type === NodeType.NumberLiteral || n.type === NodeType.FractionLiteral ||
         (n.type === NodeType.UnaryOp && n.operator === '-' && isLit(n.operand)));
       if (isLit(node)) literal = node;
@@ -233,7 +249,7 @@ export class DSLParser {
     }
 
     // Parse as grouped expression
-    const expr = this.expression();
+    const expr = this.enterDepth(() => this.expression());
     this.consume(TokenType.RPAREN, ErrorMessages.unclosedBracket('('));
     return expr;
   }

@@ -57,10 +57,15 @@ const ratioToCents = (r: BigRatio) => Math.round(1200 * Math.log2(ratioToNumber(
 const ratioStr = (r: BigRatio) => (r.d === 1n ? r.n.toString() : `${r.n}/${r.d}`);
 
 function gcdSmall(a: number, b: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
   let x = Math.abs(Math.trunc(a));
   let y = Math.abs(Math.trunc(b));
   while (y !== 0) { const t = x % y; x = y; y = t; }
   return x || 1;
+}
+
+function normalizeBeatScale(raw: number | undefined): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 1;
 }
 
 function ratioExpr(r: BigRatio, ref: string): string {
@@ -77,14 +82,19 @@ function radicalExpr(base: number, steps: number, divisions: number, ref: string
   const num = sign * (abs / g);
   const den = divisions / g;
   if (den === 1) {
-    if (num > 0) return `${base ** num} * ${ref}.f`;
-    return `(1/${base ** (-num)}) * ${ref}.f`;
+    const absNum = BigInt(Math.abs(num));
+    if (absNum <= 4096n) {
+      const powVal = (BigInt(base) ** absNum).toString();
+      return num > 0 ? `${powVal} * ${ref}.f` : `(1/${powVal}) * ${ref}.f`;
+    }
+    return `${base}^(${num}) * ${ref}.f`;
   }
   return `${base}^(${num}/${den}) * ${ref}.f`;
 }
 
 function beatExpr(beats: number): string {
-  const scaled = Math.round(beats * 8);
+  const safeBeats = Number.isFinite(beats) && beats > 0 ? beats : 1;
+  const scaled = Math.max(1, Math.round(safeBeats * 8));
   const g = gcdSmall(scaled, 8);
   const n = scaled / g;
   const d = 8 / g;
@@ -103,10 +113,12 @@ const ROLE_COLORS: readonly string[] = [
 ];
 
 export function colonRatioForChord(shape: ChordShapeDef, tuning: TuningProfile = 'ji-5'): string {
-  if (tuning === 'tet-12' && shape.tet12) {
-    return `[${shape.tet12.join(',')}] 12-TET`;
+  if (tuning === 'tet-12') {
+    if (shape.tet12) return `[${shape.tet12.join(',')}] 12-TET`;
+    if (shape.bp13) return `[${shape.bp13.join(',')}] 13-ED3`;
   }
   const pairs = pickChordRatios(shape, tuning);
+  if (pairs.length === 0) return '0 notes';
   let lcm = 1n;
   for (const [, d] of pairs) {
     const bd = BigInt(d);
@@ -180,16 +192,41 @@ function pickDegreeRatio(deg: DegreeKey, tuning: TuningProfile): BigRatio {
   return mkR(def.ji5[0], def.ji5[1]);
 }
 
-function applyChordVoicingOctaves(count: number, style: VoicingStyle, inversion: number): number[] {
-  const octs = new Array<number>(count).fill(0);
-  if (style === 'drop-2' && count >= 3) {
-    octs[count - 2] -= 1;
-  } else if (style === 'bass-triad') {
-    octs[0] -= 1;
+function applyChordVoicingOctaves(baseLogs: readonly number[], style: VoicingStyle, inversion: number): number[] {
+  const count = baseLogs.length;
+  if (count === 0) return [];
+  const shifts = new Array<number>(count).fill(0);
+  const order = Array.from({ length: count }, (_, i) => i).sort(
+    (a, b) => baseLogs[a] - baseLogs[b] || a - b,
+  );
+  const rawInv = Number.isFinite(inversion) ? Math.trunc(inversion) : 0;
+  const inv = ((rawInv % count) + count) % count;
+  if (inv > 0) {
+    const bassPitch = baseLogs[order[inv]];
+    const collidesWithOther = (idx: number): boolean => {
+      const pitch = baseLogs[idx] + shifts[idx];
+      for (let j = 0; j < count; j++) {
+        if (j === idx) continue;
+        if (Math.abs((baseLogs[j] + shifts[j]) - pitch) <= 1e-9) return true;
+      }
+      return false;
+    };
+    for (let i = 0; i < inv; i++) {
+      const idx = order[i];
+      while (baseLogs[idx] + shifts[idx] <= bassPitch + 1e-9 || collidesWithOther(idx)) {
+        shifts[idx] += 1;
+      }
+    }
   }
-  const inv = Math.max(0, Math.min(count - 1, Math.trunc(inversion)));
-  for (let i = 0; i < inv; i++) octs[i] += 1;
-  return octs;
+  const invOrder = Array.from({ length: count }, (_, i) => i).sort(
+    (a, b) => (baseLogs[a] + shifts[a]) - (baseLogs[b] + shifts[b]) || a - b,
+  );
+  if (style === 'drop-2' && count >= 3) {
+    shifts[invOrder[count - 2]] -= 1;
+  } else if (style === 'bass-triad') {
+    shifts[invOrder[0]] -= 1;
+  }
+  return shifts;
 }
 
 function nearestOctaveShift(rawLog2: number, targetLog2: number): number {
@@ -206,11 +243,17 @@ export function compileChordScore(shape: ChordShapeDef, params: CompileHarmonyPa
   const tuning: TuningProfile = params.tuning ?? 'ji-5';
   const voicing: VoicingStyle = params.voicing ?? 'close';
   const inversion = params.inversion ?? 0;
-  const beats = 2 * (params.beatScale ?? 1);
+  const beats = 2 * normalizeBeatScale(params.beatScale);
   const useTet = tuning === 'tet-12' && shape.tet12 != null;
   const useBp = tuning === 'tet-12' && shape.tet12 == null && shape.bp13 != null;
-  const count = useTet ? shape.tet12!.length : (useBp ? shape.bp13!.length : pickChordRatios(shape, tuning).length);
-  const octs = applyChordVoicingOctaves(count, voicing, inversion);
+  const pairs = (!useTet && !useBp) ? pickChordRatios(shape, tuning) : null;
+  const baseLogs = useTet
+    ? shape.tet12!.map((semi) => semi / 12)
+    : (useBp
+      ? shape.bp13!.map((step) => step / 13)
+      : pairs!.map(([n, d]) => Math.log2(n / d)));
+  const count = baseLogs.length;
+  const octs = applyChordVoicingOctaves(baseLogs, voicing, inversion);
   const notes: ScoreNote[] = [];
 
   for (let i = 0; i < count; i++) {
@@ -225,12 +268,12 @@ export function compileChordScore(shape: ChordShapeDef, params: CompileHarmonyPa
       const targetStep = shape.bp13![i] + octs[i] * 13;
       freq = radicalExpr(3, i === 0 ? rootStep : targetStep - rootStep, 13, i === 0 ? 'base' : '[1]');
     } else {
-      const pair = pickChordRatios(shape, tuning)[i];
+      const pair = pairs![i];
       const baseR = shiftOctR(mkR(pair[0], pair[1]), octs[i]);
       if (i === 0) {
         freq = ratioExpr(baseR, 'base');
       } else {
-        const rootR = shiftOctR(mkR(pickChordRatios(shape, tuning)[0][0], pickChordRatios(shape, tuning)[0][1]), octs[0]);
+        const rootR = shiftOctR(mkR(pairs![0][0], pairs![0][1]), octs[0]);
         freq = ratioExpr(divR(baseR, rootR), '[1]');
       }
     }
@@ -253,7 +296,7 @@ export function compileChordScore(shape: ChordShapeDef, params: CompileHarmonyPa
         tags: [...shape.tags],
       },
     },
-    ratioLabel: colonRatioForChord(shape, useTet ? 'tet-12' : tuning),
+    ratioLabel: colonRatioForChord(shape, (useTet || useBp) ? 'tet-12' : tuning),
     isMicrotonalFallback: (tuning === 'tet-12' && !useTet && !useBp) || (tuning === 'pyth-3' && !shape.pyth3 && !shape.tet12),
   };
 }
@@ -273,7 +316,7 @@ export function compileProgressionScore(
   const tuning: TuningProfile = params.tuning ?? 'ji-5';
   const commaMode: CommaMode = params.commaMode ?? 'tonic-anchored';
   const voicing: VoicingStyle = params.voicing ?? 'voice-led';
-  const beatScale = params.beatScale ?? 1;
+  const beatScale = normalizeBeatScale(params.beatScale);
 
   const notes: ScoreNote[] = [];
   const rootChainLabels: string[] = [];
@@ -292,7 +335,9 @@ export function compileProgressionScore(
     const step = prog.steps[idx];
     const shape = CHORD_SHAPE_MAP.get(step.s) ?? CHORD_SHAPE_MAP.get('maj')!;
     const useTet = tuning === 'tet-12' && shape.tet12 != null;
-    if (tuning === 'tet-12' && !useTet) hasMicrotonalFallback = true;
+    if ((tuning === 'tet-12' && !useTet) || (tuning === 'pyth-3' && !shape.pyth3 && !shape.tet12)) {
+      hasMicrotonalFallback = true;
+    }
 
     const firstId = notes.length + 1;
     lastChordFirstId = firstId;
@@ -455,11 +500,15 @@ export function compileProgressionScore(
     score: {
       baseNote: { frequency: '263', startTime: '0', duration: '1/2' },
       notes,
-      anchors: {
-        landOnNoteId: lastChordFirstId,
-        endPitchNoteId: lastChordFirstId,
-        resolvesToBase: prog.resolvesToBase === true,
-      },
+      ...(notes.length > 0
+        ? {
+            anchors: {
+              landOnNoteId: lastChordFirstId,
+              endPitchNoteId: lastChordFirstId,
+              resolvesToBase: prog.resolvesToBase === true,
+            },
+          }
+        : {}),
       meta: {
         title: `${prog.name} (${prog.numerals})`,
         tuning,

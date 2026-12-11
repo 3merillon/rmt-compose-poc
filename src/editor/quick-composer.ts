@@ -117,8 +117,17 @@ function wouldCreateCycle(noteId: number, varName: 'frequency' | 'startTime' | '
   return findDependencyCycle(mod, noteId, varName, compiled) != null;
 }
 
+function blockIfSandbox(bridge: ReturnType<typeof getPlayerBridge>): boolean {
+  if (bridge?.getSandboxState()) {
+    bridge.notify('Sandbox preview is read-only — copy to your workspace to edit.', 'info', 2600);
+    return true;
+  }
+  return false;
+}
+
 function flipPitchLink(noteId: number): void {
   const bridge = getPlayerBridge();
+  if (blockIfSandbox(bridge)) return;
   const mod = bridge?.getModule();
   if (!bridge || !mod || noteId === 0) return;
   const child = mod.getNoteById(noteId);
@@ -233,6 +242,7 @@ function renderPanel(container: HTMLElement): void {
   panel.querySelectorAll<HTMLButtonElement>('[data-mul-n]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const b = getPlayerBridge();
+      if (blockIfSandbox(b)) return;
       const cur = b?.getSelectedNote();
       if (!b || !cur || !cur.hasExpression('frequency')) return;
       const src = cur.getExpressionSource('frequency') || 'base.f';
@@ -247,6 +257,7 @@ function renderPanel(container: HTMLElement): void {
   panel.querySelectorAll<HTMLButtonElement>('[data-tz-n]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const b = getPlayerBridge();
+      if (blockIfSandbox(b)) return;
       const cur = b?.getSelectedNote();
       if (!b || !cur) return;
       const n = Number(btn.dataset.tzN);
@@ -265,6 +276,7 @@ function renderPanel(container: HTMLElement): void {
   panel.querySelectorAll<HTMLButtonElement>('[data-rhy]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const b = getPlayerBridge();
+      if (blockIfSandbox(b)) return;
       const cur = b?.getSelectedNote();
       if (!b || !cur) return;
       const spec = RHYTHMS[Number(btn.dataset.rhy)];
@@ -280,6 +292,7 @@ function renderPanel(container: HTMLElement): void {
   panel.querySelectorAll<HTMLButtonElement>('[data-anchor]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const b = getPlayerBridge();
+      if (blockIfSandbox(b)) return;
       const cur = b?.getSelectedNote();
       if (!b || !cur) return;
       const variable = btn.dataset.anchor as 'frequency' | 'startTime' | 'endToStart' | 'duration';
@@ -287,6 +300,7 @@ function renderPanel(container: HTMLElement): void {
         sourceNoteId: cur.id,
         variable,
         onPick(targetId) {
+          if (blockIfSandbox(b)) return;
           if (targetId === cur.id) { b.notify('A note cannot anchor to itself.', 'error'); return; }
           const ref = targetId === 0 ? 'base' : `[${targetId}]`;
           const field = variable === 'endToStart' ? 'startTime' : variable;

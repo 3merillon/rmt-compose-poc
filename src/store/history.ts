@@ -1,4 +1,4 @@
-import type { HistoryCapture } from '../utils/event-bus.ts';
+import type { HistoryCapture, HistoryRestore } from '../utils/event-bus.ts';
 import type { Module } from '../module.ts';
 interface HistoryEntry { label: string; version?: PagedSnapshot; snapshot: string }
 import { eventBus } from '../utils/event-bus.ts';
@@ -16,6 +16,7 @@ class HistoryManager {
   declare _undo: HistoryEntry[];
   declare _redo: HistoryEntry[];
   declare _isRestoring: boolean;
+  declare _restoreSeq: number;
 
   constructor(maxSize = 50) {
     this._maxSize = maxSize;
@@ -25,7 +26,10 @@ class HistoryManager {
     this._undo = [];
     this._redo = [];
     this._isRestoring = false;
+    this._restoreSeq = 0;
   }
+
+  getRestoreSeq() { return this._restoreSeq; }
 
   // Serialize a snapshot object to a minified JSON string (with fallback).
   _serialize(obj: unknown): string | null | undefined {
@@ -97,6 +101,7 @@ class HistoryManager {
   }
 
   clear() {
+    this._restoreSeq++;
     this._undo.length = 0;
     this._redo.length = 0;
     this._emitStackChanged();
@@ -104,7 +109,7 @@ class HistoryManager {
 
   capture({ label = 'Change', snapshot, snapshotStr, version }: HistoryCapture) {
     // Ignore invalid input or captures triggered during restore
-    if (this._isRestoring) return;
+    if (this._isRestoring || isHistoryBlocked()) return;
     if (snapshot == null && snapshotStr == null) return;
 
     // Never record "Initial" as a regular capture (only allowed via seedIfEmpty)
@@ -113,6 +118,7 @@ class HistoryManager {
 
     const entry = this._entry(String(label || 'Change'), snapshot, snapshotStr, version);
     if (!entry) return;
+    this._restoreSeq++;
     this._redo.length = 0;
     this._undo.push(entry);
     this._enforceCaps();
@@ -121,7 +127,7 @@ class HistoryManager {
   }
 
   undo() {
-    if (!this.canUndo()) return;
+    if (this._isRestoring || isHistoryBlocked() || !this.canUndo()) return;
 
     // Move current (top) to redo, restore to previous
     const current = this._undo.pop()!;
@@ -131,15 +137,18 @@ class HistoryManager {
     if (!prev) return;
     let parsed: unknown;
     const deserialize = () => this._deserialize(prev.snapshot);
+    const seq = ++this._restoreSeq;
+    const payload: HistoryRestore & { seq: number } = {
+      version: prev.version,
+      get snapshot() { return parsed ??= deserialize(); },
+      source: 'undo',
+      label: current.label,
+      seq,
+    };
 
     this._isRestoring = true;
     try {
-      eventBus.emit('history:requestRestore', {
-        version: prev.version,
-        get snapshot() { return parsed ??= deserialize(); },
-        source: 'undo',
-        label: current.label
-      });
+      eventBus.emit('history:requestRestore', payload);
     } finally {
       this._isRestoring = false;
       this._emitStackChanged();
@@ -147,7 +156,7 @@ class HistoryManager {
   }
 
   redo() {
-    if (!this.canRedo()) return;
+    if (this._isRestoring || isHistoryBlocked() || !this.canRedo()) return;
 
     const next = this._redo.pop();
     if (!next) return;
@@ -156,15 +165,18 @@ class HistoryManager {
     this._undo.push(next);
     let parsed: unknown;
     const deserialize = () => this._deserialize(next.snapshot);
+    const seq = ++this._restoreSeq;
+    const payload: HistoryRestore & { seq: number } = {
+      version: next.version,
+      get snapshot() { return parsed ??= deserialize(); },
+      source: 'redo',
+      label: next.label,
+      seq,
+    };
 
     this._isRestoring = true;
     try {
-      eventBus.emit('history:requestRestore', {
-        version: next.version,
-        get snapshot() { return parsed ??= deserialize(); },
-        source: 'redo',
-        label: next.label
-      });
+      eventBus.emit('history:requestRestore', payload);
     } finally {
       this._isRestoring = false;
       this._emitStackChanged();

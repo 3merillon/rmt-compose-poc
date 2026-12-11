@@ -11,6 +11,14 @@ import type { DropMode } from '../module-placement.ts';
 
 let keypadEl: HTMLDivElement | null = null;
 let targetInput: HTMLInputElement | HTMLTextAreaElement | null = null;
+let initialized = false;
+
+const onKeypadKeyDown = (e: KeyboardEvent) => {
+  if (e.key !== 'Escape' || !keypadEl?.classList.contains('open')) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  closeFractionKeypad();
+};
 
 const KEYS: ReadonlyArray<{ label: string; insert?: string; action?: 'back' | 'clear' | 'done'; accent?: boolean }> = [
   { label: '7', insert: '7' }, { label: '8', insert: '8' }, { label: '9', insert: '9' }, { label: '/', insert: '/' }, { label: '⌫', action: 'back' },
@@ -21,6 +29,7 @@ const KEYS: ReadonlyArray<{ label: string; insert?: string; action?: 'back' | 'c
 ];
 
 export function closeFractionKeypad(): void {
+  document.removeEventListener('keydown', onKeypadKeyDown, true);
   keypadEl?.classList.remove('open');
   targetInput = null;
 }
@@ -46,7 +55,10 @@ export function openFractionKeypad(input: HTMLInputElement | HTMLTextAreaElement
     keypadEl.querySelector('[data-fk-close]')?.addEventListener('click', closeFractionKeypad);
     keypadEl.querySelectorAll<HTMLButtonElement>('[data-ki]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (!targetInput) return;
+        if (!targetInput || !targetInput.isConnected) {
+          closeFractionKeypad();
+          return;
+        }
         const key = KEYS[Number(btn.dataset.ki)];
         const start = targetInput.selectionStart ?? targetInput.value.length;
         const end = targetInput.selectionEnd ?? targetInput.value.length;
@@ -74,6 +86,8 @@ export function openFractionKeypad(input: HTMLInputElement | HTMLTextAreaElement
     });
   }
   keypadEl.classList.add('open');
+  document.removeEventListener('keydown', onKeypadKeyDown, true);
+  document.addEventListener('keydown', onKeypadKeyDown, true);
   input.focus();
 }
 
@@ -86,6 +100,8 @@ const MODE_META: Record<DropMode, { ico: string; lbl: string }> = {
 };
 
 export function initMobileDockAndPwa(): void {
+  if (initialized) return;
+  initialized = true;
   if (!document.querySelector('.rmt-mobile-dock')) {
     const dock = document.createElement('nav');
     dock.className = 'rmt-mobile-dock';

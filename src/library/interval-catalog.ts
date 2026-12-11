@@ -103,6 +103,7 @@ const FAMILY_COLOR: Record<IntervalFamily, string> = {
 const SEMI_NAMES = ['P1', 'm2', 'M2', 'm3', 'M3', 'P4', 'TT', 'P5', 'm6', 'M6', 'm7', 'M7'];
 
 function gcdNum(a: number, b: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
   let x = Math.abs(Math.trunc(a));
   let y = Math.abs(Math.trunc(b));
   while (y !== 0) {
@@ -192,7 +193,7 @@ const RAW_RATIOS: RawRatio[] = [
   [1, 1, 'Unison', 'perfect', ['pythagorean', '5-limit-ji'], ['P1', 'unison', 'prime']],
   [256, 243, 'Pythagorean minor 2nd (Limma)', 'minor', ['pythagorean', 'ancient-greek'], ['m2', 'limma', 'diesis', 'hemitone']],
   [2187, 2048, 'Pythagorean augmented unison (Apotome)', 'augmented', ['pythagorean'], ['A1', 'apotome', 'chromatic semitone']],
-  [65536, 59049, 'Pythagorean diminished 2nd', 'diminished', ['pythagorean'], ['d2']],
+  [65536, 59049, 'Pythagorean diminished 3rd', 'diminished', ['pythagorean'], ['d3']],
   [9, 8, 'Major 2nd (Epogdoon)', 'major', ['pythagorean', '5-limit-ji', 'maqam'], ['M2', 'whole tone', 'major tone']],
   [19683, 16384, 'Pythagorean augmented 2nd', 'augmented', ['pythagorean'], ['A2']],
   [32, 27, 'Pythagorean minor 3rd (Semiditone)', 'minor', ['pythagorean', 'ancient-greek'], ['m3', 'semiditone']],
@@ -342,7 +343,7 @@ const RAW_RATIOS: RawRatio[] = [
   [17, 15, 'Septendecimal whole tone', 'major', ['higher-prime'], ['M2', '17-limit']],
   [17, 14, 'Septendecimal neutral 3rd', 'neutral', ['higher-prime'], ['n3', '17-limit']],
   [17, 12, 'Septendecimal tritone', 'augmented', ['higher-prime'], ['A4', 'tritone', '17-limit']],
-  [17, 10, 'Septendecimal minor 6th/6th', 'major', ['higher-prime'], ['M6', '17-limit']],
+  [17, 10, 'Septendecimal major 6th', 'major', ['higher-prime'], ['M6', '17-limit']],
   [17, 9, 'Septendecimal major 7th', 'major', ['higher-prime'], ['M7', '17-limit']],
   [32, 17, 'Subharmonic 17th (M7)', 'subharmonic', ['higher-prime'], ['M7', '17-limit']],
   [20, 19, 'Undevicesimal small semitone', 'minor', ['higher-prime'], ['m2', '19-limit']],
@@ -376,7 +377,7 @@ const RAW_RATIOS: RawRatio[] = [
   [1728, 1715, 'Orwell comma', 'comma', ['7-limit-ji', 'comma'], ['comma', 'orwell'], 'comma'],
   [126, 125, 'Septimal semicomma (Starling)', 'comma', ['7-limit-ji', 'comma'], ['comma', 'semicomma'], 'comma'],
   [245, 243, 'Minor Bohlen-Pierce diesis', 'comma', ['7-limit-ji', 'bohlen-pierce', 'comma'], ['comma', 'diesis'], 'comma'],
-  [100, 99, "Ptolemy's enharmonic (11-limit comma)", 'comma', ['11-limit-ji', 'comma'], ['comma', 'undecimal'], 'comma'],
+  [100, 99, "Ptolemy's 11-limit comma", 'comma', ['11-limit-ji', 'comma'], ['comma', 'undecimal'], 'comma'],
   [99, 98, 'Undecimal diesis', 'comma', ['11-limit-ji', 'comma'], ['comma', 'undecimal'], 'comma'],
   [2048, 2025, 'Diaschisma', 'comma', ['5-limit-ji', 'comma'], ['comma', 'diaschisma'], 'comma'],
   [81, 80, 'Syntonic comma (Didymus)', 'comma', ['5-limit-ji', 'comma'], ['comma', 'didymus', 'ptolemaic'], 'comma'],
@@ -387,7 +388,7 @@ const RAW_RATIOS: RawRatio[] = [
   [56, 55, 'Ptolemy enharmonic 1/6-tone', 'comma', ['11-limit-ji', 'comma'], ['comma', 'undecimal'], 'comma'],
   [50, 49, 'Erlich decatonic comma (Tritone diesis)', 'comma', ['7-limit-ji', 'comma'], ['comma', 'diesis'], 'comma'],
   [49, 48, 'Septimal slendro diesis', 'comma', ['7-limit-ji', 'comma'], ['comma', 'diesis'], 'comma'],
-  [3125, 3072, 'Magic comma (Small diesis)', 'comma', ['5-limit-ji', 'comma'], ['comma', 'magic', 'diesis'], 'comma'],
+  [3125, 3072, 'Magic comma', 'comma', ['5-limit-ji', 'comma'], ['comma', 'magic'], 'comma'],
   [45, 44, 'Undecimal fifth-tone', 'comma', ['11-limit-ji', 'comma'], ['comma', 'fifth-tone'], 'comma'],
   [40, 39, 'Tridecimal fifth-tone', 'comma', ['13-limit-ji', 'comma'], ['comma', 'fifth-tone'], 'comma'],
   [128, 125, 'Enharmonic diesis (Lesser)', 'comma', ['5-limit-ji', 'comma'], ['comma', 'diesis', 'lesser diesis'], 'comma'],

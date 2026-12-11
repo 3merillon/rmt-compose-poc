@@ -28,6 +28,7 @@ import { SCALE_HARD_MIN, SCALE_HARD_MAX, scaleStep, TEMPO_HARD_MIN, TEMPO_HARD_M
 import { THEME_PRESETS, getPreset } from '../theme/presets.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { getInstrumentManager } from '../store/app-state.ts';
+import { getPlayerBridge } from '../store/player-bridge.ts';
 import { moduleSnapshot } from '../store/history.ts';
 import { showConfirmation } from '../utils/confirm-dialog.ts';
 import {
@@ -479,7 +480,10 @@ function buildAudioTab(container: HTMLElement) {
   }));
 
   {
-    const instSel = select('audio.defaultInstrument', liveInstrumentOptions());
+    const initialCur = String(settingsStore.get('audio.defaultInstrument') ?? 'sine-wave');
+    const initialOpts = liveInstrumentOptions();
+    if (initialCur && !initialOpts.includes(initialCur)) initialOpts.unshift(initialCur);
+    const instSel = select('audio.defaultInstrument', initialOpts);
     const repopulate = () => {
       const cur = String(settingsStore.get('audio.defaultInstrument') ?? 'sine-wave');
       const opts = liveInstrumentOptions();
@@ -534,6 +538,12 @@ function buildAudioTab(container: HTMLElement) {
       }
     };
     const commit = () => {
+      const bridge = getPlayerBridge();
+      if (bridge?.getSandboxState?.()) {
+        bridge.notify('Sandbox preview is read-only — copy to your workspace to edit.', 'info', 2600);
+        show();
+        return;
+      }
       const m = getModule();
       if (!m) return;
       const v = validateLoopRatio({ n: parseInt(nIn.value, 10), d: parseInt(dIn.value, 10) }, { n: 1, d: 1 });
@@ -586,6 +596,36 @@ function buildAudioTab(container: HTMLElement) {
 function buildLibraryTab(container: HTMLElement) {
   container.appendChild(row('Icon size', slider('library.iconSizePx', 32, 96, 4, (v) => `${v} px`)));
   container.appendChild(row('Show cents', toggle('library.showCents'), 'Display cents alongside ratios in the module library.'));
+
+  container.appendChild(el('div', 'rmt-set-subhead', 'Backward placement'));
+  container.appendChild(row(
+    'When phrase extends before piece start',
+    select('library.backwardOverflow', [
+      ['ask', 'Ask every time'],
+      ['shift', 'Shift piece forward'],
+      ['compress', 'Compress phrase to fit'],
+    ]),
+    'Choose how backward drops ("Before" / "Land on") handle overflow before base.t.',
+  ));
+  container.appendChild(row(
+    'Backward pitch anchor',
+    select('library.backwardPitchAnchor', [
+      ['resolve', 'Resolve onto target note'],
+      ['target-start', 'Start from target note'],
+      ['base', 'Anchor to BaseNote'],
+    ]),
+    'How phrases lock their pitch when dropped before an existing note.',
+  ));
+  container.appendChild(row(
+    'Omit final root on Land On',
+    toggle('library.omitLandOnFinalRoot'),
+    'Skip duplicating the final chord root when landing directly on an existing target note.',
+  ));
+  container.appendChild(row(
+    'Align backward shift to barline',
+    toggle('library.alignBackwardShiftToMeasure'),
+    'Round forward piece shifts up to keep existing measure boundaries aligned.',
+  ));
 }
 
 // ---- Scale tab ----------------------------------------------------------

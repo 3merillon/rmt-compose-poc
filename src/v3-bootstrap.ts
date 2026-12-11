@@ -4,14 +4,16 @@
  */
 import { initLibraryBrowserAndPins } from './library/browser-modal.ts';
 import { initCommunityPublishAndSandbox } from './library/publish-modal.ts';
+import { remoteLibraryClient } from './library/remote-client.ts';
 import { initQuickComposer } from './editor/quick-composer.ts';
 import { initCommandPalette } from './editor/transforms-palette.ts';
 import { initVoicesAndLanes } from './editor/voices-and-lanes.ts';
 import { initMobileDockAndPwa } from './editor/mobile-ux.ts';
 import { initStudioAudioAndMixer } from './audio/studio-mixer.ts';
 import { initInteropModals } from './interop/interop-modals.ts';
-import { initRmtCoreWasm } from './wasm/core-bridge.ts';
 import { eventBus } from './utils/event-bus.ts';
+
+let initialized = false;
 
 function closeMainMenu(): void {
   const gw = document.getElementById('general-widget');
@@ -21,16 +23,18 @@ function closeMainMenu(): void {
 }
 
 export function initV3Features(): void {
+  if (initialized) return;
+  initialized = true;
   initLibraryBrowserAndPins();
-  initCommunityPublishAndSandbox();
+  if (remoteLibraryClient.isConfigured()) {
+    initCommunityPublishAndSandbox();
+  }
   initQuickComposer();
   initCommandPalette();
   initVoicesAndLanes();
   initMobileDockAndPwa();
   initStudioAudioAndMixer();
   initInteropModals();
-  // Warm single-init Rust/WASM core lazily in the background.
-  setTimeout(() => { void initRmtCoreWasm(); }, 500);
 
   document.getElementById('openLibraryMenuBtn')?.addEventListener('click', () => {
     closeMainMenu();
@@ -51,10 +55,6 @@ export function initV3Features(): void {
   document.getElementById('openImportWizardBtn')?.addEventListener('click', () => {
     closeMainMenu();
     eventBus.emit('midi:openImportWizard');
-  });
-  document.getElementById('openPublishHubBtn')?.addEventListener('click', () => {
-    closeMainMenu();
-    eventBus.emit('hub:openPublish');
   });
   document.getElementById('openPaletteMenuBtn')?.addEventListener('click', () => {
     closeMainMenu();

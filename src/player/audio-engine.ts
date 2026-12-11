@@ -5,6 +5,14 @@ import { AudioGraph } from './audio-graph.ts';
 import { amplitudeToGain } from './amplitude.ts';
 import { TimeMap, clampRate } from './time-map.ts';
 import { passTransposition } from './display-transpose.ts';
+import { panicDspWorklet } from '../audio/dsp-worklet-host.ts';
+
+export type ChannelMixProvider = (instrument: string) => {
+  audible: boolean;
+  gain: number;
+  pan: number;
+  isStudioDsp: boolean;
+};
 
 import type Fraction from 'fraction.js';
 import type { EvaluationRecord } from '../model-types.ts';
@@ -188,6 +196,7 @@ export class AudioEngine {
   declare _unlocked?: boolean;
   declare _pauseFadeTimer: ReturnType<typeof setTimeout> | null;
   declare _pauseFadeResolve: (() => void) | null;
+  private _channelMixProvider: ChannelMixProvider | null;
 
   constructor({ initialVolume = 0.2, rampTime = 0.2 } = {}) {
     this.INITIAL_VOLUME = initialVolume;
@@ -219,6 +228,11 @@ export class AudioEngine {
     // stale timer stopAll() the new playback).
     this._pauseFadeTimer = null;
     this._pauseFadeResolve = null;
+    this._channelMixProvider = null;
+  }
+
+  setChannelMixProvider(fn: ChannelMixProvider | null): void {
+    this._channelMixProvider = fn;
   }
 
   // Return nodes so legacy code can alias them without deep coupling.
@@ -349,6 +363,7 @@ export class AudioEngine {
         // Build note data list (no oscillators yet)
         const noteDataList: PreparedNote[] = [];
         for (const id in module.notes) {
+          if (!Object.hasOwn(module.notes, id)) continue;
           // The BaseNote has a duration now (the time unit), but it never sounds and is not drawn as a note.
           if (Number(id) === 0) continue;
           const note = module.notes[id];
@@ -873,6 +888,11 @@ export class AudioEngine {
    *   which setRate() cancels against
    */
   _scheduleNote(noteData: SoundingNote, passStartTime: number, initialVolume: number, timing: Timing | null = null) {
+    const chMix = noteData.instrument && this._channelMixProvider
+      ? this._channelMixProvider(noteData.instrument)
+      : null;
+    if (chMix && !chMix.audible) return;
+
     const ctx = this.audioContext;
     const start = passStartTime + noteData.startTime;
     const duration = (timing?.duration != null && Number.isFinite(timing.duration) && timing.duration > 0) ? timing.duration : noteData.duration;
@@ -896,7 +916,10 @@ export class AudioEngine {
     // The note's amplitude scales the envelope peak. `?? 1` keeps callers that
     // build noteData without it (and every module that never sets amplitude)
     // at exactly the old peak: x * 1 === x.
-    const peak = initialVolume * (noteData.amplitude ?? 1);
+    const chGain = chMix && !chMix.isStudioDsp && Number.isFinite(chMix.gain)
+      ? Math.max(0, Math.min(2, chMix.gain))
+      : 1;
+    const peak = initialVolume * (noteData.amplitude ?? 1) * chGain;
 
     // A line (src/players.js): a bowed note that starts exactly where the previous
     // note of its line ends is slurred from it, unless it repeats its pitch (a new
@@ -936,13 +959,19 @@ export class AudioEngine {
       }
     }
 
-    // Pitch-driven stereo pan (only when enabled and supported).
+    // Pitch-driven stereo pan (and/or mixer channel pan for non-DSP instruments).
+    const chPan = chMix && !chMix.isStudioDsp && Number.isFinite(chMix.pan)
+      ? Math.max(-1, Math.min(1, chMix.pan))
+      : 0;
     let panner = null;
-    if (this.graph.stereoEnabled && noteData.panPos != null && typeof ctx.createStereoPanner === 'function') {
+    const usePitchPan = this.graph.stereoEnabled && noteData.panPos != null;
+    if ((usePitchPan || chPan !== 0) && typeof ctx.createStereoPanner === 'function') {
       try {
         panner = ctx.createStereoPanner();
-        const pos = k === 1 ? noteData.panPos : this.graph.panPosition(noteData.frequency * k, this._baseF || 440);
-        const p = pos * this.graph.stereoWidth;
+        const pos = usePitchPan
+          ? (k === 1 ? noteData.panPos! : this.graph.panPosition(noteData.frequency * k, this._baseF || 440))
+          : 0;
+        const p = (usePitchPan ? pos * this.graph.stereoWidth : 0) + chPan;
         panner.pan.value = p < -1 ? -1 : p > 1 ? 1 : p;
       } catch { panner = null; }
     }
@@ -1214,6 +1243,7 @@ export class AudioEngine {
 
   stopAll(fadeSec = DECLICK_FADE) {
     this._stopStreaming();
+    panicDspWorklet();
     if (this.activeOscillators.size) {
       this._fadeTransport(fadeSec);
       // Ended handlers retain their own set and routes until their sources

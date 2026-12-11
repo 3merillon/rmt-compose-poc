@@ -14,6 +14,8 @@ import { isInputScore, isRecord, type InputScore } from '../model-types.ts';
 import type { AppEvents } from '../utils/event-bus.ts';
 
 import { normalizeDropMode, type DropMode, type BackwardPitchAnchor, isBackwardDropMode } from '../module-placement.ts';
+import { isForbiddenObjectKey, isSafeRelativeAssetPath } from '../audio/mix-sanitize.ts';
+import { inspectJsonSafety } from '../library/remote-client.ts';
 type ModuleData = InputScore & { filename?: string };
 type ModuleMeta = Partial<LibraryItem>;
 export interface LibraryTile extends HTMLDivElement {
@@ -175,18 +177,27 @@ const menuAPI = (function() {
         return null;
     }
 
-    // Encode each path segment of a manifest-relative module path (handles spaces).
+    // Encode each path segment of a manifest-relative module path (handles spaces) after safety check.
     function encodeModulePath(path: string) {
-        return String(path).split('/').map(encodeURIComponent).join('/');
+        const trimmed = String(path).trim();
+        if (!isSafeRelativeAssetPath(trimmed)) {
+            throw new Error('Unsafe module path: ' + path);
+        }
+        return trimmed.split('/').map(encodeURIComponent).join('/');
     }
 
     // Fetch a module file by its manifest-relative path (e.g. "intervals/5th.json"),
     // with a spaces->underscores fallback (mirrors the legacy per-file fetch).
     async function fetchModuleFile(file: string) {
-        const options: RequestInit | undefined = releasedTileFingerprints.has(file) ? { cache: 'no-cache' } : undefined;
-        let res = await fetch('modules/' + encodeModulePath(file), options);
+        if (!isSafeRelativeAssetPath(file)) {
+            throw new Error('Unsafe module path: ' + file);
+        }
+        const trimmed = file.trim();
+        const options: RequestInit | undefined = releasedTileFingerprints.has(trimmed) ? { cache: 'no-cache' } : undefined;
+        let res = await fetch('modules/' + encodeModulePath(trimmed), options);
         if (!res.ok) {
-            const alt = 'modules/' + file.split('/').map(s => s.replace(/\s+/g, '_')).join('/');
+            const altPath = trimmed.split('/').map(s => s.replace(/\s+/g, '_')).join('/');
+            const alt = 'modules/' + encodeModulePath(altPath);
             res = await fetch(alt, options);
         }
         if (!res.ok) throw new Error('Network response not ok for ' + file);
@@ -1885,15 +1896,47 @@ const menuAPI = (function() {
             return { valid: false, errors: [`Module exceeds maximum note count (${MAX_MODULE_NOTES})`] };
         }
 
+        for (const key of Object.keys(data)) {
+            if (isForbiddenObjectKey(key)) {
+                errors.push(`Forbidden property key "${key}"`);
+            }
+        }
+
         // Validate baseNote expressions
         for (const key of Object.keys(data.baseNote)) {
-            if (expressionVars.includes(key)) {
+            const baseName = key.endsWith('String') ? key.slice(0, -6) : key;
+            if (isForbiddenObjectKey(key) || isForbiddenObjectKey(baseName)) {
+                errors.push(`baseNote: forbidden property key "${key}"`);
+                continue;
+            }
+            if (expressionVars.includes(key) || (key.endsWith('String') && expressionVars.includes(baseName))) {
                 const val = data.baseNote[key];
                 if (typeof val === 'string') {
                     const result = validateExpressionSyntax(val);
                     if (!result.valid) {
                         errors.push(`baseNote.${key}: ${result.error}`);
                     }
+                }
+            } else if (key === 'repeat' || key === 'repeatString') {
+                const val = data.baseNote[key];
+                if (typeof val === 'string') {
+                    if (val.trim() !== '') {
+                        const result = validateExpressionSyntax(val);
+                        if (!result.valid) {
+                            errors.push(`baseNote.${key}: ${result.error}`);
+                        }
+                    }
+                } else if (typeof val === 'number') {
+                    if (!Number.isFinite(val) || val <= 0) {
+                        errors.push(`baseNote.${key}: must be a finite positive value`);
+                    }
+                } else if (val !== null && val !== undefined) {
+                    errors.push(`baseNote.${key}: invalid repeat value`);
+                }
+            } else if (key === 'instrument') {
+                const val = data.baseNote.instrument;
+                if (typeof val === 'string' && isForbiddenObjectKey(val.trim().toLowerCase())) {
+                    errors.push('baseNote.instrument: forbidden instrument name');
                 }
             } else if (key === 'color') {
                 if (typeof data.baseNote.color === 'string' && !validateColorInput(data.baseNote.color)) {
@@ -1924,13 +1967,23 @@ const menuAPI = (function() {
 
             for (const key of Object.keys(note)) {
                 if (key === 'id') continue;
-                if (expressionVars.includes(key)) {
+                const baseName = key.endsWith('String') ? key.slice(0, -6) : key;
+                if (isForbiddenObjectKey(key) || isForbiddenObjectKey(baseName)) {
+                    errors.push(`note ${noteId}: forbidden property key "${key}"`);
+                    continue;
+                }
+                if (expressionVars.includes(key) || (key.endsWith('String') && expressionVars.includes(baseName))) {
                     const val = note[key];
                     if (typeof val === 'string') {
                         const result = validateExpressionSyntax(val);
                         if (!result.valid) {
                             errors.push(`note ${noteId}.${key}: ${result.error}`);
                         }
+                    }
+                } else if (key === 'instrument') {
+                    const val = note.instrument;
+                    if (typeof val === 'string' && isForbiddenObjectKey(val.trim().toLowerCase())) {
+                        errors.push(`note ${noteId}.instrument: forbidden instrument name`);
                     }
                 } else if (key === 'color') {
                     if (typeof note.color === 'string' && !validateColorInput(note.color)) {
@@ -2042,10 +2095,20 @@ const menuAPI = (function() {
         input.addEventListener('change', function(event) {
             const file = input.files?.[0];
             if (file) {
+                const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+                if (file.size > MAX_UPLOAD_BYTES) {
+                    showNotification('Module file too large (max 25 MB)', 'error');
+                    return;
+                }
                 const reader = new FileReader();
                 reader.onload = function(e) {
                     try {
-                        const moduleData: unknown = JSON.parse(String(reader.result));
+                        const safety = inspectJsonSafety(String(reader.result ?? ''), MAX_UPLOAD_BYTES, 32);
+                        if (!safety.ok) {
+                            showNotification(`Invalid JSON file: ${safety.error}`, 'error');
+                            return;
+                        }
+                        const moduleData: unknown = safety.value;
 
                         // Validate module structure and expression safety
                         const validation = validateModuleData(moduleData);
@@ -2175,20 +2238,25 @@ const menuAPI = (function() {
             markAsFailed();
         } else {
             // v2: fetch by the manifest file path; legacy: fetch modules/<category>/<filename>.
+            const safeCategory = isSafeRelativeAssetPath(category);
+            const safeFilename = isSafeRelativeAssetPath(filename);
             const fetchPromise = (meta && meta.file)
                 ? fetchModuleFile(meta.file)
-                : fetch('modules/' + category + '/' + encodeURIComponent(filename))
-                    .then(response => {
-                        if (!response.ok) {
-                            const altUrl = 'modules/' + category + '/' + filename.replace(/\s+/g, '_');
-                            return fetch(altUrl);
-                        }
-                        return response;
-                    })
-                    .then(response => {
-                        if (!response.ok) throw new Error('Network response not ok for ' + filename);
-                        return response.json();
-                    });
+                : (!safeCategory || !safeFilename)
+                    ? Promise.reject(new Error('Unsafe module path: ' + category + '/' + filename))
+                    : fetch('modules/' + encodeModulePath(category) + '/' + encodeModulePath(filename))
+                        .then(response => {
+                            if (!response.ok) {
+                                const altFile = filename.trim().split('/').map(s => s.replace(/\s+/g, '_')).join('/');
+                                const altUrl = 'modules/' + encodeModulePath(category) + '/' + encodeModulePath(altFile);
+                                return fetch(altUrl);
+                            }
+                            return response;
+                        })
+                        .then(response => {
+                            if (!response.ok) throw new Error('Network response not ok for ' + filename);
+                            return response.json();
+                        });
             fetchPromise
                 .then((data: unknown) => {
                     if (!isInputScore(data)) throw new Error('Invalid module file');
@@ -2790,18 +2858,13 @@ const menuAPI = (function() {
         return separator;
     }
 
-    // Ensure the viewport meta opts out of default touch gestures (mobile pan/zoom).
+    // Ensure a valid viewport meta exists (touch panning is controlled via CSS touch-action).
     function ensureLibraryViewport() {
         const metaTag = document.querySelector('meta[name="viewport"]');
-        if (metaTag) {
-            const content = metaTag.getAttribute('content') ?? '';
-            if (!content.includes('touch-action=none')) {
-                metaTag.setAttribute('content', content + ', touch-action=none');
-            }
-        } else {
+        if (!metaTag) {
             const newMeta = document.createElement('meta');
             newMeta.name = 'viewport';
-            newMeta.content = 'width=device-width, initial-scale=1.0, user-scalable=no, touch-action=none';
+            newMeta.content = 'width=device-width, initial-scale=1.0';
             document.head.appendChild(newMeta);
         }
     }
@@ -3142,11 +3205,20 @@ const menuAPI = (function() {
             fileInput.addEventListener('change', function(event) {
                 const file = fileInput.files?.[0];
                 if (!file) return;
+                const MAX_UI_STATE_BYTES = 10 * 1024 * 1024;
+                if (file.size > MAX_UI_STATE_BYTES) {
+                    showNotification('UI state file too large (max 10 MB)', 'error');
+                    return;
+                }
                 const reader = new FileReader();
                 reader.onload = function(e) {
                     let uiState: unknown;
                     try {
-                        uiState = JSON.parse(String(reader.result));
+                        const safety = inspectJsonSafety(String(reader.result ?? ''), MAX_UI_STATE_BYTES, 32);
+                        if (!safety.ok) {
+                            throw new Error(safety.error);
+                        }
+                        uiState = safety.value;
                         if (!isLibraryLayout(uiState) || uiState.categories.length === 0) {
                             throw new Error('Invalid UI state format');
                         }

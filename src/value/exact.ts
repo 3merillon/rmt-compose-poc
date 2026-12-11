@@ -72,6 +72,9 @@ function baseText(b: RadicalBase): string {
 
 const sumLabels = new WeakMap<Irrational, string>();
 const periodDepths = new WeakMap<Irrational, number>();
+const numberCache = new WeakMap<Irrational, number>();
+const MAX_RADICAL_BOUNDS_CACHE = 512;
+const radicalBoundsCache = new Map<string, Bounds | null>();
 
 export function radicalText([b, e]: Radical): string {
   return `${baseText(b)}^(${e.s * e.n}/${e.d})`;
@@ -113,6 +116,24 @@ export function kindOf(v: MaybeValue) {
 // ---------------------------------------------------------------------------
 // BigInt helpers
 // ---------------------------------------------------------------------------
+
+function bigBitLen(n: bigint): number {
+  const a = n < 0n ? -n : n;
+  return a === 0n ? 0 : a.toString(2).length;
+}
+
+function exceedsRatBits(f: Fraction): boolean {
+  return BigInt(bigBitLen(f.n) + bigBitLen(f.d)) > MAX_POW_RESULT_BITS;
+}
+
+function bigLog2(n: bigint): number {
+  if (n <= 0n) return NaN;
+  const bits = bigBitLen(n);
+  if (bits <= 53) return Math.log2(Number(n));
+  const shift = BigInt(bits - 53);
+  const top = Number(n >> shift);
+  return (bits - 53) + Math.log2(top);
+}
 
 function cappedPow(base: bigint, exp: bigint) {
   if (exp === 0n) return 1n;
@@ -169,13 +190,17 @@ function factor(n: bigint, into: Map<bigint, bigint>, sign: bigint): void {
  */
 function normalizeTerm(c: Fraction, factors: Iterable<Radical>): Term | null {
   let num = c.s * c.n, den = c.d;
+  if (BigInt(bigBitLen(num) + bigBitLen(den)) > MAX_POW_RESULT_BITS) return null;
   const rad: Radical[] = [];
   // Independently evaluated sums from different notes have different object identities.
   const bases = new Map<bigint | string, Radical>();
   for (const [b, e] of factors) {
+    if (exceedsRatBits(e)) return null;
     const key = typeof b === 'bigint' ? b : baseText(b);
     const previous = bases.get(key);
-    bases.set(key, [b, previous ? previous[1].add(e) : e]);
+    const nextExp = previous ? previous[1].add(e) : e;
+    if (exceedsRatBits(nextExp)) return null;
+    bases.set(key, [b, nextExp]);
   }
   for (const [b, e] of bases.values()) {
     if (e.n === 0n) continue;
@@ -191,7 +216,9 @@ function normalizeTerm(c: Fraction, factors: Iterable<Radical>): Term | null {
     if (q !== 0n) {
       const p = cappedPow(b, q < 0n ? -q : q);
       if (p === null) return null;
+      if (BigInt(bigBitLen(num) + bigBitLen(den) + bigBitLen(p)) > MAX_POW_RESULT_BITS * 2n) return null;
       if (q > 0n) num *= p; else den *= p;
+      if (BigInt(bigBitLen(num) + bigBitLen(den)) > MAX_POW_RESULT_BITS) return null;
     }
     if (r.n !== 0n) rad.push([b, r]);
   }
@@ -213,8 +240,12 @@ function fromTerms(list: Term[]): Algebraic | null {
   const byKey = new Map<string, Term>();
   for (const t of list) {
     const prev = byKey.get(t.key);
-    if (prev) byKey.set(t.key, makeTermKeyed(prev.c.add(t.c), prev.rad, t.key));
-    else byKey.set(t.key, t);
+    if (prev) {
+      if (exceedsRatBits(prev.c) || exceedsRatBits(t.c)) return null;
+      const sum = prev.c.add(t.c);
+      if (exceedsRatBits(sum)) return null;
+      byKey.set(t.key, makeTermKeyed(sum, prev.rad, t.key));
+    } else byKey.set(t.key, t);
   }
   const terms = [...byKey.values()].filter((t) => t.c.n !== 0n);
   if (terms.length === 0) return ZERO;
@@ -273,14 +304,22 @@ export function toNumber(v: MaybeValue, fallback = 0): number {
   if (v == null) return fallback;
   if (v.kind === undefined) return fracToNumber(v, fallback);
   if (v.kind === 'approx') return fracToNumber(v.frac, fallback);
+  const cached = numberCache.get(v);
+  if (cached !== undefined) return Number.isFinite(cached) ? cached : fallback;
   let sum = 0;
   let magnitude = 0;
   for (const t of v.terms) {
     let x = fracToNumber(t.c, 0);
-    for (const [b, e] of t.rad) x *= Math.pow(typeof b === 'bigint' ? Number(b) : toNumber(b, NaN), fracToNumber(e));
+    for (const [b, e] of t.rad) {
+      const exp = fracToNumber(e);
+      x *= typeof b === 'bigint'
+        ? (bigBitLen(b) > 1020 ? Math.pow(2, bigLog2(b) * exp) : Math.pow(Number(b), exp))
+        : Math.pow(toNumber(b, NaN), exp);
+    }
     sum += x;
     magnitude += Math.abs(x);
   }
+  let result = sum;
   // A compound period can be a very small positive difference. Recover its
   // scale before using it as the base of a floating-point playback value.
   if (Math.abs(sum) < 1e-8 * magnitude) {
@@ -289,11 +328,15 @@ export function toNumber(v: MaybeValue, fallback = 0): number {
       if (!bounds) break;
       const [lo, hi] = bounds;
       const middle = lo + hi;
-      if (((hi - lo) << 54n) <= (middle < 0n ? -middle : middle))
-        return fracToNumber(new Fraction(middle, 2n << bits), fallback);
+      if (((hi - lo) << 54n) <= (middle < 0n ? -middle : middle)) {
+        result = fracToNumber(new Fraction(middle, 2n << bits), NaN);
+        break;
+      }
     }
   }
-  return Number.isFinite(sum) ? sum : fallback;
+  const stored = Number.isFinite(result) ? result : NaN;
+  numberCache.set(v, stored);
+  return Number.isFinite(stored) ? stored : fallback;
 }
 
 // A double's exact value as a Fraction (m × 2^e), so toNumber(shadow) gives the double back.
@@ -345,26 +388,60 @@ function dyadicBounds(v: Algebraic, bits: bigint, cache = new Map<Irrational, Bo
   for (const t of terms) {
     let lo = unit, hi = unit;
     for (const [b, e] of t.rad) {
-      let bounds: Bounds | null;
-      if (typeof b === 'bigint') bounds = [b * unit, b * unit];
-      else {
+      let lower: bigint;
+      let upper: bigint;
+      if (typeof b === 'bigint') {
+        if (b <= 0n) return null;
+        let cacheKey: string | null = null;
+        if (bigBitLen(b) <= 3400) {
+          const bStr = String(b);
+          if (bStr.length <= 1024) cacheKey = `${bStr}:${e.s * e.n}/${e.d}:${bits}`;
+        }
+        if (cacheKey !== null && radicalBoundsCache.has(cacheKey)) {
+          const hit = radicalBoundsCache.get(cacheKey);
+          if (!hit) return null;
+          [lower, upper] = hit;
+        } else {
+          const shift = bits * (e.d - e.s * e.n);
+          let entry: Bounds | null = null;
+          if (bits * e.d <= MAX_POW_RESULT_BITS && shift <= MAX_POW_RESULT_BITS && -shift <= MAX_POW_RESULT_BITS) {
+            const power = cappedPow(b * unit, e.n);
+            if (power !== null) {
+              let n = e.s > 0n ? power : 1n, d = e.s > 0n ? 1n : power;
+              if (shift >= 0n) n <<= shift; else d <<= -shift;
+              const root = floorNthRoot(n / d, e.d);
+              entry = [root, root + 1n];
+            }
+          }
+          if (cacheKey !== null) {
+            if (radicalBoundsCache.size >= MAX_RADICAL_BOUNDS_CACHE) {
+              const oldest = radicalBoundsCache.keys().next().value;
+              if (oldest !== undefined) radicalBoundsCache.delete(oldest);
+            }
+            radicalBoundsCache.set(cacheKey, entry);
+          }
+          if (!entry) return null;
+          [lower, upper] = entry;
+        }
+      } else {
         if (!cache.has(b)) cache.set(b, dyadicBounds(b, bits, cache));
-        bounds = cache.get(b) ?? null;
+        const bounds = cache.get(b) ?? null;
+        if (!bounds || bounds[0] <= 0n) return null;
+        // floor(unit * (x / unit)^(p/q)) by raising to q before taking the integer root.
+        const shift = bits * (e.d - e.s * e.n);
+        if (bits * e.d > MAX_POW_RESULT_BITS || shift > MAX_POW_RESULT_BITS || -shift > MAX_POW_RESULT_BITS) return null;
+        const rootAt = (x: bigint) => {
+          const power = cappedPow(x, e.n);
+          if (power === null) return null;
+          let n = e.s > 0n ? power : 1n, d = e.s > 0n ? 1n : power;
+          if (shift >= 0n) n <<= shift; else d <<= -shift;
+          return floorNthRoot(n / d, e.d);
+        };
+        const left = rootAt(bounds[0]), right = bounds[0] === bounds[1] ? left : rootAt(bounds[1]);
+        if (left === null || right === null) return null;
+        lower = e.s > 0n ? left : right;
+        upper = (e.s > 0n ? right : left) + 1n;
       }
-      if (!bounds || bounds[0] <= 0n) return null;
-      // floor(unit * (x / unit)^(p/q)) by raising to q before taking the integer root.
-      const shift = bits * (e.d - e.s * e.n);
-      if (bits * e.d > MAX_POW_RESULT_BITS || shift > MAX_POW_RESULT_BITS || -shift > MAX_POW_RESULT_BITS) return null;
-      const rootAt = (x: bigint) => {
-        const power = cappedPow(x, e.n);
-        if (power === null) return null;
-        let n = e.s > 0n ? power : 1n, d = e.s > 0n ? 1n : power;
-        if (shift >= 0n) n <<= shift; else d <<= -shift;
-        return floorNthRoot(n / d, e.d);
-      };
-      const left = rootAt(bounds[0]), right = bounds[0] === bounds[1] ? left : rootAt(bounds[1]);
-      if (left === null || right === null) return null;
-      const lower = e.s > 0n ? left : right, upper = (e.s > 0n ? right : left) + 1n;
       lo = lo * lower / unit;
       hi = (hi * upper + unit - 1n) / unit;
     }
@@ -390,10 +467,54 @@ function sumSign(v: Irrational): -1 | 0 | 1 {
 // Arithmetic
 // ---------------------------------------------------------------------------
 
+const MAX_MUL_INPUT_BITS = Number(MAX_POW_RESULT_BITS) * 2;
+
+function safeApproxAdd(a: ExactValue, b: ExactValue): Approx {
+  const sa = shadow(a), sb = shadow(b);
+  if (exceedsRatBits(sa) || exceedsRatBits(sb)) {
+    return approxFromNumber(toNumber(a, NaN) + toNumber(b, NaN));
+  }
+  const res = sa.add(sb);
+  return exceedsRatBits(res) ? approxFromNumber(fracToNumber(res, NaN)) : new Approx(res);
+}
+
+function safeApproxMul(a: ExactValue, b: ExactValue): Approx {
+  const sa = shadow(a), sb = shadow(b);
+  if (
+    exceedsRatBits(sa) ||
+    exceedsRatBits(sb) ||
+    bigBitLen(sa.n) + bigBitLen(sb.n) + bigBitLen(sa.d) + bigBitLen(sb.d) > MAX_MUL_INPUT_BITS
+  ) {
+    return approxFromNumber(toNumber(a, NaN) * toNumber(b, NaN));
+  }
+  const res = sa.mul(sb);
+  return exceedsRatBits(res) ? approxFromNumber(fracToNumber(res, NaN)) : new Approx(res);
+}
+
+function safeApproxDiv(a: ExactValue, b: ExactValue): Approx {
+  const sa = shadow(a), sb = shadow(b);
+  if (sb.n === 0n) return approxFromNumber(NaN);
+  if (
+    exceedsRatBits(sa) ||
+    exceedsRatBits(sb) ||
+    bigBitLen(sa.n) + bigBitLen(sb.d) + bigBitLen(sa.d) + bigBitLen(sb.n) > MAX_MUL_INPUT_BITS
+  ) {
+    return approxFromNumber(toNumber(a, NaN) / toNumber(b, NaN));
+  }
+  const res = sa.div(sb);
+  return exceedsRatBits(res) ? approxFromNumber(fracToNumber(res, NaN)) : new Approx(res);
+}
+
 export function add(a: ExactValue, b: ExactValue): ExactValue {
-  if (a.kind === undefined && b.kind === undefined) return a.add(b);
-  if (a.kind === 'approx' || b.kind === 'approx') return new Approx(shadow(a).add(shadow(b)));
-  return fromTerms([...termsOf(a), ...termsOf(b)]) ?? new Approx(shadow(a).add(shadow(b)));
+  if (a.kind === undefined && b.kind === undefined) {
+    if (exceedsRatBits(a) || exceedsRatBits(b)) {
+      return approxFromNumber(fracToNumber(a, NaN) + fracToNumber(b, NaN));
+    }
+    const res = a.add(b);
+    return exceedsRatBits(res) ? approxFromNumber(fracToNumber(res, NaN)) : res;
+  }
+  if (a.kind === 'approx' || b.kind === 'approx') return safeApproxAdd(a, b);
+  return fromTerms([...termsOf(a), ...termsOf(b)]) ?? safeApproxAdd(a, b);
 }
 
 export function neg(a: ExactValue): ExactValue {
@@ -411,23 +532,36 @@ export function mul(a: ExactValue, b: ExactValue): ExactValue {
 }
 
 function multiply(a: ExactValue, b: ExactValue, collectPeriods: boolean): ExactValue {
-  if (a.kind === undefined && b.kind === undefined) return a.mul(b);
-  if (a.kind === 'approx' || b.kind === 'approx') return new Approx(shadow(a).mul(shadow(b)));
+  if (a.kind === undefined && b.kind === undefined) {
+    if (
+      exceedsRatBits(a) ||
+      exceedsRatBits(b) ||
+      bigBitLen(a.n) + bigBitLen(b.n) + bigBitLen(a.d) + bigBitLen(b.d) > MAX_MUL_INPUT_BITS
+    ) {
+      return approxFromNumber(fracToNumber(a, NaN) * fracToNumber(b, NaN));
+    }
+    const res = a.mul(b);
+    return exceedsRatBits(res) ? approxFromNumber(fracToNumber(res, NaN)) : res;
+  }
+  if (a.kind === 'approx' || b.kind === 'approx') return safeApproxMul(a, b);
   const ta = collectPeriods ? multiplicands(a, b) : termsOf(a);
   const tb = collectPeriods ? multiplicands(b, a) : termsOf(b);
-  if (ta.length * tb.length > MAX_TERMS * MAX_TERMS) return new Approx(shadow(a).mul(shadow(b)));
+  if (ta.length * tb.length > MAX_TERMS * MAX_TERMS) return safeApproxMul(a, b);
   const out = [];
   for (const x of ta) for (const y of tb) {
+    if (bigBitLen(x.c.n) + bigBitLen(y.c.n) + bigBitLen(x.c.d) + bigBitLen(y.c.d) > MAX_MUL_INPUT_BITS) {
+      return safeApproxMul(a, b);
+    }
     const t = normalizeTerm(x.c.mul(y.c), [...x.rad, ...y.rad]);
-    if (t === null) return new Approx(shadow(a).mul(shadow(b)));
+    if (t === null) return safeApproxMul(a, b);
     if (t.rad.some(([base]) => typeof base !== 'bigint')) {
       const expanded = expandPeriods(t);
       if (ta.length === 1 && tb.length === 1) return expanded;
-      if (isApprox(expanded)) return new Approx(shadow(a).mul(shadow(b)));
+      if (isApprox(expanded)) return safeApproxMul(a, b);
       out.push(...termsOf(expanded));
     } else out.push(t);
   }
-  return fromTerms(out) ?? new Approx(shadow(a).mul(shadow(b)));
+  return fromTerms(out) ?? safeApproxMul(a, b);
 }
 
 /** 1 / (single term): coefficient inverted, exponents negated and renormalized. */
@@ -436,14 +570,25 @@ function invertTerm(t: Term) {
   return normalizeTerm(ONE.div(t.c), bases);
 }
 
-/** a / b; the caller has ruled out b = 0. */
+/** a / b; returns approximate NaN (0) when b is zero. */
 export function div(a: ExactValue, b: ExactValue): ExactValue {
-  if (a.kind === undefined && b.kind === undefined) return a.div(b);
-  if (a.kind === 'approx' || b.kind === 'approx') return new Approx(shadow(a).div(shadow(b)));
+  if (isZero(b)) return approxFromNumber(NaN);
+  if (a.kind === undefined && b.kind === undefined) {
+    if (
+      exceedsRatBits(a) ||
+      exceedsRatBits(b) ||
+      bigBitLen(a.n) + bigBitLen(b.d) + bigBitLen(a.d) + bigBitLen(b.n) > MAX_MUL_INPUT_BITS
+    ) {
+      return approxFromNumber(fracToNumber(a, NaN) / fracToNumber(b, NaN));
+    }
+    const res = a.div(b);
+    return exceedsRatBits(res) ? approxFromNumber(fracToNumber(res, NaN)) : res;
+  }
+  if (a.kind === 'approx' || b.kind === 'approx') return safeApproxDiv(a, b);
   const tb = termsOf(b);
   if (isIrrational(b) && tb.length > 1) return mul(a, pow(b, ONE.neg()));
   const inv = invertTerm(tb[0]);
-  if (inv === null) return new Approx(shadow(a).div(shadow(b)));
+  if (inv === null) return safeApproxDiv(a, b);
   return mul(a, fromTerms([inv]));
 }
 
@@ -465,7 +610,9 @@ function rationalPow(base: Fraction, e: Fraction): ExactValue {
   if (e.d === 1n) {
     const k = en < 0n ? -en : en;
     const n = cappedPow(base.s * base.n, k), d = cappedPow(base.d, k);
-    if (n === null || d === null) return approxFromNumber(Math.pow(fracToNumber(base), Number(en)));
+    if (n === null || d === null || BigInt(bigBitLen(n) + bigBitLen(d)) > MAX_POW_RESULT_BITS) {
+      return approxFromNumber(Math.pow(fracToNumber(base), Number(en)));
+    }
     return en > 0n ? new Fraction(n, d) : new Fraction(d, n);
   }
   // Sign: an odd root keeps it, an even root of a negative is not real
@@ -474,19 +621,34 @@ function rationalPow(base: Fraction, e: Fraction): ExactValue {
     if ((e.d & 1n) === 0n) return approxFromNumber(NaN);
     if ((en & 1n) !== 0n) sign = -1n;
   }
-  // Perfect root first (keeps the result rational without factoring)
-  const k = en < 0n ? -en : en;
-  const pn = cappedPow(base.n, k), pd = cappedPow(base.d, k);
-  if (pn !== null && pd !== null) {
-    const rn = exactNthRoot(pn, e.d), rd = exactNthRoot(pd, e.d);
-    if (rn !== null && rd !== null) return en > 0n ? new Fraction(sign * rn, rd) : new Fraction(sign * rd, rn);
+  // Perfect root first for bases beyond trial-division range (keeps the result rational without factoring)
+  if (base.n > FACTOR_LIMIT || base.d > FACTOR_LIMIT) {
+    const k = en < 0n ? -en : en;
+    const pn = cappedPow(base.n, k), pd = cappedPow(base.d, k);
+    if (pn !== null && pd !== null) {
+      const rn = exactNthRoot(pn, e.d), rd = exactNthRoot(pd, e.d);
+      if (rn !== null && rd !== null) return en > 0n ? new Fraction(sign * rn, rd) : new Fraction(sign * rd, rn);
+    }
   }
-  // Factor |base| and raise each prime
+  // Factor |base| and raise each prime; extract exact e.d-th roots of large unfactored cofactors
   const exps = new Map<bigint, bigint>();
   factor(base.n, exps, 1n);
   factor(base.d, exps, -1n);
-  const bases = new Map<bigint, Fraction>();
-  for (const [p, m] of exps) if (m !== 0n) bases.set(p, new Fraction(m).mul(e));
+  const bases: Radical[] = [];
+  for (const [p, m] of exps) {
+    if (m === 0n) continue;
+    let radBase = p;
+    let mult = m;
+    if (radBase > FACTOR_LIMIT && e.d > 1n) {
+      while (e.d < BigInt(bigBitLen(radBase))) {
+        const root = exactNthRoot(radBase, e.d);
+        if (root === null) break;
+        radBase = root;
+        mult *= e.d;
+      }
+    }
+    bases.push([radBase, new Fraction(mult).mul(e)]);
+  }
   const t = normalizeTerm(new Fraction(sign), bases);
   if (t === null) return approxFromNumber(Math.pow(fracToNumber(base), Number(en) / Number(e.d)));
   return fromTerms([t]);
@@ -563,9 +725,15 @@ export function compare(a: ExactValue, b: ExactValue): number {
     return c < 0 ? -1 : c > 0 ? 1 : 0;
   }
   const diff = sub(a, b);
-  if (isIrrational(diff)) return sumSign(diff);
+  if (isIrrational(diff)) {
+    const s = sumSign(diff);
+    if (s !== 0) return s;
+    const c = shadow(a).compare(shadow(b));
+    return c < 0 ? -1 : c > 0 ? 1 : 0;
+  }
   if (isRational(diff)) return diff.compare(0);
-  return shadow(a).compare(shadow(b));
+  const c = shadow(a).compare(shadow(b));
+  return c < 0 ? -1 : c > 0 ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------

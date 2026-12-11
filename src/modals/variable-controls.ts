@@ -41,12 +41,16 @@ function pauseIfPlaying() {
 // Every note's evaluated variables, for evaluating a free-standing expression
 function buildEvalCache(moduleInstance: Module) {
   const cache = new Map<number, Partial<EvaluationRecord>>();
-  for (const id in moduleInstance?.notes || {}) {
-    const n = moduleInstance.notes[id];
-    if (!n || typeof n.getVariable !== 'function') continue;
-    const rec: Partial<EvaluationRecord> = {};
-    try { for (const v of EXPRESSION_VARS) rec[v] = n.getVariable(v); } catch {}
-    cache.set(parseInt(id, 10), rec);
+  const notes = moduleInstance?.notes;
+  if (notes) {
+    for (const id in notes) {
+      if (!Object.hasOwn(notes, id)) continue;
+      const n = notes[id];
+      if (!n || typeof n.getVariable !== 'function') continue;
+      const rec: Partial<EvaluationRecord> = {};
+      try { for (const v of EXPRESSION_VARS) rec[v] = n.getVariable(v); } catch {}
+      cache.set(parseInt(id, 10), rec);
+    }
   }
   return cache;
 }

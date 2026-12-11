@@ -11,6 +11,7 @@
 import type { OverflowResolution, PlacementPlan } from '../module-placement.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
 import { settingsStore } from '../settings/settings-store.ts';
+import { bindModalStack } from './modal-stack.ts';
 
 export interface OverflowChoiceResult {
   resolution: OverflowResolution;
@@ -140,6 +141,7 @@ export function promptDropOverflow(
     });
 
     let settled = false;
+    let unbindStack: (() => void) | null = null;
     const finish = (resolution: OverflowResolution) => {
       if (settled) return;
       settled = true;
@@ -151,25 +153,20 @@ export function promptDropOverflow(
           if (alignBox) settingsStore.set('library.alignBackwardShiftToMeasure', alignToMeasure);
         } catch {}
       }
-      document.removeEventListener('keydown', onKey, true);
+      unbindStack?.();
+      unbindStack = null;
       dismissDropOverflowPopover();
       resolve({ resolution, alignToMeasure });
     };
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        finish('cancel');
-      }
-    };
     activeCancel = () => {
       if (settled) return;
       settled = true;
-      document.removeEventListener('keydown', onKey, true);
+      unbindStack?.();
+      unbindStack = null;
       resolve({ resolution: 'cancel', alignToMeasure: false });
     };
-    document.addEventListener('keydown', onKey, true);
+    unbindStack = bindModalStack(overlay, () => finish('cancel'));
 
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay) finish('cancel');

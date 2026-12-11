@@ -9,9 +9,17 @@ import { settingsStore } from '../settings/settings-store.ts';
 const JI_5: readonly number[] = [1, 16/15, 9/8, 6/5, 5/4, 4/3, 45/32, 3/2, 8/5, 5/3, 16/9, 15/8];
 const JI_7: readonly number[] = [1, 16/15, 9/8, 6/5, 5/4, 4/3, 7/5, 3/2, 8/5, 5/3, 7/4, 15/8];
 
+interface HeldVoice {
+  inputId: string;
+  ch: number;
+  key: number;
+  voice: Voice;
+  gain: GainNode;
+}
+
 let midiAccess: MIDIAccess | null = null;
 let tuningMode: '12-tet' | 'ji-5' | 'ji-7' = 'ji-5';
-const held = new Map<number, { voice: Voice; gain: GainNode }>();
+const held = new Map<string, HeldVoice>();
 
 export function setWebMidiTuningMode(mode: '12-tet' | 'ji-5' | 'ji-7'): void {
   tuningMode = mode;
@@ -21,10 +29,19 @@ export function getWebMidiTuningMode() {
   return tuningMode;
 }
 
+export function panicWebMidi(): void {
+  for (const heldKey of [...held.keys()]) {
+    stopKey(heldKey);
+  }
+}
+
 function keyToFrequency(key: number): number {
   const ref = 440 * Math.pow(2, (key - 69) / 12);
   if (tuningMode === '12-tet' || held.size === 0) return ref;
-  const lowestKey = Math.min(key, ...held.keys());
+  let lowestKey = key;
+  for (const entry of held.values()) {
+    if (entry.key < lowestKey) lowestKey = entry.key;
+  }
   if (key === lowestKey) return ref;
   const baseHz = 440 * Math.pow(2, (lowestKey - 69) / 12);
   const diff = key - lowestKey;
@@ -34,17 +51,29 @@ function keyToFrequency(key: number): number {
   return baseHz * table[pc] * Math.pow(2, oct);
 }
 
-function handleMessage(ev: MIDIMessageEvent): void {
+function handleMessage(inputId: string, ev: MIDIMessageEvent): void {
   const d = ev.data;
   if (!d || d.length < 2) return;
   const hi = d[0] & 0xF0;
+  const ch = d[0] & 0x0F;
   const key = d[1];
   const vel = d[2] ?? 0;
-  const { audioContext, instrumentManager, generalVolumeGainNode } = audioEngine.nodes();
 
+  if (hi === 0xB0 && (key === 120 || key === 123)) {
+    // CC 120 (All Sound Off) / CC 123 (All Notes Off) per input & channel.
+    for (const [heldKey, entry] of [...held.entries()]) {
+      if (entry.inputId === inputId && entry.ch === ch) {
+        stopKey(heldKey);
+      }
+    }
+    return;
+  }
+
+  const heldKey = `${inputId}:${ch}:${key}`;
   if (hi === 0x90 && vel > 0) {
+    const { audioContext, instrumentManager, generalVolumeGainNode } = audioEngine.nodes();
     if (audioContext.state === 'suspended') void audioContext.resume();
-    stopKey(key);
+    stopKey(heldKey);
     const inst = settingsStore.get('audio')?.defaultInstrument || 'piano';
     const hz = keyToFrequency(key);
     const voice = instrumentManager.createOscillator(inst, hz);
@@ -56,16 +85,16 @@ function handleMessage(ev: MIDIMessageEvent): void {
     voice.connect(gain);
     gain.connect(generalVolumeGainNode);
     voice.start(now);
-    held.set(key, { voice, gain });
+    held.set(heldKey, { inputId, ch, key, voice, gain });
   } else if (hi === 0x80 || (hi === 0x90 && vel === 0)) {
-    stopKey(key);
+    stopKey(heldKey);
   }
 }
 
-function stopKey(key: number): void {
-  const entry = held.get(key);
+function stopKey(heldKey: string): void {
+  const entry = held.get(heldKey);
   if (!entry) return;
-  held.delete(key);
+  held.delete(heldKey);
   try {
     const { audioContext } = audioEngine.nodes();
     const now = audioContext.currentTime;
@@ -75,16 +104,48 @@ function stopKey(key: number): void {
     g.exponentialRampToValueAtTime(0.0001, now + 0.14);
     entry.voice.stop(now + 0.16);
   } catch {}
+  setTimeout(() => {
+    try { entry.gain.disconnect(); } catch {}
+  }, 260);
+}
+
+function releaseInputVoices(inputId: string): void {
+  for (const [heldKey, entry] of [...held.entries()]) {
+    if (entry.inputId === inputId) {
+      stopKey(heldKey);
+    }
+  }
+}
+
+function bindInput(input: MIDIInput): void {
+  const inputId = input.id || input.name || 'default';
+  input.onmidimessage = (ev) => handleMessage(inputId, ev);
 }
 
 export async function connectWebMidi(): Promise<{ inputNames: string[] }> {
   if (typeof navigator === 'undefined' || typeof navigator.requestMIDIAccess !== 'function') {
     throw new Error('Web MIDI API is not supported in this browser (try Chrome/Edge desktop).');
   }
-  midiAccess = await navigator.requestMIDIAccess();
+  const access = await navigator.requestMIDIAccess();
+  if (midiAccess && midiAccess !== access) {
+    midiAccess.onstatechange = null;
+  }
+  midiAccess = access;
+  midiAccess.onstatechange = (ev: MIDIConnectionEvent) => {
+    const port = ev.port;
+    if (!port || port.type !== 'input') return;
+    const input = port as MIDIInput;
+    const inputId = input.id || input.name || 'default';
+    if (input.state === 'connected') {
+      bindInput(input);
+    } else if (input.state === 'disconnected') {
+      input.onmidimessage = null;
+      releaseInputVoices(inputId);
+    }
+  };
   const names: string[] = [];
   for (const input of midiAccess.inputs.values()) {
-    input.onmidimessage = handleMessage;
+    bindInput(input);
     names.push(input.name || 'MIDI Device');
   }
   return { inputNames: names };

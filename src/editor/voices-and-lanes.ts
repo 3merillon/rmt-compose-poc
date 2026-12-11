@@ -5,24 +5,26 @@
  */
 import { getPlayerBridge } from '../store/player-bridge.ts';
 import { getInstrumentManager } from '../store/app-state.ts';
+import { getChannelMixSnapshot, toggleChannelMute, toggleChannelSolo } from '../audio/studio-mixer.ts';
+import { bindModalStack } from '../ui/modal-stack.ts';
 import { isMeasureNote } from '../note.ts';
-import type { ScoreFields } from '../model-types.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
 import * as X from '../value/exact.ts';
 
 let voiceModal: HTMLDivElement | null = null;
+let closeActiveVoices: (() => void) | null = null;
 let lanesDrawer: HTMLElement | null = null;
-let activeLane: 'amplitude' | 'attack' | 'release' | 'pan' | 'brightness' = 'amplitude';
+let activeLane: 'amplitude' | 'attack' | 'release' = 'amplitude';
+let initialized = false;
 
-function toggleVoicesModal(force?: boolean): void {
+function toggleVoicesModal(force?: boolean, isRefresh = false): void {
   const shouldOpen = force ?? !voiceModal;
   if (!shouldOpen) {
-    voiceModal?.remove();
-    voiceModal = null;
+    closeActiveVoices?.();
     return;
   }
-  voiceModal?.remove();
+  closeActiveVoices?.();
   const bridge = getPlayerBridge();
   const mod = bridge?.getModule();
   if (!bridge || !mod) return;
@@ -38,7 +40,6 @@ function toggleVoicesModal(force?: boolean): void {
     arr.push(id);
     groups.set(inst, arr);
   }
-  const filter = bridge.getVoiceFilter();
   const allInsts = getInstrumentManager()?.getAvailableInstruments() ?? ['sine-wave', 'piano', 'violin', 'organ'];
 
   const overlay = document.createElement('div');
@@ -47,18 +48,20 @@ function toggleVoicesModal(force?: boolean): void {
     <section class="rmt-modal-card wide" role="dialog" aria-modal="true" aria-label="Voices and Layers">
       <div class="rmt-modal-head">
         <h3>Voices &amp; Layers (${groups.size})</h3>
-        <button type="button" class="rmt-close-x" data-close>×</button>
+        <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
       </div>
       <div class="rmt-modal-body">
-        ${groups.size === 0 ? '<div class="rmt-lib-foot-muted">No sounding notes yet.</div>' : [...groups.entries()].map(([inst, ids]) => `
+        ${groups.size === 0 ? '<div class="rmt-lib-foot-muted">No sounding notes yet.</div>' : [...groups.entries()].map(([inst, ids]) => {
+          const snap = getChannelMixSnapshot(inst);
+          return `
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:9px;background:var(--v3-surface-2);border:1px solid var(--v3-border)">
             <div>
               <strong style="text-transform:capitalize">${escapeHtml(inst)}</strong>
               <span style="color:var(--v3-muted);font-size:11px;margin-left:6px">${ids.length} note${ids.length === 1 ? '' : 's'}</span>
             </div>
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
-              <button type="button" class="rmt-ms-btn mute ${filter.muted.has(inst) ? 'active' : ''}" data-vact="mute" data-inst="${escapeHtml(inst)}" style="padding:0 10px">M</button>
-              <button type="button" class="rmt-ms-btn solo ${filter.solo.has(inst) ? 'active' : ''}" data-vact="solo" data-inst="${escapeHtml(inst)}" style="padding:0 10px">S</button>
+              <button type="button" class="rmt-ms-btn mute ${snap.mute ? 'active' : ''}" data-vact="mute" data-inst="${escapeHtml(inst)}" style="padding:0 10px">M</button>
+              <button type="button" class="rmt-ms-btn solo ${snap.solo ? 'active' : ''}" data-vact="solo" data-inst="${escapeHtml(inst)}" style="padding:0 10px">S</button>
               <button type="button" class="rmt-btn-sec" data-vact="select" data-inst="${escapeHtml(inst)}">Select</button>
               <select class="rmt-lib-select" data-vinst="${escapeHtml(inst)}" aria-label="Reassign ${escapeHtml(inst)}">
                 ${allInsts.map((name) => `<option value="${escapeHtml(name)}" ${name === inst ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('')}
@@ -66,7 +69,8 @@ function toggleVoicesModal(force?: boolean): void {
               <input type="color" value="#ffa800" data-vcol="${escapeHtml(inst)}" title="Recolor entire voice" style="width:28px;height:28px;border:none;background:none;cursor:pointer">
             </div>
           </div>
-        `).join('')}
+        `;
+        }).join('')}
       </div>
       <div class="rmt-modal-foot">
         <button type="button" class="rmt-btn-sec" data-close>Close</button>
@@ -76,18 +80,16 @@ function toggleVoicesModal(force?: boolean): void {
   document.body.appendChild(overlay);
   voiceModal = overlay;
 
-  const onDocKey = (e: KeyboardEvent) => {
-    if (e.key !== 'Escape' || !overlay.isConnected) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    close();
-  };
+  let unbindStack: (() => void) | null = null;
   const close = () => {
-    document.removeEventListener('keydown', onDocKey, true);
+    unbindStack?.();
+    unbindStack = null;
     overlay.remove();
-    voiceModal = null;
+    if (voiceModal === overlay) voiceModal = null;
+    if (closeActiveVoices === close) closeActiveVoices = null;
   };
-  document.addEventListener('keydown', onDocKey, true);
+  closeActiveVoices = close;
+  unbindStack = bindModalStack(overlay, close, { restoreFocus: !isRefresh });
   overlay.addEventListener('click', (e) => { if (e.target === overlay || (e.target as HTMLElement).closest('[data-close]')) close(); });
 
   overlay.querySelectorAll<HTMLButtonElement>('[data-vact]').forEach((btn) => {
@@ -98,15 +100,11 @@ function toggleVoicesModal(force?: boolean): void {
         bridge.setMultiSelection(ids);
         close();
       } else if (btn.dataset.vact === 'mute') {
-        const f = bridge.getVoiceFilter();
-        if (f.muted.has(inst)) f.muted.delete(inst); else f.muted.add(inst);
-        bridge.setVoiceFilter(f.hidden, f.muted, f.solo);
-        toggleVoicesModal(true);
+        toggleChannelMute(inst);
+        toggleVoicesModal(true, true);
       } else if (btn.dataset.vact === 'solo') {
-        const f = bridge.getVoiceFilter();
-        if (f.solo.has(inst)) f.solo.delete(inst); else f.solo.add(inst);
-        bridge.setVoiceFilter(f.hidden, f.muted, f.solo);
-        toggleVoicesModal(true);
+        toggleChannelSolo(inst);
+        toggleVoicesModal(true, true);
       }
     });
   });
@@ -114,16 +112,25 @@ function toggleVoicesModal(force?: boolean): void {
   overlay.querySelectorAll<HTMLSelectElement>('[data-vinst]').forEach((sel) => {
     sel.addEventListener('change', () => {
       const oldInst = sel.dataset.vinst!;
+      if (bridge.getSandboxState()) {
+        sel.value = oldInst;
+        bridge.notify('Sandbox preview is read-only — copy to your workspace to edit.', 'info', 2600);
+        return;
+      }
       const nextInst = sel.value;
       const ids = groups.get(oldInst) ?? [];
       for (const id of ids) mod.getNoteById(id)?.setVariable('instrument', nextInst);
       bridge.commitScoreChange(`Reassign ${oldInst} → ${nextInst}`, ids);
-      toggleVoicesModal(true);
+      toggleVoicesModal(true, true);
     });
   });
 
   overlay.querySelectorAll<HTMLInputElement>('[data-vcol]').forEach((inp) => {
     inp.addEventListener('change', () => {
+      if (bridge.getSandboxState()) {
+        bridge.notify('Sandbox preview is read-only — copy to your workspace to edit.', 'info', 2600);
+        return;
+      }
       const inst = inp.dataset.vcol!;
       const h = inp.value.replace('#', '');
       const rgba = `rgba(${parseInt(h.slice(0, 2), 16)},${parseInt(h.slice(2, 4), 16)},${parseInt(h.slice(4, 6), 16)},0.78)`;
@@ -142,23 +149,15 @@ function toggleVoicesModal(force?: boolean): void {
 function laneBounds(lane: typeof activeLane): { min: number; max: number; def: number } {
   if (lane === 'amplitude') return { min: 0, max: 4, def: 1 };
   if (lane === 'attack') return { min: 0, max: 1, def: 0.02 };
-  if (lane === 'release') return { min: 0, max: 4, def: 0.1 };
-  if (lane === 'pan') return { min: -1, max: 1, def: 0 };
-  return { min: 0, max: 1, def: 0.75 };
+  return { min: 0, max: 4, def: 0.1 };
 }
 
 function readLaneValue(noteId: number, lane: typeof activeLane): number {
   const mod = getPlayerBridge()?.getModule();
   const n = mod?.getNoteById(noteId);
   const { def } = laneBounds(lane);
-  if (!n) return def;
-  if (lane === 'amplitude' || lane === 'attack' || lane === 'release') {
-    if (!n.hasExpression(lane)) return def;
-    return X.toNumber(n.getExactVariable(lane), def);
-  }
-  const meta = (n as unknown as { v3Meta?: Partial<ScoreFields> }).v3Meta;
-  const v = meta?.[lane];
-  return typeof v === 'number' && Number.isFinite(v) ? v : def;
+  if (!n || !n.hasExpression(lane)) return def;
+  return X.toNumber(n.getExactVariable(lane), def);
 }
 
 function writeLaneValue(noteId: number, lane: typeof activeLane, val: number): void {
@@ -170,12 +169,7 @@ function writeLaneValue(noteId: number, lane: typeof activeLane, val: number): v
   const { min, max } = laneBounds(lane);
   const clamped = Math.max(min, Math.min(max, val));
   const num = Math.round(clamped * 100);
-  if (lane === 'amplitude' || lane === 'attack' || lane === 'release') {
-    n.setVariable(`${lane}String`, num % 100 === 0 ? String(num / 100) : `${num}/100`);
-  } else {
-    const host = n as unknown as { v3Meta?: Partial<ScoreFields> };
-    host.v3Meta = { ...(host.v3Meta ?? {}), [lane]: num / 100 };
-  }
+  n.setVariable(`${lane}String`, num % 100 === 0 ? String(num / 100) : `${num}/100`);
 }
 
 interface LaneBarHit { id: number; x: number; w: number }
@@ -240,7 +234,7 @@ function drawLanes(): void {
     const x = padX + ((n.t - minStart) / span) * plotW;
     const w = Math.max(5, Math.min(28, (n.d / span) * plotW));
     const yTop = padY + plotH * (1 - norm);
-    const yZero = activeLane === 'pan' ? padY + plotH * 0.5 : padY + plotH;
+    const yZero = padY + plotH;
     ctx.fillStyle = n.color;
     ctx.fillRect(x, Math.min(yTop, yZero), w, Math.max(2, Math.abs(yZero - yTop)));
     ctx.fillStyle = '#fff';
@@ -265,11 +259,9 @@ function toggleLanesDrawer(force?: boolean): void {
           <button type="button" data-lane="amplitude" class="active">Amplitude</button>
           <button type="button" data-lane="attack">Attack</button>
           <button type="button" data-lane="release">Release</button>
-          <button type="button" data-lane="pan">Pan</button>
-          <button type="button" data-lane="brightness">Brightness</button>
         </div>
         <span class="rmt-lib-foot-muted">Click or drag bars to edit per-note expression</span>
-        <button type="button" class="rmt-close-x" data-close style="width:24px;height:24px;font-size:15px">×</button>
+        <button type="button" class="rmt-close-x" data-close aria-label="Close" style="width:24px;height:24px;font-size:15px">×</button>
       </div>
       <canvas class="rmt-lanes-canvas"></canvas>
     `;
@@ -287,6 +279,7 @@ function toggleLanesDrawer(force?: boolean): void {
     let painting = false;
     const dirty = new Set<number>();
     const paintAt = (clientX: number, clientY: number) => {
+      if (getPlayerBridge()?.getSandboxState?.()) return;
       const rect = canvas.getBoundingClientRect();
       const x = clientX - rect.left;
       const y = clientY - rect.top;
@@ -335,6 +328,8 @@ function toggleLanesDrawer(force?: boolean): void {
 }
 
 export function initVoicesAndLanes(): void {
+  if (initialized) return;
+  initialized = true;
   eventBus.on('voices:toggle', (opts) => toggleVoicesModal(opts?.open));
   eventBus.on('lanes:toggle', (opts) => toggleLanesDrawer(opts?.open));
   eventBus.on('score:mutated', () => {

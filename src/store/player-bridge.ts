@@ -1,7 +1,7 @@
 /**
  * Typed bridge registering runtime callbacks implemented inside src/player.ts.
  * Allows v3 UI panels (Library Browser, Quick Inspector, Voice Manager,
- * Expression Lanes, Command Palette, Mixer, MIDI Wizard, Community Hub) to read
+ * Expression Lanes, Command Palette, Mixer, MIDI Wizard) to read
  * selection state, trigger evaluated refreshes, and record atomic history
  * checkpoints without appending thousands of lines to player.ts.
  */
@@ -44,8 +44,6 @@ export interface PlayerBridge {
   getScaleFactors: () => { x: number; y: number };
   pickAtScreen: (clientX: number, clientY: number) => { type: string; id?: number } | null;
   worldToScreen: (timeSec: number, freqHz: number) => { x: number; y: number } | null;
-  setVoiceFilter: (hiddenVoices: Set<string>, mutedVoices: Set<string>, soloVoices: Set<string>) => void;
-  getVoiceFilter: () => { hidden: Set<string>; muted: Set<string>; solo: Set<string> };
   getCurrentMode: () => string;
   setAnchorPickRequest: (req: {
     sourceNoteId: number;

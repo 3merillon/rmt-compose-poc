@@ -29,11 +29,14 @@ const UNLOADABLE_KEY = 'unloadable';
 /** Threshold above which autosaves split into 1 MiB IndexedDB slices, bypassing single-value browser caps. */
 const CHUNK_THRESHOLD_CHARS = 4 * 1024 * 1024;
 const CHUNK_SIZE_CHARS = 1024 * 1024;
+const MAX_CHUNKS = 256;
 interface ChunkManifest { __rmtChunked: 1; gen: number; count: number; totalLen: number }
 function isChunkManifest(v: unknown): v is ChunkManifest {
-  return !!v && typeof v === 'object' && (v as ChunkManifest).__rmtChunked === 1
-    && typeof (v as ChunkManifest).gen === 'number'
-    && typeof (v as ChunkManifest).count === 'number';
+  if (!v || typeof v !== 'object') return false;
+  const m = v as ChunkManifest;
+  return m.__rmtChunked === 1
+    && Number.isInteger(m.gen) && m.gen >= 0
+    && Number.isInteger(m.count) && m.count >= 0 && m.count <= MAX_CHUNKS;
 }
 /** Where the autosave lived before, and where a script may still put a module to open. */
 export const LEGACY_KEY = 'rmt:moduleSnapshot:v1';
@@ -76,72 +79,113 @@ function request<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => ID
   }));
 }
 const idbPut = (key: string, value: unknown) => request('readwrite', (s) => s.put(value, key));
-const idbGet = (key: string) => request<unknown>('readonly', (s) => s.get(key));
-const idbDelete = (key: string) => request('readwrite', (s) => s.delete(key));
 
-async function idbPutModuleText(text: string): Promise<void> {
-  const db = await openDb();
-  const prev = await idbGet(MODULE_KEY).catch(() => null);
-  const nextGen = isChunkManifest(prev) ? prev.gen + 1 : 1;
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    const store = tx.objectStore(STORE);
-    if (text.length <= CHUNK_THRESHOLD_CHARS) {
-      store.put(text, MODULE_KEY);
-    } else {
-      const count = Math.ceil(text.length / CHUNK_SIZE_CHARS);
-      for (let i = 0; i < count; i++) {
-        store.put(text.slice(i * CHUNK_SIZE_CHARS, (i + 1) * CHUNK_SIZE_CHARS), `${CHUNK_PREFIX}${nextGen}:${i}`);
-      }
-      const manifest: ChunkManifest = { __rmtChunked: 1, gen: nextGen, count, totalLen: text.length };
-      store.put(manifest, MODULE_KEY);
-    }
-    if (isChunkManifest(prev)) {
-      for (let i = 0; i < prev.count; i++) {
-        store.delete(`${CHUNK_PREFIX}${prev.gen}:${i}`);
-      }
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB chunked write aborted'));
-    if (typeof tx.commit === 'function') { try { tx.commit(); } catch {} }
+let opQueue: Promise<void> = Promise.resolve();
+function enqueueIdbOp<T>(fn: () => Promise<T>): Promise<T> {
+  const run = opQueue.then(fn, fn);
+  opQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function idbPutModuleText(text: string): Promise<void> {
+  return enqueueIdbOp(async () => {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+      const tx = db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const prevReq = store.get(MODULE_KEY);
+      prevReq.onsuccess = () => {
+        const prev = prevReq.result;
+        const nextGen = isChunkManifest(prev) ? prev.gen + 1 : 1;
+        if (text.length <= CHUNK_THRESHOLD_CHARS) {
+          store.put(text, MODULE_KEY);
+        } else {
+          const count = Math.ceil(text.length / CHUNK_SIZE_CHARS);
+          if (count > MAX_CHUNKS) {
+            done(() => reject(new Error(`Module exceeds maximum autosave chunk limit (${MAX_CHUNKS}).`)));
+            try { tx.abort(); } catch {}
+            return;
+          }
+          for (let i = 0; i < count; i++) {
+            store.put(text.slice(i * CHUNK_SIZE_CHARS, (i + 1) * CHUNK_SIZE_CHARS), `${CHUNK_PREFIX}${nextGen}:${i}`);
+          }
+          const manifest: ChunkManifest = { __rmtChunked: 1, gen: nextGen, count, totalLen: text.length };
+          store.put(manifest, MODULE_KEY);
+        }
+        if (isChunkManifest(prev)) {
+          for (let i = 0; i < prev.count; i++) {
+            store.delete(`${CHUNK_PREFIX}${prev.gen}:${i}`);
+          }
+        }
+        if (typeof tx.commit === 'function') { try { tx.commit(); } catch {} }
+      };
+      tx.oncomplete = () => done(resolve);
+      tx.onerror = () => done(() => reject(tx.error));
+      tx.onabort = () => done(() => reject(tx.error || new Error('IndexedDB chunked write aborted')));
+    });
   });
 }
 
 async function idbGetModuleText(): Promise<string | null> {
-  const value = await idbGet(MODULE_KEY);
-  if (typeof value === 'string') return value;
-  if (!isChunkManifest(value)) return null;
   const db = await openDb();
   return new Promise<string | null>((resolve, reject) => {
     const tx = db.transaction(STORE, 'readonly');
     const store = tx.objectStore(STORE);
-    const parts = new Array<string>(value.count);
+    let directValue: string | null = null;
+    let parts: string[] | null = null;
     let missing = false;
-    for (let i = 0; i < value.count; i++) {
-      const req = store.get(`${CHUNK_PREFIX}${value.gen}:${i}`);
-      req.onsuccess = () => {
-        if (typeof req.result === 'string') parts[i] = req.result;
-        else missing = true;
-      };
-    }
-    tx.oncomplete = () => resolve(missing ? null : parts.join(''));
+    const headReq = store.get(MODULE_KEY);
+    headReq.onsuccess = () => {
+      const value = headReq.result;
+      if (typeof value === 'string') {
+        directValue = value;
+        return;
+      }
+      if (!isChunkManifest(value)) return;
+      parts = new Array<string>(value.count);
+      for (let i = 0; i < value.count; i++) {
+        const chunkReq = store.get(`${CHUNK_PREFIX}${value.gen}:${i}`);
+        chunkReq.onsuccess = () => {
+          if (typeof chunkReq.result === 'string') parts![i] = chunkReq.result;
+          else missing = true;
+        };
+      }
+    };
+    tx.oncomplete = () => {
+      if (directValue !== null) resolve(directValue);
+      else if (parts !== null) resolve(missing ? null : parts.join(''));
+      else resolve(null);
+    };
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB chunked read aborted'));
   });
 }
 
-async function idbDeleteModuleText(): Promise<void> {
-  const prev = await idbGet(MODULE_KEY).catch(() => null);
-  const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    const store = tx.objectStore(STORE);
-    store.delete(MODULE_KEY);
-    if (isChunkManifest(prev)) {
-      for (let i = 0; i < prev.count; i++) store.delete(`${CHUNK_PREFIX}${prev.gen}:${i}`);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+function idbDeleteModuleText(): Promise<void> {
+  return enqueueIdbOp(async () => {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const prevReq = store.get(MODULE_KEY);
+      prevReq.onsuccess = () => {
+        const prev = prevReq.result;
+        store.delete(MODULE_KEY);
+        if (isChunkManifest(prev)) {
+          for (let i = 0; i < prev.count; i++) store.delete(`${CHUNK_PREFIX}${prev.gen}:${i}`);
+        }
+        if (typeof tx.commit === 'function') { try { tx.commit(); } catch {} }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB chunked delete aborted'));
+    });
   });
 }
 

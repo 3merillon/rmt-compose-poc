@@ -23,6 +23,8 @@
 import Fraction from 'fraction.js';
 import { Module } from './module.ts';
 import { Note, EXPRESSION_VARS, isMeasureNote } from './note.ts';
+import { MAX_NOTE_ID, VAR } from './binary-note.ts';
+import { getVariableRefs, resolveVariableRef } from './variable-deps.ts';
 import { PropertyMap, TokenType } from './dsl/constants.ts';
 import { tokenize } from './dsl/lexer.ts';
 import { rewriteNoteReferences } from './dsl/remap-note-ids.ts';
@@ -41,6 +43,84 @@ const ZERO = new Fraction(0);
 const ONE = new Fraction(1);
 const TWO = new Fraction(2);
 const THREE = new Fraction(3);
+const VAR_INDICES = [
+  VAR.START_TIME,
+  VAR.DURATION,
+  VAR.FREQUENCY,
+  VAR.AMPLITUDE,
+  VAR.ATTACK,
+  VAR.RELEASE,
+] as const;
+
+/** Synchronously detect any per-variable dependency cycle using iterative 3-color DFS. */
+function hasDependencyCycle(mod: Module): boolean {
+  const lookup = (id: number) => mod.notes[id] ?? null;
+  const state = new Map<number, 1 | 2>();
+  const stackNode: number[] = [];
+  const stackRefs: (readonly number[])[] = [];
+  const stackIdx: number[] = [];
+
+  for (const key of Object.keys(mod.notes)) {
+    const id = Number(key);
+    if (!Number.isInteger(id) || id < 0) continue;
+    const note = mod.notes[id];
+    if (!note) continue;
+    for (const varIdx of VAR_INDICES) {
+      const start = (id << 3) | varIdx;
+      if (state.has(start)) continue;
+      const startRefs = getVariableRefs(note, varIdx);
+      if (startRefs.length === 0) {
+        state.set(start, 2);
+        continue;
+      }
+      state.set(start, 1);
+      stackNode.push(start);
+      stackRefs.push(startRefs);
+      stackIdx.push(0);
+      while (stackNode.length > 0) {
+        const top = stackNode.length - 1;
+        const refs = stackRefs[top];
+        if (stackIdx[top] >= refs.length) {
+          state.set(stackNode[top], 2);
+          stackNode.pop();
+          stackRefs.pop();
+          stackIdx.pop();
+          continue;
+        }
+        const target = resolveVariableRef(lookup, refs[stackIdx[top]++]);
+        if (target < 0) continue;
+        const st = state.get(target);
+        if (st === 1) return true;
+        if (st === 2) continue;
+        const targetNote = lookup(target >> 3);
+        if (!targetNote) {
+          state.set(target, 2);
+          continue;
+        }
+        state.set(target, 1);
+        stackNode.push(target);
+        stackRefs.push(getVariableRefs(targetNote, target & 7));
+        stackIdx.push(0);
+      }
+    }
+  }
+  return false;
+}
+
+/** Read-only mirror of Module.reserveNoteIds so planning previews never mutate targetModule.nextId. */
+function planNoteIds(targetModule: Module, count: number, firstId: number): number[] {
+  if (!Number.isSafeInteger(count) || count < 0 || count > MAX_NOTE_ID) {
+    throw new RangeError('Requested note IDs exceed the representable range');
+  }
+  const ids: number[] = [];
+  let candidate = Number.isInteger(firstId) && firstId >= 1 && firstId <= MAX_NOTE_ID ? firstId : 1;
+  for (let checked = 0; ids.length < count; checked++) {
+    if (checked === MAX_NOTE_ID) throw new RangeError('No unused note IDs remain');
+    if (!(candidate in targetModule.notes)) ids.push(candidate);
+    candidate = candidate === MAX_NOTE_ID ? 1 : candidate + 1;
+  }
+  return ids;
+}
 
 export interface LinearTimeExpr {
   kind: 'proportional' | 'affine' | 'constant';
@@ -204,10 +284,12 @@ function linearTimeFromProbes(
   v2: ExactValue,
   v3: ExactValue,
   vRecv: ExactValue,
+  receivingBaseDur: ExactValue,
 ): { linear: LinearTimeExpr; nonLinear: boolean } {
   const exact2 = X.mul(v1, TWO);
   const exact3 = X.mul(v1, THREE);
-  if (X.equals(v2, exact2) && X.equals(v3, exact3)) {
+  const exactRecvProp = X.mul(v1, receivingBaseDur);
+  if (X.equals(v2, exact2) && X.equals(v3, exact3) && X.equals(vRecv, exactRecvProp)) {
     if (X.isZero(v1)) {
       return { linear: { kind: 'constant', offset: ZERO, baseDurFactor: ZERO, expr: '0' }, nonLinear: false };
     }
@@ -219,7 +301,8 @@ function linearTimeFromProbes(
   const slope = X.sub(v2, v1);
   const intercept = X.sub(v1, slope);
   const check3 = X.add(intercept, X.mul(slope, THREE));
-  if (X.equals(check3, v3)) {
+  const checkRecv = X.add(intercept, X.mul(slope, receivingBaseDur));
+  if (X.equals(check3, v3) && X.equals(checkRecv, vRecv)) {
     if (X.isZero(slope)) {
       return { linear: { kind: 'constant', offset: intercept, baseDurFactor: ZERO, expr: X.toText(intercept) }, nonLinear: false };
     }
@@ -273,15 +356,11 @@ async function evaluateWithBase(
     notes: score.notes,
   };
   delete clone.baseNote.repeat;
-  const prevInfo = console.info;
-  console.info = () => {};
-  let mod: Module;
-  try {
-    mod = await Module.loadFromJSON(clone);
-    mod.evaluateModule();
-  } finally {
-    console.info = prevInfo;
+  const mod = await Module.loadFromJSON(clone);
+  if (hasDependencyCycle(mod)) {
+    return { mod, entries: new Map() };
   }
+  mod.evaluateModule();
   const entries = new Map<number, ProbeEntry>();
   for (const key of Object.keys(mod.notes)) {
     const id = Number(key);
@@ -402,25 +481,25 @@ export async function analyzeModulePlacement(
     }
   }
 
-  const minTR = linearTimeFromProbes(s1.minT, s2.minT, s3.minT, sR.minT);
-  const maxEndR = linearTimeFromProbes(s1.maxEnd, s2.maxEnd, s3.maxEnd, sR.maxEnd);
+  const minTR = linearTimeFromProbes(s1.minT, s2.minT, s3.minT, sR.minT, receivingBaseDur);
+  const maxEndR = linearTimeFromProbes(s1.maxEnd, s2.maxEnd, s3.maxEnd, sR.maxEnd, receivingBaseDur);
   const span1 = X.sub(s1.maxEnd, s1.minT);
   const span2 = X.sub(s2.maxEnd, s2.minT);
   const span3 = X.sub(s3.maxEnd, s3.minT);
   const spanRecv = X.sub(sR.maxEnd, sR.minT);
-  const spanR = linearTimeFromProbes(span1, span2, span3, spanRecv);
+  const spanR = linearTimeFromProbes(span1, span2, span3, spanRecv, receivingBaseDur);
 
   const fa1 = s1.finalAnchorT;
   const fa2 = s2.finalAnchorT;
   const fa3 = s3.finalAnchorT;
   const faRecv = sR.finalAnchorT;
-  const faR = linearTimeFromProbes(fa1, fa2, fa3, faRecv);
+  const faR = linearTimeFromProbes(fa1, fa2, fa3, faRecv, receivingBaseDur);
 
   const fao1 = X.sub(fa1, s1.minT);
   const fao2 = X.sub(fa2, s2.minT);
   const fao3 = X.sub(fa3, s3.minT);
   const faoRecv = X.sub(faRecv, sR.minT);
-  const faoR = linearTimeFromProbes(fao1, fao2, fao3, faoRecv);
+  const faoR = linearTimeFromProbes(fao1, fao2, fao3, faoRecv, receivingBaseDur);
 
   const silhouettes: NoteSilhouette[] = [];
   for (const e of pRecv.entries.values()) {
@@ -447,7 +526,7 @@ export async function analyzeModulePlacement(
     finalAnchorVal: faRecv,
     finalAnchorOffsetVal: faoRecv,
     timeShiftInvariant,
-    endPitchRatio: s1.endPitchRatio,
+    endPitchRatio: sR.endPitchRatio,
     resolvesToBase: anchors?.resolvesToBase === true,
     finalRootNoteId: sR.finalRootNoteId,
     noteCount: pRecv.entries.size,
@@ -456,7 +535,7 @@ export async function analyzeModulePlacement(
   };
 }
 
-function expressionRefsTime(source: string): { hasBaseT: boolean; hasOtherT: boolean; hasAnyDur: boolean } {
+function expressionRefsTime(source: string, hostModule?: Module): { hasBaseT: boolean; hasOtherT: boolean; hasAnyDur: boolean } {
   let hasBaseT = false;
   let hasOtherT = false;
   let hasAnyDur = false;
@@ -473,7 +552,7 @@ function expressionRefsTime(source: string): { hasBaseT: boolean; hasOtherT: boo
       : undefined;
     if (prop === 'startTime') {
       if (id === 0) hasBaseT = true;
-      else hasOtherT = true;
+      else if (!hostModule || hostModule.notes[id]?.hasExpression('startTime')) hasOtherT = true;
     } else if (prop === 'duration') {
       hasAnyDur = true;
     }
@@ -491,7 +570,7 @@ function buildExistingShiftRewrites(targetModule: Module, shiftExpr: string): Ma
     if (!note.hasExpression('startTime')) continue;
     const source = note.getExpressionSource('startTime');
     if (source == null || !source.trim()) continue;
-    const info = expressionRefsTime(source);
+    const info = expressionRefsTime(source, targetModule);
     if (info.hasBaseT) {
       const next = rewriteNoteReferences(source, (refId, prop, original) => {
         if (refId !== 0) return original;
@@ -513,34 +592,23 @@ async function verifyShiftInvariance(
   targetModule: Module,
   rewrites: Map<number, string>,
   shiftVal: ExactValue,
-): Promise<ShiftInvariantWarning[]> {
+): Promise<{ warnings: ShiftInvariantWarning[]; hasCycle: boolean }> {
   // For gigantic scores, skip full JSON clone and trust AST affine invariant.
   const noteCount = Object.keys(targetModule.notes).length - 1;
-  if (noteCount > 15000) return [];
+  if (noteCount > 15000) return { warnings: [], hasCycle: false };
   const snapshot = targetModule.createModuleJSON() as unknown as InputScore;
   const shiftedNotes = snapshot.notes.map((entry) => {
     const id = Number(entry.id);
     const rw = rewrites.get(id);
     return rw != null ? { ...entry, startTime: rw } : { ...entry };
   });
-  const errors: string[] = [];
-  const prevErr = console.error;
-  const prevInfo = console.info;
-  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
-  console.info = () => {};
-  let probe: Module;
-  try {
-    probe = await Module.loadFromJSON({ ...snapshot, notes: shiftedNotes });
-    probe.evaluateModule();
-  } finally {
-    console.error = prevErr;
-    console.info = prevInfo;
-  }
+  const probe = await Module.loadFromJSON({ ...snapshot, notes: shiftedNotes });
   const warnings: ShiftInvariantWarning[] = [];
-  if (errors.some((e) => /cycle/i.test(e))) {
+  if (hasDependencyCycle(probe)) {
     warnings.push({ noteId: 0, reason: 'Shifting produced a dependency cycle.' });
-    return warnings;
+    return { warnings, hasCycle: true };
   }
+  probe.evaluateModule();
   for (const key of Object.keys(targetModule.notes)) {
     const id = Number(key);
     if (id === 0) continue;
@@ -569,7 +637,7 @@ async function verifyShiftInvariance(
       }
     }
   }
-  return warnings;
+  return { warnings, hasCycle: false };
 }
 
 function findOpeningMeasureDuration(targetModule: Module): ExactValue | null {
@@ -662,6 +730,14 @@ export async function planModulePlacement(
   const targetNote = targetModule.getNoteById(targetNoteId);
   if (!targetNote) return emptyFailure(mode, pitchAnchor, targetNoteId, 'Target note not found.');
   if (isSilence(targetNote)) return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot drop onto a silence. Drop on a note or the BaseNote instead.');
+  if (targetNoteId !== 0) {
+    if (!targetNote.hasExpression('startTime')) {
+      return emptyFailure(mode, pitchAnchor, targetNoteId, 'Target note must define startTime.');
+    }
+    if (mode === 'after' && !targetNote.hasExpression('duration')) {
+      return emptyFailure(mode, pitchAnchor, targetNoteId, 'Target note must define duration for after placement.');
+    }
+  }
   if (!isInputScore(moduleData)) return emptyFailure(mode, pitchAnchor, targetNoteId, 'Invalid module data.');
 
   targetModule.evaluateModule();
@@ -679,23 +755,18 @@ export async function planModulePlacement(
     return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot place backward: module start times are not anchored relative to base.t.');
   }
 
-  const prevInfo = console.info;
-  const prevErr = console.error;
-  const evalErrs: string[] = [];
-  console.info = () => {};
-  console.error = (...args: unknown[]) => evalErrs.push(args.map(String).join(' '));
   let importedModule: Module;
   try {
     importedModule = await Module.loadFromJSON(moduleData);
-    importedModule.evaluateModule();
   } catch (e) {
     return emptyFailure(mode, pitchAnchor, targetNoteId, `Invalid module: ${e instanceof Error ? e.message : String(e)}`);
-  } finally {
-    console.info = prevInfo;
-    console.error = prevErr;
   }
-  if (evalErrs.some((m) => /cycle/i.test(m))) {
+  if (hasDependencyCycle(importedModule)) {
     return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot place module: dependency cycle detected.');
+  }
+  importedModule.evaluateModule();
+  if (X.compare(analysis.spanVal, ZERO) < 0) {
+    return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot place module: evaluated span is negative.');
   }
   // Reject dangling references to note IDs absent from the incoming module so they never bind onto unrelated host notes.
   let missingRefId: number | null = null;
@@ -742,7 +813,7 @@ export async function planModulePlacement(
     : X.add(targetAnchorVal, analysis.minTVal);
 
   const deficitVal = X.sub(baseStartVal, plannedMinStartVal);
-  const hasOverflow = backward && X.compare(deficitVal, ZERO) > 0;
+  const hasOverflow = X.compare(deficitVal, ZERO) > 0;
   const deficitSec = hasOverflow ? X.toNumber(deficitVal, 0) : 0;
   const baseDurSec = Math.max(1e-9, X.toNumber(baseDurVal, 1));
   const deficitBeats = deficitSec / baseDurSec;
@@ -823,7 +894,9 @@ export async function planModulePlacement(
       : (options.overflow === 'shift' && hasOverflow
         ? X.toNumber(targetAnchorVal, 0) + (options.alignToMeasure && barAlignedShiftSec != null ? barAlignedShiftSec : deficitSec) - X.toNumber(requiredLeadVal, 0)
         : X.toNumber(targetAnchorVal, 0) - X.toNumber(requiredLeadVal, 0)))
-    : X.toNumber(targetAnchorVal, 0);
+    : (options.overflow === 'shift' && hasOverflow
+      ? X.toNumber(targetAnchorVal, 0) + (options.alignToMeasure && barAlignedShiftSec != null ? barAlignedShiftSec : deficitSec)
+      : X.toNumber(targetAnchorVal, 0));
   const previewTimeScale = (options.overflow === 'compress' && canCompress) ? compressScaleNum : 1;
   const baseHz = Math.max(1e-9, X.toNumber(baseFreqVal, 263));
   const formatPreviewRatio = (hz: number): { num?: string; den?: string } => {
@@ -858,7 +931,7 @@ export async function planModulePlacement(
       };
     });
 
-  const needsOverflowChoice = hasOverflow && options.overflow == null;
+  let needsOverflowChoice = hasOverflow && options.overflow == null;
   let effectiveShiftExpr: string | null = null;
   let existingStartRewrites = new Map<number, string>();
   let shiftInvariantWarnings: ShiftInvariantWarning[] = [];
@@ -868,9 +941,17 @@ export async function planModulePlacement(
     const shiftVal = useBar ? barAlignedShiftVal! : deficitVal;
     const shiftExpr = useBar ? barAlignedShiftExpr! : deficitExpr!;
     existingStartRewrites = buildExistingShiftRewrites(targetModule, shiftExpr);
-    shiftInvariantWarnings = await verifyShiftInvariance(targetModule, existingStartRewrites, shiftVal);
+    const check = await verifyShiftInvariance(targetModule, existingStartRewrites, shiftVal);
+    shiftInvariantWarnings = check.warnings;
+    if (check.hasCycle) {
+      return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot shift existing notes: dependency cycle detected.');
+    }
     if (options.overflow === 'shift') {
-      effectiveShiftExpr = shiftExpr;
+      if (shiftInvariantWarnings.length > 0) {
+        needsOverflowChoice = true;
+      } else {
+        effectiveShiftExpr = shiftExpr;
+      }
     }
   }
 
@@ -925,7 +1006,12 @@ export async function planModulePlacement(
     .map(Number)
     .filter((id) => id !== 0 && !omitIds.has(id))
     .sort((a, b) => a - b);
-  const reserved = targetModule.reserveNoteIds(allIds.length, maxId + 1);
+  let reserved: number[];
+  try {
+    reserved = planNoteIds(targetModule, allIds.length, maxId + 1);
+  } catch (e) {
+    return emptyFailure(mode, pitchAnchor, targetNoteId, e instanceof Error ? e.message : String(e));
+  }
   const mapping: Record<number, number> = { 0: targetNoteId };
   allIds.forEach((oldId, idx) => { mapping[oldId] = reserved[idx]; });
 
@@ -959,19 +1045,32 @@ export async function planModulePlacement(
 
   const scaledBaseDurExpr = compressing ? `(base.d * ${wrapFactor(compressScaleText!)})` : 'base.d';
 
-  function remapSource(source: string, varName: ExpressionName, omittedDurFallback?: string): string {
+  let remappingOmitted = false;
+  let omittedSelfRef = false;
+  function remapSource(
+    source: string,
+    varName: ExpressionName,
+    omittedDurFallback?: string,
+    omittedFreqFallback?: string,
+  ): string {
     const result = rewriteNoteReferences(source, (id, prop, match) => {
       const canonical = Object.hasOwn(PropertyMap, prop)
         ? PropertyMap[prop as keyof typeof PropertyMap]
         : undefined;
       if (omitIds.has(id)) {
+        if (remappingOmitted) {
+          omittedSelfRef = true;
+          return null;
+        }
         if (canonical === 'startTime') return targetTimeRef;
-        if (canonical === 'frequency') return targetRefF;
+        if (canonical === 'frequency') return omittedFreqFallback ?? targetRefF;
         if (canonical === 'duration') return omittedDurFallback ?? `[${targetNoteId}].d`;
         return `[${targetNoteId}].${prop}`;
       }
       if (id !== 0) return mapping[id] ?? id;
-      if (canonical === 'duration') return scaledBaseDurExpr;
+      if (canonical === 'duration') {
+        return (varName === 'startTime' || varName === 'duration') ? scaledBaseDurExpr : 'base.d';
+      }
       if (canonical === 'startTime') {
         if (mode === 'after' && targetNoteId !== 0) {
           return source.trim() === match ? placedOriginRaw : `(${placedOriginRaw})`;
@@ -999,16 +1098,37 @@ export async function planModulePlacement(
   }
 
   let omittedDurExpr: string | undefined;
+  let omittedFreqExpr: string | undefined;
   if (omitIds.size === 1) {
     const [omittedId] = omitIds;
     const omNote = importedModule.notes[omittedId];
-    const src = omNote?.getExpressionSource('duration');
-    if (src) omittedDurExpr = wrapFactor(remapSource(src, 'duration'));
+    const durSrc = omNote?.getExpressionSource('duration');
+    if (durSrc) {
+      remappingOmitted = true;
+      omittedSelfRef = false;
+      const mapped = remapSource(durSrc, 'duration');
+      remappingOmitted = false;
+      if (!omittedSelfRef) omittedDurExpr = wrapFactor(mapped);
+    }
+    if (pitchAnchor !== 'resolve') {
+      const freqSrc = omNote?.getExpressionSource('frequency');
+      if (freqSrc) {
+        remappingOmitted = true;
+        omittedSelfRef = false;
+        const mapped = remapSource(freqSrc, 'frequency');
+        remappingOmitted = false;
+        if (!omittedSelfRef) omittedFreqExpr = wrapFactor(mapped);
+      }
+    }
   }
 
   // Raw note map for preserving optional additive v3 fields (pan, brightness, vibrato, articulation, voice, sustain).
   const rawById = new Map<number, Record<string, unknown>>();
-  for (const rn of moduleData.notes) rawById.set(Number(rn.id), rn);
+  for (const rn of moduleData.notes) {
+    const rid = Number(rn.id);
+    if (!Number.isInteger(rid) || rid === 0) continue;
+    rawById.set(rid, rn);
+  }
 
   const importedNotes: PreparedImportedNote[] = allIds.map((oldId) => {
     const impNote = importedModule.notes[oldId];
@@ -1021,7 +1141,7 @@ export async function planModulePlacement(
       if (key === 'frequency' && singleIntervalBackward && pitchScaleText && oldId === analysis.finalRootNoteId) {
         expressions[key] = `${wrapFactor(pitchScaleText)} * ${targetRefF}`;
       } else {
-        expressions[key] = remapSource(src, key, omittedDurExpr);
+        expressions[key] = remapSource(src, key, omittedDurExpr, omittedFreqExpr);
       }
     }
     let parentId: number | undefined = impNote.parentId;
@@ -1072,32 +1192,26 @@ export async function planModulePlacement(
     for (const n of importedNotes) {
       tempProbeNotes.push({ id: n.id, ...n.expressions });
     }
-    const prevI = console.info;
-    console.info = () => {};
-    try {
-      const checkMod = await Module.loadFromJSON({ baseNote: baseNoteProbe, notes: tempProbeNotes });
-      checkMod.evaluateModule();
-      const origRecv = await evaluateWithBase(moduleData, '0', X.toText(baseDurVal) || '1', '1');
-      for (const n of importedNotes) {
-        const ev = checkMod.notes[n.id];
-        const orig = origRecv.entries.get(n.oldId);
-        if (!ev || !orig || orig.start == null || orig.dur == null) continue;
-        const wantT = X.add(baseStartVal, X.mul(X.sub(orig.start, analysis.minTVal), compressScale));
-        const wantD = X.mul(orig.dur, compressScale);
-        const gotT = ev.getExactVariable('startTime');
-        const gotD = ev.getExactVariable('duration');
-        if (!gotT || !X.equals(gotT, wantT)) {
-          const offsetFromTarget = X.sub(targetAnchorVal, wantT);
-          n.expressions.startTime = X.isZero(offsetFromTarget)
-            ? `(${targetTimeRef})`
-            : `(${targetTimeRef} - ${wrapFactor(formatDeltaRelBaseD(offsetFromTarget, baseDurVal))})`;
-        }
-        if (!gotD || !X.equals(gotD, wantD)) {
-          n.expressions.duration = formatDeltaRelBaseD(wantD, baseDurVal);
-        }
+    const checkMod = await Module.loadFromJSON({ baseNote: baseNoteProbe, notes: tempProbeNotes });
+    checkMod.evaluateModule();
+    const origRecv = await evaluateWithBase(moduleData, '0', X.toText(baseDurVal) || '1', '1');
+    for (const n of importedNotes) {
+      const ev = checkMod.notes[n.id];
+      const orig = origRecv.entries.get(n.oldId);
+      if (!ev || !orig || orig.start == null || orig.dur == null) continue;
+      const wantT = X.add(baseStartVal, X.mul(X.sub(orig.start, analysis.minTVal), compressScale));
+      const wantD = X.mul(orig.dur, compressScale);
+      const gotT = ev.getExactVariable('startTime');
+      const gotD = ev.getExactVariable('duration');
+      if (!gotT || !X.equals(gotT, wantT)) {
+        const offsetFromTarget = X.sub(targetAnchorVal, wantT);
+        n.expressions.startTime = X.isZero(offsetFromTarget)
+          ? `(${targetTimeRef})`
+          : `(${targetTimeRef} - ${wrapFactor(formatDeltaRelBaseD(offsetFromTarget, baseDurVal))})`;
       }
-    } finally {
-      console.info = prevI;
+      if (!gotD || !X.equals(gotD, wantD)) {
+        n.expressions.duration = formatDeltaRelBaseD(wantD, baseDurVal);
+      }
     }
   }
 
@@ -1165,9 +1279,13 @@ export function applyPlacementPlan(targetModule: Module, plan: PlacementPlan): n
       (note as unknown as { v3Meta?: Partial<ScoreFields> }).v3Meta = { ...spec.extras };
     }
     targetModule.notes[note.id] = note;
+    if (note.id >= targetModule.nextId) {
+      targetModule.nextId = note.id + 1;
+    }
     insertedIds.push(note.id);
     batchIds.push(note.id);
   }
+  targetModule.anchors = undefined;
   if (typeof targetModule.notes[plan.targetNoteId] !== 'undefined') {
     batchIds.push(plan.targetNoteId);
   }

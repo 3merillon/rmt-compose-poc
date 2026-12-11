@@ -528,7 +528,7 @@ interface CheckedVal {
   radDepth: number;
   approx: boolean;
 }
-interface EvalBudgetState { radOps: number }
+interface EvalBudgetState { radOps: number; cancelOps: number }
 
 function checkCostBits(bits: number): void {
   if (!Number.isFinite(bits) || bits > MAX_EXACT_BITS) {
@@ -620,6 +620,13 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
             : l.rat.n * r.rat.d - r.rat.n * l.rat.d;
           return valFromRat(outVal, makeRat(num, l.rat.d * r.rat.d));
         }
+        const mag = Math.abs(l.val) + Math.abs(r.val);
+        if (mag > 0 && Math.abs(outVal) < 1e-6 * mag) {
+          state.cancelOps += l.terms + r.terms;
+          if (state.cancelOps > 24) {
+            throw new Error('Expression contains excessive near-cancelling radical sums.');
+          }
+        }
         const terms = l.terms + r.terms;
         if (terms > MAX_EXACT_TERMS) throw new Error(`Symbolic sum exceeds safe term limit (${MAX_EXACT_TERMS}).`);
         const costBits = l.costBits + r.costBits + 1;
@@ -702,7 +709,7 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
       const ceilExp = Number(ceilExpBig);
       const isUnitSmooth = l.smooth !== null && l.smooth.cBits === 0;
       if (den > 1n) {
-        if (!isUnitSmooth || den > 1200n) {
+        if (!isUnitSmooth || den > 1200n || absN > 1_200n) {
           if (++state.radOps > MAX_RAD_OPS) {
             throw new Error(`Too many radical root operations in score (max ${MAX_RAD_OPS}).`);
           }
@@ -859,8 +866,10 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     });
     const bc = normalizeColor(baseIn.color);
     if (bc) cleanBase.color = bc;
-    if (typeof baseIn.instrument === 'string' && SAFE_INST_RE.test(baseIn.instrument.trim())) {
-      cleanBase.instrument = baseIn.instrument.trim().toLowerCase();
+    if (typeof baseIn.instrument === 'string') {
+      const inst = baseIn.instrument.trim().toLowerCase();
+      if (FORBIDDEN_KEYS.has(inst)) return { ok: false, error: 'Forbidden instrument name.' };
+      if (SAFE_INST_RE.test(inst)) cleanBase.instrument = inst;
     }
     if (typeof baseIn.repeat === 'string' && baseIn.repeat.trim()) {
       const b: Budget = { expr: MAX_EXPR_FUEL, total: totalFuel };
@@ -890,8 +899,10 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
       });
       const col = normalizeColor(nIn.color);
       if (col) clean.color = col;
-      if (typeof nIn.instrument === 'string' && SAFE_INST_RE.test(nIn.instrument.trim())) {
-        clean.instrument = nIn.instrument.trim().toLowerCase();
+      if (typeof nIn.instrument === 'string') {
+        const inst = nIn.instrument.trim().toLowerCase();
+        if (FORBIDDEN_KEYS.has(inst)) return { ok: false, error: 'Forbidden instrument name.' };
+        if (SAFE_INST_RE.test(inst)) clean.instrument = inst;
       }
       if (nIn.measure === true) clean.measure = true;
       if (typeof nIn.timeSignature === 'string' && SAFE_TIMESIG_RE.test(nIn.timeSignature.trim())) {
@@ -901,6 +912,7 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
       if (typeof nIn.brightness === 'number' && Number.isFinite(nIn.brightness)) clean.brightness = Math.max(0, Math.min(1, Math.round(nIn.brightness * 1000) / 1000));
       if (typeof nIn.vibrato === 'number' && Number.isFinite(nIn.vibrato)) clean.vibrato = Math.max(0, Math.min(1, Math.round(nIn.vibrato * 1000) / 1000));
       if (typeof nIn.articulation === 'string' && SAFE_ARTIC_RE.test(nIn.articulation)) clean.articulation = nIn.articulation;
+      if (typeof nIn.sustain === 'boolean') clean.sustain = nIn.sustain;
       if (typeof nIn.voice === 'string') {
         const v = sanitizePlainText(nIn.voice, 32);
         if (v) clean.voice = v;
@@ -951,7 +963,15 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     if (v === 1 || v === 3) return valFromRat(1, { n: 1n, d: 1n });
     return valFromRat(0, { n: 0n, d: 1n });
   };
-  const evalState: EvalBudgetState = { radOps: 0 };
+  const FIELD_BOUNDS: ReadonlyArray<readonly [number, number]> = [
+    [-3600, 86400], // startTime
+    [0, 86400],     // duration
+    [0, 100000],    // frequency
+    [0, 100],       // amplitude
+    [0, 120],       // attack
+    [0, 120],       // release
+  ];
+  const evalState: EvalBudgetState = { radOps: 0, cancelOps: 0 };
   try {
     for (const key of order) {
       const info = nodes.get(key)!;
@@ -959,12 +979,17 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
       if (!Number.isFinite(res.val)) {
         return { ok: false, error: 'Expression evaluates to a non-finite number (Infinity/NaN or exponent overflow).' };
       }
+      const vIdx = key % 8;
+      const bounds = FIELD_BOUNDS[vIdx];
+      if (bounds && (res.val < bounds[0] || res.val > bounds[1])) {
+        return { ok: false, error: `${EXPR_FIELDS[vIdx]} evaluates outside safe acoustic bounds [${bounds[0]}, ${bounds[1]}].` };
+      }
       values.set(key, res);
     }
     if (repeatAst) {
       const rr = evalAstChecked(repeatAst, (dep) => values.get(dep) ?? defaultFor(dep), evalState);
-      if (!Number.isFinite(rr.val) || rr.val <= 0) {
-        return { ok: false, error: 'baseNote.repeat must evaluate to a finite positive interval.' };
+      if (!Number.isFinite(rr.val) || rr.val < 0.01 || rr.val > 1000) {
+        return { ok: false, error: 'baseNote.repeat must evaluate to a finite interval within [0.01, 1000].' };
       }
     }
   } catch (e) {
@@ -987,8 +1012,10 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     soundingCount++;
     if (minHz === null || f < minHz) minHz = f;
     if (maxHz === null || f > maxHz) maxHz = f;
-    if (s + d > durationSec) durationSec = s + d;
-    sweep.push({ t: s, d: 1 }, { t: s + d, d: -1 });
+    const end = s + d;
+    if (!Number.isFinite(end)) continue;
+    if (end > durationSec) durationSec = end;
+    sweep.push({ t: s, d: 1 }, { t: end, d: -1 });
   }
   sweep.sort((a, b) => a.t - b.t || a.d - b.d);
   let active = 0;
@@ -1017,9 +1044,9 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
       noteCount: cleanNotes.length,
       soundingCount,
       maxPolyphony,
-      durationSec: Math.round(durationSec * 1000) / 1000,
-      minHz: minHz != null ? Math.round(minHz * 100) / 100 : null,
-      maxHz: maxHz != null ? Math.round(maxHz * 100) / 100 : null,
+      durationSec: Number.isFinite(durationSec * 1000) ? Math.round(durationSec * 1000) / 1000 : 0,
+      minHz: minHz != null && Number.isFinite(minHz * 100) ? Math.round(minHz * 100) / 100 : null,
+      maxHz: maxHz != null && Number.isFinite(maxHz * 100) ? Math.round(maxHz * 100) / 100 : null,
       heavyWarning: cleanNotes.length > 5000 || maxPolyphony > 64,
     },
   };

@@ -28,7 +28,7 @@ The module bar's toolbar carries **Undo (`Ctrl+Z`)** / **Redo (`Ctrl+Y`)** butto
 
 | Topmost layer | What Escape does |
 |---|---|
-| An active **dialog modal** (Studio Mixer, Publish to Community, Report module, MIDI import wizard, Export bridge, or confirmation) | Closes or cancels only that topmost dialog, leaving the Library Browser open behind it if present. |
+| An active **dialog modal** (Studio Mixer, Voices & Layers, MIDI import wizard, Export bridge, Command Palette, or confirmation) | Closes or cancels only that topmost dialog, leaving the Library Browser open behind it if present. |
 | **Library Browser** (with no modal stacked above it) | Closes the Library Browser drawer. |
 | Focus inside the **Settings panel** | Closes the panel from a panel button. In a text, number or select field it blurs the field. Use the panel’s **×** to close it after focus leaves the panel. |
 | Focus inside the **group widget** | Clears the multi-note selection. The same as its **×** (*Clear selection*). |

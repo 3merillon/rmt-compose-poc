@@ -18,23 +18,39 @@ export interface ParsedScalaScale {
   periodCents: number;
 }
 
+const MAX_RATIO_DIGITS = 256;
+const SCALA_CENTS_RE = /^[+-]?(?:\d+\.\d*|\.\d+)$/;
+
 export function parseScalaScl(text: string): ParsedScalaScale {
-  const lines = text
+  const nonComment = text
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('!'));
-  if (lines.length < 2) throw new Error('Invalid Scala .scl file (missing description or note count).');
-  const description = lines[0];
-  const count = parseInt(lines[1], 10);
+    .filter((l) => !l.startsWith('!'));
+  if (nonComment.length < 2) throw new Error('Invalid Scala .scl file (missing description or note count).');
+  const description = nonComment[0];
+  const countLine = nonComment[1];
+  if (!/^\d+$/.test(countLine)) {
+    throw new Error(`Invalid Scala step count: "${countLine}".`);
+  }
+  const count = Number(countLine);
   if (!Number.isInteger(count) || count < 0 || count > 512) {
-    throw new Error(`Invalid Scala step count: "${lines[1]}".`);
+    throw new Error(`Invalid Scala step count: "${countLine}".`);
+  }
+  const pitchLines = nonComment.slice(2).filter((l) => l.length > 0);
+  if (pitchLines.length < count) {
+    throw new Error(`Invalid Scala .scl file: expected ${count} pitch step(s), found ${pitchLines.length}.`);
   }
   const steps: ParsedScalaScale['steps'] = [];
-  for (let i = 0; i < count && i + 2 < lines.length; i++) {
-    const token = lines[i + 2].split(/\s+/)[0];
+  for (let i = 0; i < count; i++) {
+    const token = pitchLines[i].split(/\s+/)[0];
     if (token.includes('.')) {
+      if (!SCALA_CENTS_RE.test(token)) {
+        throw new Error(`Invalid cents value "${token}" on line ${i + 3}.`);
+      }
       const c = Number(token);
-      if (!Number.isFinite(c) || c <= 0) throw new Error(`Invalid cents value "${token}" on line ${i + 3}.`);
+      if (!Number.isFinite(c) || Math.abs(c) > 120_000) {
+        throw new Error(`Invalid cents value "${token}" on line ${i + 3}.`);
+      }
       const scaled = Math.round(c * 1000);
       const expr = `2^(${scaled}/1200000)`;
       steps.push({ raw: token, expr, cents: c });
@@ -42,6 +58,9 @@ export function parseScalaScl(text: string): ParsedScalaScale {
       const parts = token.split('/');
       if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
         throw new Error(`Invalid ratio "${token}" on Scala step line ${i + 3} (expected positive integers like 3/2).`);
+      }
+      if (parts[0].length > MAX_RATIO_DIGITS || parts[1].length > MAX_RATIO_DIGITS) {
+        throw new Error(`Ratio "${token.slice(0, 32)}…" on Scala step line ${i + 3} exceeds ${MAX_RATIO_DIGITS} digits.`);
       }
       let n: bigint;
       let d: bigint;
@@ -58,6 +77,9 @@ export function parseScalaScl(text: string): ParsedScalaScale {
     } else {
       if (!/^\d+$/.test(token)) {
         throw new Error(`Invalid integer pitch "${token}" on Scala step line ${i + 3} (expected cents with a decimal point, a/b ratio, or positive integer).`);
+      }
+      if (token.length > MAX_RATIO_DIGITS) {
+        throw new Error(`Integer ratio "${token.slice(0, 32)}…" on Scala step line ${i + 3} exceeds ${MAX_RATIO_DIGITS} digits.`);
       }
       const n = BigInt(token);
       if (n <= 0n) throw new Error(`Invalid integer ratio "${token}" on line ${i + 3}.`);
@@ -97,6 +119,7 @@ export function scalaToRmtScore(scale: ParsedScalaScale, baseHz = 263): InputSco
 }
 
 function hslToRgba(h: number, s: number, l: number, a: number): string {
+  h = Number.isFinite(h) ? ((h % 360) + 360) % 360 : 0;
   const sn = s / 100;
   const ln = l / 100;
   const c = (1 - Math.abs(2 * ln - 1)) * sn;
@@ -140,7 +163,7 @@ export function extractUniquePitchClasses(mod: Module, period = 2): { classes: E
     if (!ev) continue;
     const hz = X.toNumber(ev, NaN);
     if (!Number.isFinite(hz) || hz <= 0) continue;
-    const rel = baseExact ? X.div(ev, baseExact) : null;
+    const rel = baseExact && !X.isZero(baseExact) ? X.div(ev, baseExact) : null;
 
     if (period === 2 && rel && X.isRational(rel) && rel.n > 0n && rel.d > 0n) {
       let num = rel.n;
@@ -151,7 +174,10 @@ export function extractUniquePitchClasses(mod: Module, period = 2): { classes: E
       num /= g; den /= g;
       if (num === den) continue; // 1/1 is implicit in Scala
       const line = `${num}/${den}`;
-      const cents = 1200 * Math.log2(Number(num) / Number(den));
+      const ratioNum = Number(num) / Number(den);
+      const cents = Number.isFinite(ratioNum) && ratioNum > 0
+        ? 1200 * Math.log2(ratioNum)
+        : ((1200 * Math.log2(hz / baseHz)) % periodCents + periodCents) % periodCents;
       byKey.set(line, { line, cents });
     } else {
       let cents = ((1200 * Math.log2(hz / baseHz)) % periodCents + periodCents) % periodCents;
@@ -211,7 +237,7 @@ export function exportAnaMarkTun(mod: Module, title = 'RMT Compose Tuning'): str
     'FormatVersion= 200',
     `FormatSpecs= "http://www.mark-henning.de/eternity/tuningspecs.html"`,
     '[Info]',
-    `Name= "${title.replace(/"/g, "'")}"`,
+    `Name= "${title.replace(/[\r\n]+/g, ' ').replace(/"/g, "'")}"`,
     'ID= "rmt-compose-v3"',
     '[Exact Tuning]',
   ];
@@ -242,8 +268,8 @@ export function exportMtsSysex(mod: Module, title = 'RMT Compose', program = 0):
   out[3] = 0x08; // MIDI Tuning Standard
   out[4] = 0x01; // Bulk Tuning Dump
   out[5] = program & 0x7F;
-  const asciiName = title.slice(0, 16).padEnd(16, ' ');
-  for (let i = 0; i < 16; i++) out[6 + i] = asciiName.charCodeAt(i) & 0x7F;
+  const asciiName = title.replace(/[^\x20-\x7E]/g, ' ').slice(0, 16).padEnd(16, ' ');
+  for (let i = 0; i < 16; i++) out[6 + i] = asciiName.charCodeAt(i);
 
   let pos = 22;
   for (let k = 0; k < 128; k++) {

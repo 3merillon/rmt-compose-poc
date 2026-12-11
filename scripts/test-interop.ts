@@ -84,9 +84,10 @@ const ump = exportMidi2Ump(mod, 960);
 assert.equal(String.fromCharCode(...ump.subarray(0, 8)), 'SMF2CLIP');
 assert.ok(ump.byteLength > 12 + 5 * 2 * 12 - 1);
 
-const rmtZip = exportPortableRmtZip(mod, 'Harm7', new Uint8Array([0x52, 0x4D, 0x54, 0x42]));
+const rmtZip = exportPortableRmtZip(mod, 'Harm7');
 const rmtText = new TextDecoder().decode(rmtZip);
-assert.ok(rmtText.includes('manifest.json') && rmtText.includes('score.json') && rmtText.includes('score.rmtb'));
+assert.ok(rmtText.includes('manifest.json') && rmtText.includes('score.json'));
+assert.ok(!rmtText.includes('score.rmtb'), '.rmt.zip must not include removed score.rmtb binary cache');
 console.log('  ✓ .dawproject, MusicXML 4.0, MIDI 2.0 UMP (SMF2CLIP), and .rmt.zip verified');
 
 // M11: Verify exported MusicXML for canon.json splits polyphony into exact 1920-tick voices with <backup>.
@@ -130,12 +131,32 @@ console.log('  ✓ .dawproject, MusicXML 4.0, MIDI 2.0 UMP (SMF2CLIP), and .rmt.
   commaMod.evaluateModule();
   const bytes = exportMidi2Ump(commaMod, 960);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const umpWords = (mt: number): number => {
+    if (mt === 0x5 || mt >= 0xD) return 4;
+    if (mt === 0xB || mt === 0xC) return 3;
+    if (mt === 0x3 || mt === 0x4 || (mt >= 0x8 && mt <= 0xA)) return 2;
+    return 1;
+  };
+  let hasStartOfClip = false;
+  let hasSetTempo = false;
+  let hasEndOfClip = false;
   const noteOns: Array<{ idx: number; pitch79: number }> = [];
-  for (let off = 12; off + 12 <= bytes.byteLength; off += 12) {
-    const w0 = dv.getUint32(off + 4, false);
-    const w1 = dv.getUint32(off + 8, false);
-    if ((w0 >>> 20) === 0x409) noteOns.push({ idx: (w0 >>> 8) & 0x7F, pitch79: w1 & 0xFFFF });
+  let off = 8;
+  while (off + 4 <= bytes.byteLength) {
+    const w0 = dv.getUint32(off, false);
+    const words = umpWords(w0 >>> 28);
+    assert.ok(off + words * 4 <= bytes.byteLength, `Truncated UMP packet at byte ${off}`);
+    if (w0 === 0xF0200000) hasStartOfClip = true;
+    else if (w0 === 0xD0100000) hasSetTempo = true;
+    else if (w0 === 0xF0210000) hasEndOfClip = true;
+    else if ((w0 >>> 20) === 0x409) {
+      const w1 = dv.getUint32(off + 4, false);
+      noteOns.push({ idx: (w0 >>> 8) & 0x7F, pitch79: w1 & 0xFFFF });
+    }
+    off += words * 4;
   }
+  assert.equal(off, bytes.byteLength, 'UMP clip stream should terminate on packet boundary');
+  assert.ok(hasStartOfClip && hasSetTempo && hasEndOfClip, 'SMF2CLIP must include Start of Clip, Flex Data Set Tempo, and End of Clip packets');
   assert.equal(noteOns.length, 2);
   assert.notEqual(noteOns[0].idx, noteOns[1].idx, 'Simultaneous 1/1 and 81/80 must get distinct UMP note indices');
   assert.notEqual(noteOns[0].pitch79, noteOns[1].pitch79, 'Simultaneous 1/1 and 81/80 must get distinct Pitch 7.9 values');

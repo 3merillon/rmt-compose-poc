@@ -17,7 +17,8 @@ import {
 } from './remote-client.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
-import { getPlayerBridge } from '../store/player-bridge.ts';
+import { getPlayerBridge, onPlayerBridgeReady } from '../store/player-bridge.ts';
+import { bindModalStack } from '../ui/modal-stack.ts';
 
 interface TurnstileRenderOptions {
   sitekey: string;
@@ -35,9 +36,14 @@ interface TurnstileApi {
 }
 
 const TURNSTILE_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+const TURNSTILE_LOAD_TIMEOUT_MS = 12_000;
+const TURNSTILE_SITE_KEY_RE = /^[0-9a-zA-Z_-]{10,64}$/;
 let turnstileLoader: Promise<TurnstileApi> | null = null;
 let modalEl: HTMLDivElement | null = null;
+let closeActivePublish: (() => void) | null = null;
 let bannerEl: HTMLDivElement | null = null;
+let openModuleSeq = 0;
+let initialized = false;
 
 function getWindowTurnstile(): TurnstileApi | undefined {
   return (window as unknown as { turnstile?: TurnstileApi }).turnstile;
@@ -48,21 +54,35 @@ function loadTurnstileApi(): Promise<TurnstileApi> {
   if (existing) return Promise.resolve(existing);
   if (turnstileLoader) return turnstileLoader;
   turnstileLoader = new Promise<TurnstileApi>((resolve, reject) => {
+    let settled = false;
     const script = document.createElement('script');
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      script.remove();
+      turnstileLoader = null;
+      reject(new Error(message));
+    };
+    const timer = setTimeout(() => {
+      fail('Timed out loading Cloudflare Turnstile verification script.');
+    }, TURNSTILE_LOAD_TIMEOUT_MS);
     script.src = TURNSTILE_SCRIPT_SRC;
     script.async = true;
     script.defer = true;
     script.onload = () => {
+      if (settled) return;
       const api = getWindowTurnstile();
-      if (api) resolve(api);
-      else {
-        turnstileLoader = null;
-        reject(new Error('Cloudflare Turnstile script loaded without API handle.'));
+      if (api) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(api);
+      } else {
+        fail('Cloudflare Turnstile script loaded without API handle.');
       }
     };
     script.onerror = () => {
-      turnstileLoader = null;
-      reject(new Error('Could not load Cloudflare Turnstile verification script.'));
+      fail('Could not load Cloudflare Turnstile verification script.');
     };
     document.head.appendChild(script);
   });
@@ -101,8 +121,12 @@ function syncSandboxBanner(): void {
 }
 
 async function openPublishModal(): Promise<void> {
-  modalEl?.remove();
+  closeActivePublish?.();
   const bridge = getPlayerBridge();
+  if (bridge?.getSandboxState() !== null) {
+    bridge?.notify('Sandbox preview is read-only — copy to your workspace before publishing.', 'info', 3000);
+    return;
+  }
   const mod = bridge?.getModule();
   if (!mod) return;
 
@@ -156,29 +180,35 @@ async function openPublishModal(): Promise<void> {
   let closed = false;
   let turnstileWidgetId: string | null = null;
   let activeSiteKey = '';
+  let invalidSiteKey = false;
   let turnstileToken = '';
+  let unbindStack: (() => void) | null = null;
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key !== 'Escape' || closed) return;
-    const modals = document.querySelectorAll<HTMLElement>('.rmt-modal-backdrop.open');
-    if (modals.length > 0 && modals[modals.length - 1] !== overlay) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    close();
+  const clearTurnstileWidget = () => {
+    turnstileToken = '';
+    if (turnstileWidgetId !== null) {
+      try { getWindowTurnstile()?.remove(turnstileWidgetId); } catch {}
+      turnstileWidgetId = null;
+    }
+    turnstileEl.textContent = '';
+    turnstileEl.style.display = 'none';
   };
-  document.addEventListener('keydown', onKeyDown, true);
 
   const close = () => {
     if (closed) return;
     closed = true;
-    document.removeEventListener('keydown', onKeyDown, true);
+    unbindStack?.();
+    unbindStack = null;
     if (turnstileWidgetId !== null) {
       try { getWindowTurnstile()?.remove(turnstileWidgetId); } catch {}
       turnstileWidgetId = null;
     }
     overlay.remove();
     if (modalEl === overlay) modalEl = null;
+    if (closeActivePublish === close) closeActivePublish = null;
   };
+  closeActivePublish = close;
+  unbindStack = bindModalStack(overlay, close);
   overlay.addEventListener('click', (e) => { if (e.target === overlay || (e.target as HTMLElement).closest('[data-close]')) close(); });
 
   const preflightEl = overlay.querySelector<HTMLElement>('[data-role="preflight"]')!;
@@ -196,8 +226,10 @@ async function openPublishModal(): Promise<void> {
 
   const updateButtons = () => {
     dlBtn.disabled = !(check?.ok && check.canonicalJson);
-    const turnstileOk = !activeSiteKey || turnstileToken.length > 0;
-    submitBtn.disabled = !(check?.ok && user && attestEl.checked && titleEl.value.trim().length >= 2 && turnstileOk);
+    const withinBlobLimit = !(health?.maxBlobBytes && check && check.byteLength > health.maxBlobBytes);
+    const turnstileOk = !invalidSiteKey && (!activeSiteKey || turnstileToken.length > 0);
+    const inSandbox = getPlayerBridge()?.getSandboxState() !== null;
+    submitBtn.disabled = !(check?.ok && withinBlobLimit && !inSandbox && user && attestEl.checked && titleEl.value.trim().length >= 2 && turnstileOk);
   };
   attestEl.addEventListener('change', updateButtons);
   titleEl.addEventListener('input', updateButtons);
@@ -228,6 +260,7 @@ async function openPublishModal(): Promise<void> {
       try {
         await remoteLibraryClient.logout(user.csrfToken);
         user = null;
+        clearTurnstileWidget();
         renderAuthBox();
         updateButtons();
       } catch (e) {
@@ -261,13 +294,25 @@ async function openPublishModal(): Promise<void> {
       if (closed) return;
       user = meRes.user;
       health = healthRes;
-      if (health?.storage === 'd1' && health.maxBlobBytes && check.ok && check.byteLength > health.maxBlobBytes) {
+      if (health?.maxBlobBytes && check.ok && check.byteLength > health.maxBlobBytes) {
         preflightEl.className = 'rmt-preflight-box err';
-        preflightEl.innerHTML += `<div class="rmt-pf-warn">Exceeds current D1 fallback limit (${Math.round(health.maxBlobBytes / 1024)} KB). Bind the R2 bucket on the Worker for up to 2 MiB scores.</div>`;
+        const limitMsg = health.storage === 'd1'
+          ? `Exceeds current D1 fallback limit (${Math.round(health.maxBlobBytes / 1024)} KB). Bind the R2 bucket on the Worker for up to 2 MiB scores.`
+          : `Exceeds hub upload size limit (${Math.round(health.maxBlobBytes / 1024)} KB).`;
+        preflightEl.innerHTML += `<div class="rmt-pf-warn">${limitMsg}</div>`;
       }
       renderAuthBox();
 
-      activeSiteKey = (health?.turnstileSiteKey || getEnvTurnstileSiteKey()).trim();
+      const rawSiteKey = (health?.turnstileSiteKey || getEnvTurnstileSiteKey()).trim();
+      if (rawSiteKey && !TURNSTILE_SITE_KEY_RE.test(rawSiteKey)) {
+        invalidSiteKey = true;
+        activeSiteKey = '';
+        turnstileEl.style.display = 'block';
+        turnstileEl.textContent = 'Invalid Turnstile verification key configuration — publishing is disabled.';
+      } else {
+        invalidSiteKey = false;
+        activeSiteKey = rawSiteKey;
+      }
       if (user && activeSiteKey) {
         turnstileEl.style.display = 'block';
         turnstileEl.textContent = 'Loading bot-protection check…';
@@ -319,8 +364,20 @@ async function openPublishModal(): Promise<void> {
 
   submitBtn.addEventListener('click', async () => {
     if (!check?.ok || !check.canonicalScore || !user) return;
-    if (activeSiteKey && !turnstileToken) {
-      statusEl.textContent = 'Please complete the verification check first.';
+    if (getPlayerBridge()?.getSandboxState() !== null) {
+      statusEl.textContent = 'Sandbox preview is read-only — copy to your workspace before publishing.';
+      updateButtons();
+      return;
+    }
+    if (health?.maxBlobBytes && check.byteLength > health.maxBlobBytes) {
+      statusEl.textContent = `Exceeds hub upload size limit (${Math.round(health.maxBlobBytes / 1024)} KB).`;
+      updateButtons();
+      return;
+    }
+    if (invalidSiteKey || (activeSiteKey && !turnstileToken)) {
+      statusEl.textContent = invalidSiteKey
+        ? 'Invalid Turnstile verification key configuration.'
+        : 'Please complete the verification check first.';
       return;
     }
     submitBtn.disabled = true;
@@ -354,13 +411,17 @@ async function openPublishModal(): Promise<void> {
 }
 
 export function initCommunityPublishAndSandbox(): void {
+  if (initialized) return;
+  initialized = true;
   eventBus.on('hub:openPublish', () => { void openPublishModal(); });
   eventBus.on('score:mutated', syncSandboxBanner);
   eventBus.on('hub:openModule', async ({ slug, version }) => {
+    const seq = ++openModuleSeq;
     const bridge = getPlayerBridge();
     if (!bridge || !remoteLibraryClient.isConfigured()) return;
     try {
       const { module, score } = await remoteLibraryClient.getModuleVersion(slug, version);
+      if (seq !== openModuleSeq) return;
       await bridge.loadScoreObject(score, module.title, {
         slug: module.slug,
         version: module.latestVersion,
@@ -369,6 +430,7 @@ export function initCommunityPublishAndSandbox(): void {
         license: module.license,
       });
     } catch (e) {
+      if (seq !== openModuleSeq) return;
       bridge.notify(e instanceof Error ? e.message : 'Failed to load shared module.', 'error');
     }
   });
@@ -377,7 +439,7 @@ export function initCommunityPublishAndSandbox(): void {
   const url = new URL(location.href);
   const mParam = url.searchParams.get('m');
   if (mParam && remoteLibraryClient.isConfigured()) {
-    const match = mParam.match(/^([a-z0-9-]{2,64})(?:@v(\d+))?$/i);
+    const match = mParam.match(/^([a-z0-9-]{2,64})(?:@v([1-9]\d{0,8}))?$/i);
     // Strip ?m= right away so reloading later never re-opens the shared link unexpectedly.
     url.searchParams.delete('m');
     try { history.replaceState(history.state, '', url.pathname + url.search + url.hash); } catch {}
@@ -385,12 +447,12 @@ export function initCommunityPublishAndSandbox(): void {
       const slug = match[1];
       const version = match[2] ? Number(match[2]) : undefined;
       const label = version ? `${slug} (v${version})` : slug;
-      setTimeout(() => {
+      onPlayerBridgeReady(() => {
         if (!window.confirm(`Open shared community module "${label}" in read-only Sandbox Preview? Your current piece stays saved and untouched.`)) {
           return;
         }
         eventBus.emit('hub:openModule', { slug, version });
-      }, 400);
+      });
     }
   }
 }

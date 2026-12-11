@@ -72,7 +72,7 @@ Traditional piano-roll DAWs quantize harmony to 12 equal semitones per octave an
 The built-in Library Browser ships with 249 classified intervals (3-limit through higher prime limits, commas, Indian 22 shruti, Partch 43, maqam, Bohlen–Pierce, and equal temperaments), 60 parametric chord shapes, and 118 cadences and progressions that compile live into 5-limit JI, 7-limit JI, Pythagorean, or exact 12-TET expressions.
 
 ### Which audio and DAW file formats can RMT Compose export and import?
-RMT Compose exports deterministic 16/24/32-bit studio WAV mixes and multi-track WAV stems via its Rust/WASM DSP engine, plus standard MIDI, MPE, MIDI 2.0 UMP (`SMF2CLIP`), Scala (`.scl`/`.kbm`), AnaMark (`.tun`), MTS SysEx (`.syx`), DAWproject, and MusicXML 4.0. You can also import MIDI/MPE performances, Scala tunings, and local SFZ/SF2 sample instruments.
+RMT Compose exports deterministic 16/24/32-bit studio WAV mixes and multi-track WAV stems via its Rust/WASM DSP engine, plus standard MIDI, MPE, MIDI 2.0 Clip (`.midi2`, `SMF2CLIP`), Scala (`.scl`/`.kbm`), AnaMark (`.tun`), MTS SysEx (`.syx`), DAWproject, MusicXML 4.0, and `.rmt.zip`. You can also import MIDI/MPE performances, Scala tunings, and local SFZ/SF2 sample instruments.
 
 ### Is RMT Compose free and open source?
 Yes. RMT Compose is free to run in any modern WebGL2 and Web Audio browser on desktop or mobile and is released under the MIT License.
@@ -80,7 +80,7 @@ Yes. RMT Compose is free to run in any modern WebGL2 and Web Audio browser on de
 ## Explore Further in RMT Compose
 
 - [Launch RMT Compose](https://rmt.world/) directly in your browser (free, MIT-licensed).
-- [RMT Compose v3 Studio Guide](/v3-guide) — explore the Library Browser, Studio Mixer, backward drops, DAW bridge, and Community Hub.
+- [RMT Compose v3 Studio Guide](/v3-guide) — explore the Library Browser, Studio Mixer, backward drops, Expression Lanes, and DAW bridge.
 - [Getting Started](/getting-started/) — hear and edit the startup eight-bar canon.
 - [Core Concepts](/getting-started/concepts) — how `BaseNote` and relative expressions work in practice.
 - [Pure Ratios](/user-guide/tuning/ratios) and [Equal Temperament](/user-guide/tuning/equal-temperament) — tuning guides inside the studio.

@@ -889,6 +889,7 @@ export class RendererAdapter {
     let usesViewportFill = false;
     let lastCssL = NaN, lastCssT = NaN, lastCssW = NaN, lastCssH = NaN;
     let pendingBounds = false;
+    let pendingPosRead = false;
     let pendingBufferResize = false;
     let resizeSettleTimer: ReturnType<typeof setTimeout> | null = null;
     this._clearResizeTimer = () => {
@@ -911,9 +912,11 @@ export class RendererAdapter {
     };
 
     const flushBounds = (reallocateNow = false) => {
+      const forcePosRead = reallocateNow || pendingPosRead;
       pendingBounds = false;
+      pendingPosRead = false;
       try {
-        const r = readContainerRect(!reallocateNow);
+        const r = readContainerRect(!forcePosRead);
         const w = Math.max(0, r.width);
         const h = Math.max(0, r.height);
         const coversViewport = r.left === 0 && r.top === 0
@@ -972,9 +975,10 @@ export class RendererAdapter {
       } catch {}
     };
 
-    const scheduleBounds = (mayResizeBuffer: boolean) => {
+    const scheduleBounds = (mayResizeBuffer: boolean, forcePosRead = false) => {
       pendingBounds = true;
       if (mayResizeBuffer) pendingBufferResize = true;
+      if (forcePosRead) pendingPosRead = true;
       this.needsRedraw = true;
     };
 
@@ -1035,7 +1039,7 @@ export class RendererAdapter {
       const t = e?.target;
       return !t || t === window || t === document || t === document.documentElement || t === document.body || (t instanceof Node && t.contains(containerEl));
     };
-    this._onWinScroll = (e?: Event) => { if (isAncestorScroll(e)) scheduleBounds(false); };
+    this._onWinScroll = (e?: Event) => { if (isAncestorScroll(e)) scheduleBounds(false, true); };
     this._onWinResize = () => scheduleBounds(true);
     try {
       window.addEventListener('scroll', this._onWinScroll, { capture: true, passive: true });

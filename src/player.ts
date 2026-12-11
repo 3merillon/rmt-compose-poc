@@ -1,5 +1,5 @@
 import type { WorkspaceElement } from './renderer/webgl2/player-surface.ts';
-import { isRecord, type EvaluationCache, type ExpressionName } from './model-types.ts';
+import { isInputScore, isRecord, type EvaluationCache, type ExpressionName } from './model-types.ts';
 import type { ExactValue } from './value/exact.ts';
 import type { Note } from './note.ts';
 import type { GroupEdit } from './modals/group-widget.ts';
@@ -54,8 +54,10 @@ import {
     type BackwardPitchAnchor,
     type OverflowResolution,
 } from './module-placement.ts';
-import { promptDropOverflow, updateDropGhost } from './ui/drop-overflow-popover.ts';
+import { promptDropOverflow, updateDropGhost, dismissDropOverflowPopover } from './ui/drop-overflow-popover.ts';
 import { registerPlayerBridge, type SandboxState } from './store/player-bridge.ts';
+import { sanitizeMixState } from './audio/mix-sanitize.ts';
+import { inspectJsonSafety, checkScoreExactBudget, evaluateScoreInWorker, HUB_MAX_BYTES, HUB_MAX_DEPTH } from './library/remote-client.ts';
 
 // Legacy __evalExpr removed - binary evaluation is now the sole evaluation path
 
@@ -983,7 +985,7 @@ document.addEventListener('DOMContentLoaded', async function() {
                 // Dev perf harness hook: expose workspace/renderer for sync-isolation
                 // + redraw timing. Perf-gated (?perf in the URL) so production is untouched.
                 try {
-                    if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('perf')) {
+                    if (import.meta.env.DEV && typeof location !== 'undefined' && new URLSearchParams(location.search).has('perf')) {
                         window.__rmtWorkspace = glWorkspace;
                         if (glWorkspace.renderer) window.__rmtRenderer = glWorkspace.renderer;
                     }
@@ -1427,7 +1429,7 @@ if (canvasEl) {
     }
   }, false);
 
-  canvasEl.addEventListener('drop', (event) => {
+  canvasEl.addEventListener('drop', async (event) => {
     // Always prevent default when we intend to accept drops
     event.preventDefault();
     try { eventBus.emit('library:dragPreview', { active: false }); } catch {}
@@ -1470,7 +1472,13 @@ if (canvasEl) {
       return;
     }
 
-    // Read the transferred data (Module Bar sets application/json and text/plain)
+    if (sandboxState) {
+      try { notify('Sandbox preview is read-only — click "Copy to Workspace" to edit.', 'info', 2600); } catch {}
+      return;
+    }
+
+    // Read the transferred data synchronously before any await (DataTransfer clears after dispatch).
+    const internalDrag = menuBar?.getDraggedModuleData?.() ?? null;
     let raw = null;
     try {
       raw = event.dataTransfer?.getData('application/json');
@@ -1481,24 +1489,61 @@ if (canvasEl) {
       return;
     }
 
+    let isInternalDrag = false;
+    if (internalDrag) {
+      try {
+        isInternalDrag = JSON.stringify(internalDrag) === raw;
+      } catch {}
+    }
+
     let data: unknown;
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      // Not valid JSON
-      return;
+    if (isInternalDrag) {
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        return;
+      }
+    } else {
+      const safety = inspectJsonSafety(raw, HUB_MAX_BYTES, HUB_MAX_DEPTH);
+      if (!safety.ok) {
+        try { notify(`Rejected dropped module: ${safety.error}`, 'error'); } catch {}
+        return;
+      }
+      data = safety.value;
     }
 
     // Basic sanity check to avoid accepting arbitrary content
     const looksLikeModule = isRecord(data) && !!(data.baseNote || data.notes || data.filename);
     if (!looksLikeModule) return;
 
-    let targetNote = myModule.getNoteById(Number(targetNoteId));
+    if (!isInternalDrag) {
+      if (!isInputScore(data)) {
+        try { notify('Dropped JSON is not a valid RMT module score.', 'error'); } catch {}
+        return;
+      }
+      const budget = checkScoreExactBudget(data);
+      if (!budget.ok) {
+        try { notify(`Rejected dropped module: ${budget.error}`, 'error'); } catch {}
+        return;
+      }
+      const workerCheck = evaluateScoreInWorker({ mode: 'stats', score: data });
+      if (workerCheck) {
+        const origMod = myModule;
+        const verdict = await workerCheck;
+        if (sandboxState || myModule !== origMod) return;
+        if (!verdict.ok) {
+          try { notify(`Rejected dropped module: ${verdict.error}`, 'error'); } catch {}
+          return;
+        }
+      }
+    }
+
+    const targetNote = myModule.getNoteById(Number(targetNoteId));
     if (!targetNote) {
       try { notify('Invalid drop target. Drop onto a note or the BaseNote.', 'error'); } catch {}
       return;
     }
-    importModuleAtTarget(targetNote, data);
+    void importModuleAtTarget(targetNote, data);
   }, false);
 }
     let centerPoint = null;
@@ -1576,6 +1621,7 @@ if (canvasEl) {
                 : undefined;
             let alignToMeasure = !!libSettings?.alignBackwardShiftToMeasure;
 
+            const origModule = myModule;
             let plan = await planModulePlacement(myModule, targetNote.id, moduleData, {
                 mode,
                 pitchAnchor,
@@ -1585,9 +1631,10 @@ if (canvasEl) {
                 filename,
                 label: opts.label ?? null,
             });
+            if (sandboxState || myModule !== origModule) return;
             if (!plan.ok) {
-                // If saved preference was 'compress' but available <= 0, fall back to asking the user.
-                if (overflow === 'compress') {
+                // If saved preference was 'compress' and room before base.t was insufficient, fall back to asking the user.
+                if (overflow === 'compress' && typeof plan.reason === 'string' && /no space|compress/i.test(plan.reason)) {
                     plan = await planModulePlacement(myModule, targetNote.id, moduleData, {
                         mode,
                         pitchAnchor,
@@ -1596,6 +1643,7 @@ if (canvasEl) {
                         filename,
                         label: opts.label ?? null,
                     });
+                    if (sandboxState || myModule !== origModule) return;
                 }
                 if (!plan.ok) {
                     try { notify(plan.reason || 'Could not drop module onto that target.', 'error'); } catch {}
@@ -1614,6 +1662,7 @@ if (canvasEl) {
                     overflowPromptActive = false;
                     updateDropGhost(null);
                 }
+                if (sandboxState || myModule !== origModule) return;
                 if (choice.resolution === 'cancel') return;
                 overflow = choice.resolution;
                 alignToMeasure = choice.alignToMeasure;
@@ -1626,6 +1675,7 @@ if (canvasEl) {
                     filename,
                     label: opts.label ?? null,
                 });
+                if (sandboxState || myModule !== origModule) return;
                 if (!plan.ok || plan.appliedOverflow === 'cancel') {
                     if (!plan.ok) {
                         try { notify(plan.reason || 'Drop cancelled.', 'error'); } catch {}
@@ -3611,6 +3661,10 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
         refreshTempoUI();
     }
     function commitLiveTempo() {
+        if (sandboxState) {
+            notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+            return;
+        }
         if (!myModule || !myModule.baseNote || audioEngine.rate === 1) return;
         const unit = myModule.baseNote.getVariable('duration');
         if (!unit) return;
@@ -4123,12 +4177,26 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
     }
 
     async function resetDefaultModule() {
+        if (sandboxState) {
+            const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and reset your workspace to the default module?`);
+            if (!ok) return;
+        }
+        const confirmedSandbox = sandboxState;
         try {
+            const newModule = await Module.loadFromJSON('modules/defaultModule.json');
+            if (sandboxState && sandboxState !== confirmedSandbox) {
+                const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and reset your workspace to the default module?`);
+                if (!ok) return;
+            }
+            if (sandboxState) {
+                sandboxState = null;
+                sandboxSourceJson = null;
+                try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
+            }
             if (isPlaying || isPaused) {
                 stop(true);
             }
             cleanupCurrentModule();
-            const newModule = await Module.loadFromJSON('modules/defaultModule.json');
             if (newModule && newModule.baseNote) {
                 newModule.baseNote.id = 0;
             }
@@ -4145,6 +4213,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
             updateBaseNotePosition();
 
             try { captureSnapshot('Reset Default Module'); } catch {}
+            try { eventBus.emit('score:mutated', { reason: 'module:loaded' }); } catch {}
             notify('Default module reset', 'success');
         } catch (error) {
             console.error('Error resetting default module:', error);
@@ -4157,7 +4226,12 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
     }
 
     function reorderCurrentModule() {
+        if (sandboxState) {
+            notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+            return;
+        }
         myModule.exportOrderedModule().then(orderedJSONString => {
+            if (sandboxState) return;
             const data: unknown = JSON.parse(orderedJSONString);
             if (isPlaying || isPaused) {
                 stop(true);
@@ -4203,6 +4277,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                 }
 
                 try { captureSnapshot('Reorder Module'); } catch {}
+                try { eventBus.emit('score:mutated', { reason: 'module:loaded' }); } catch {}
                 notify('Module reordered successfully', 'success');
                 
             }).catch(error => {
@@ -4289,6 +4364,11 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
 
     function loadModule(file: File) {
         try {
+            if (sandboxState) {
+                const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and replace your workspace with "${file.name}"?`);
+                if (!ok) return;
+            }
+            const confirmedSandbox = sandboxState;
             // SECURITY: Enforce file size limit to prevent DoS (src/limits.js)
             const MAX_MODULE_SIZE = MAX_MODULE_BYTES;
             if (file.size > MAX_MODULE_SIZE) {
@@ -4298,7 +4378,14 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
             }
 
             file.text().then((fileContent) => {
-                const moduleData: unknown = JSON.parse(fileContent);
+                // SECURITY: Pre-parse nesting depth and forbidden-key check before JSON.parse.
+                const safety = inspectJsonSafety(fileContent, MAX_MODULE_SIZE, 32);
+                if (!safety.ok) {
+                    notify(`Invalid module file: ${safety.error}`, 'error');
+                    console.error('[RMT Security] Module file failed JSON safety check:', safety.error);
+                    return;
+                }
+                const moduleData: unknown = safety.value;
 
                 // SECURITY: Validate JSON structure to prevent DoS via deeply nested/malformed data
                 if (!validateModuleStructure(moduleData)) {
@@ -4306,14 +4393,21 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                     console.error('[RMT Security] Module file failed structure validation');
                     return;
                 }
-                if (isPlaying || isPaused) {
-                    stop(true);
-                }
-                
-                
-                cleanupCurrentModule();
-                
+
                 Module.loadFromJSON(moduleData).then(newModule => {
+                    if (sandboxState && sandboxState !== confirmedSandbox) {
+                        const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and replace your workspace with "${file.name}"?`);
+                        if (!ok) return;
+                    }
+                    if (sandboxState) {
+                        sandboxState = null;
+                        sandboxSourceJson = null;
+                        try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
+                    }
+                    if (isPlaying || isPaused) {
+                        stop(true);
+                    }
+                    cleanupCurrentModule();
                     if (newModule.baseNote) {
                         // Ensure canonical id for base note; otherwise use module-defined base note values as-is
                         newModule.baseNote.id = 0;
@@ -4330,6 +4424,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                     updateBaseNoteFraction();
                     updateBaseNotePosition();
                     try { captureSnapshot('Load Module'); } catch {}
+                    try { eventBus.emit('score:mutated', { reason: 'module:loaded' }); } catch {}
                     notify('Module loaded successfully', 'success');
                     
                 }).catch((error) => {
@@ -4687,7 +4782,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
         }
       });
       eventBus.on('score:mutated', ({ reason }) => {
-        if (sandboxState || reason !== 'mix') return;
+        if (sandboxState || (reason !== 'mix:panel' && reason !== 'mix')) return;
         try {
           const text = liveModuleText();
           if (text != null) saveModuleTextNow(text, 'mix');
@@ -4913,6 +5008,13 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       }
 
       eventBus.on('workspace:noteMoveCommit', ({ noteId, newStartSec }) => {
+        if (sandboxState) {
+          try {
+            if (glWorkspace) glWorkspace.sync({ evaluatedNotes, module: myModule, xScaleFactor, yScaleFactor, selectedNoteId: currentSelectedNote ? currentSelectedNote.id : null });
+          } catch {}
+          notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+          return;
+        }
         try {
           if (noteId == null || typeof newStartSec !== 'number' || !isFinite(newStartSec)) return;
           const n = myModule.getNoteById(Number(noteId));
@@ -4973,6 +5075,13 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       // whatever its dependencies do not already contribute to the translation.
       // A notes-only group uses the existing move and re-anchor behavior.
       eventBus.on('workspace:groupMoveCommit', ({ ids, deltaSec }) => {
+        if (sandboxState) {
+          try {
+            if (glWorkspace) glWorkspace.sync({ evaluatedNotes, module: myModule, xScaleFactor, yScaleFactor, selectedNoteId: currentSelectedNote ? currentSelectedNote.id : null });
+          } catch {}
+          notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+          return;
+        }
         try {
           if (!Array.isArray(ids) || !ids.length) return;
           if (typeof deltaSec !== 'number' || !isFinite(deltaSec) || deltaSec === 0) return;
@@ -5441,7 +5550,7 @@ document.addEventListener('keydown', (e) => {
   if (sandboxState) return;
   const el = e.target instanceof HTMLElement ? e.target : null;
   const tag = (el && el.tagName) ? el.tagName.toLowerCase() : '';
-  const isEditable = tag === 'input' || tag === 'textarea' || (el && el.isContentEditable);
+  const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || (el && el.isContentEditable);
   if (isEditable) return;
   const isMeta = e.ctrlKey || e.metaKey;
   if (!isMeta) return;
@@ -5467,9 +5576,11 @@ try {
 } catch {}
 
 // Handle restores from HistoryManager
+let restoreSeq = 0;
 try {
   eventBus.on('history:requestRestore', async (request) => {
     if (sandboxState) return;
+    const rSeq = ++restoreSeq;
     const { version, source, label } = request;
     try { eventBus.emit('player:requestPause'); } catch {}
     let center = null;
@@ -5483,11 +5594,11 @@ try {
       }
     } catch {}
 
-    try { cleanupCurrentModule(); } catch {}
-
     try {
       const patched = myModule.restoreHistoryVersion(version);
       const newModule = patched ? myModule : await Module.loadFromJSON(request.snapshot);
+      if (sandboxState || rSeq !== restoreSeq) return;
+      try { cleanupCurrentModule(); } catch {}
       myModule = newModule;
       setModule(newModule, { skipBackgroundEval: true });
 
@@ -5540,9 +5651,7 @@ try {
 const SANDBOX_BACKUP_KEY = 'rmt:v3:sandboxBackup';
 let sandboxState: SandboxState | null = null;
 let sandboxSourceJson: string | null = null;
-let voiceHidden = new Set<string>();
-let voiceMuted = new Set<string>();
-let voiceSolo = new Set<string>();
+let loadSeq = 0;
 let anchorPickReq: {
   sourceNoteId: number;
   variable: 'frequency' | 'startTime' | 'endToStart' | 'duration';
@@ -5569,6 +5678,8 @@ document.addEventListener('pointerdown', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && anchorPickReq) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
     const req = anchorPickReq;
     anchorPickReq = null;
     document.body.classList.remove('rmt-anchor-picking');
@@ -5582,6 +5693,8 @@ async function loadScoreObjectInternal(
   sandbox?: Omit<SandboxState, 'savedWorkspaceJson'>,
   skipSnapshot = false,
 ) {
+  const seq = ++loadSeq;
+  try { dismissDropOverflowPopover(); } catch {}
   try { eventBus.emit('player:requestPause'); } catch {}
   let nextSandboxState: SandboxState | null = null;
   let nextSandboxSourceJson: string | null = null;
@@ -5600,9 +5713,13 @@ async function loadScoreObjectInternal(
     try { nextSandboxSourceJson = JSON.stringify(score); } catch { nextSandboxSourceJson = null; }
   }
   const newModule = await Module.loadFromJSON(score as Parameters<typeof Module.loadFromJSON>[0]);
+  if (seq !== loadSeq) return;
   if (isRecord(score)) {
     const ext = newModule as unknown as { mix?: unknown; meta?: unknown; anchors?: unknown };
-    if (score.mix !== undefined) ext.mix = score.mix;
+    if (score.mix !== undefined) {
+      const cleanMix = sanitizeMixState(score.mix);
+      if (cleanMix) ext.mix = cleanMix;
+    }
     if (score.meta !== undefined) ext.meta = score.meta;
     if (score.anchors !== undefined) ext.anchors = score.anchors;
   }
@@ -5617,6 +5734,7 @@ async function loadScoreObjectInternal(
   try { cleanupCurrentModule(); } catch {}
   myModule = newModule;
   setModule(newModule, { skipBackgroundEval: true });
+  resetLiveTempo();
   initializeModule(false);
   invalidateModuleEndTimeCache();
   try { if (modals && modals.invalidateDependencyGraphCache) modals.invalidateDependencyGraphCache(); } catch {}
@@ -5632,7 +5750,7 @@ async function loadScoreObjectInternal(
   if (!sandbox && !skipSnapshot) {
     try { captureSnapshot(label); } catch {}
   }
-  try { eventBus.emit('score:mutated', { reason: label }); } catch {}
+  try { eventBus.emit('score:mutated', { reason: 'module:loaded' }); } catch {}
   notify(sandbox ? `Previewing "${sandbox.title}" (read-only sandbox)` : `Loaded: ${label}`, 'success');
 }
 
@@ -5741,9 +5859,38 @@ registerPlayerBridge({
         const snap = moduleSnapshot(myModule);
         return snap.snapshotStr ?? JSON.stringify(snap.snapshot);
       })();
+      const parsedSource: unknown = JSON.parse(sourceText);
+      const cleanModule = await Module.loadFromJSON(parsedSource as Parameters<typeof Module.loadFromJSON>[0]);
+      if (sandboxState !== prev) return;
+      if (isRecord(parsedSource)) {
+        const ext = cleanModule as unknown as { mix?: unknown; meta?: unknown; anchors?: unknown };
+        if (parsedSource.mix !== undefined) {
+          const cleanMix = sanitizeMixState(parsedSource.mix);
+          if (cleanMix) ext.mix = cleanMix;
+        }
+        if (parsedSource.meta !== undefined) ext.meta = parsedSource.meta;
+        if (parsedSource.anchors !== undefined) ext.anchors = parsedSource.anchors;
+      }
       sandboxState = null;
       sandboxSourceJson = null;
       try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
+      try { clearSelection(); } catch {}
+      try { cleanupCurrentModule(); } catch {}
+      myModule = cleanModule;
+      setModule(cleanModule, { skipBackgroundEval: true });
+      resetLiveTempo();
+      initializeModule(false);
+      invalidateModuleEndTimeCache();
+      try { if (modals && modals.invalidateDependencyGraphCache) modals.invalidateDependencyGraphCache(); } catch {}
+      evaluatedNotes = myModule.evaluateModule();
+      setEvaluatedNotes(evaluatedNotes);
+      try {
+        if (glWorkspace) {
+          glWorkspace.sync({ evaluatedNotes, module: myModule, xScaleFactor, yScaleFactor, selectedNoteId: null });
+        }
+      } catch {}
+      updateVisualNotes(evaluatedNotes);
+      createMeasureBars();
       saveModuleTextNow(sourceText, 'sandbox-copy');
       captureSnapshot(`Copy ${prev.title}`);
       notify(`Copied "${prev.title}" into your workspace`, 'success');
@@ -5764,13 +5911,6 @@ registerPlayerBridge({
     return glWorkspace.pickAt(clientX, clientY, 10) ?? null;
   },
   worldToScreen: worldToScreenCoords,
-  setVoiceFilter: (hidden, muted, solo) => {
-    voiceHidden = new Set(hidden);
-    voiceMuted = new Set(muted);
-    voiceSolo = new Set(solo);
-    (globalThis as Record<string, unknown>).__rmtVoiceFilter = { hidden: voiceHidden, muted: voiceMuted, solo: voiceSolo };
-  },
-  getVoiceFilter: () => ({ hidden: new Set(voiceHidden), muted: new Set(voiceMuted), solo: new Set(voiceSolo) }),
   getCurrentMode: () => normalizeDropMode(menuBar?.getModuleDropMode?.(), 'after'),
   setAnchorPickRequest: (req) => {
     anchorPickReq = req;

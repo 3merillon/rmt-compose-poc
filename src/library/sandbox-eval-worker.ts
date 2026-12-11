@@ -6,7 +6,7 @@
  */
 import { Module } from '../module.ts';
 import { isMeasureNote } from '../note.ts';
-import type { InputScore } from '../model-types.ts';
+import { isInputScore, type InputScore } from '../model-types.ts';
 import * as X from '../value/exact.ts';
 
 export type SandboxEvalRequest =
@@ -32,8 +32,16 @@ export type SandboxEvalResponse =
     }
   | { ok: false; error: string };
 
+const MAX_STATS_WARNINGS = 20;
+
 self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
-  const { mode, score } = ev.data;
+  const payload = ev.data;
+  if (!payload || (payload.mode !== 'stats' && payload.mode !== 'audition') || !isInputScore(payload.score)) {
+    const res: SandboxEvalResponse = { ok: false, error: 'Invalid score payload.' };
+    self.postMessage(res);
+    return;
+  }
+  const { mode, score } = payload;
   const evalErrors: string[] = [];
   const prevErr = console.error;
   const prevInfo = console.info;
@@ -75,6 +83,7 @@ self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
     const events: Array<{ t: number; delta: number }> = [];
     const errors: string[] = [];
     const warnings: string[] = [];
+    let suppressedWarnings = 0;
     let soundingCount = 0;
     let maxEnd = 0;
     let minHz: number | null = null;
@@ -94,14 +103,26 @@ self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
         continue;
       }
       if (f <= 0 || d <= 0) {
-        warnings.push(`Note [${id}] has non-positive pitch or duration and will be silent.`);
+        if (warnings.length < MAX_STATS_WARNINGS) {
+          warnings.push(`Note [${id}] has non-positive pitch or duration and will be silent.`);
+        } else {
+          suppressedWarnings++;
+        }
         continue;
       }
       soundingCount++;
       if (minHz === null || f < minHz) minHz = f;
       if (maxHz === null || f > maxHz) maxHz = f;
-      maxEnd = Math.max(maxEnd, s + d);
-      events.push({ t: s, delta: 1 }, { t: s + d, delta: -1 });
+      const end = s + d;
+      if (Number.isFinite(end)) {
+        maxEnd = Math.max(maxEnd, end);
+        events.push({ t: s, delta: 1 }, { t: end, delta: -1 });
+      } else {
+        events.push({ t: s, delta: 1 });
+      }
+    }
+    if (suppressedWarnings > 0) {
+      warnings.push(`…and ${suppressedWarnings} more warnings.`);
     }
     const res: SandboxEvalResponse = { ok: true, mode: 'stats', errors, warnings, events, soundingCount, maxEnd, minHz, maxHz };
     self.postMessage(res);

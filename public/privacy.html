@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="index, follow">
-  <meta name="description" content="Privacy Policy for RMT Compose (rmt.world) and the optional Community Library Hub (hub.rmt.world).">
+  <meta name="description" content="Privacy Policy for RMT Compose (rmt.world), a local-only open-source browser DAW for Relative Music Theory.">
   <link rel="canonical" href="https://rmt.world/privacy.html">
   <title>Privacy Policy — RMT Compose (Relative Music Theory)</title>
   <style>
@@ -26,49 +26,39 @@
   <main>
     <header>
       <h1>Privacy Policy</h1>
-      <p class="meta">RMT Compose (<a href="https://rmt.world/">rmt.world</a>) · Last updated: December 10, 2026 · Maintainer: Cyril Monkewitz</p>
+      <p class="meta">RMT Compose (<a href="https://rmt.world/">rmt.world</a>) · Last updated: December 11, 2026 · Maintainer: Cyril Monkewitz</p>
     </header>
 
     <section>
-      <p>RMT Compose is a free, open-source music composition studio that runs locally in your web browser. You do not need an account to compose, play audio, import or export files, or save modules locally.</p>
+      <p>RMT Compose is a free, open-source music composition studio that runs 100% locally in your web browser. No user accounts are required, no cookies are set by RMT Compose, and there is no analytics tracking or advertising. Your scores, MIDI, Scala, SFZ, SF2, and WAV files never leave your device.</p>
     </section>
 
     <section>
-      <h2>1. Data that stays on your device</h2>
+      <h2>1. Local device storage</h2>
+      <p>To save your work and support offline use, RMT Compose stores data solely in your browser on your device:</p>
       <ul>
-        <li>Your scores, undo history, autosave snapshots, settings, pinned tiles, and items saved to <strong>My Library</strong> stay inside your browser's local storage (<code>IndexedDB</code>, <code>localStorage</code>, and <code>sessionStorage</code>).</li>
-        <li>Audio synthesis, offline WAV/stem export, MIDI/Scala import, and local SFZ/SF2 sample loading execute completely on your device; those files are never uploaded to a server.</li>
-        <li>Opening the app makes no requests to the Community Library Hub until you explicitly open the <strong>Community</strong> tab, open <strong>Publish to Community…</strong>, or confirm a shared <code>?m=</code> link.</li>
+        <li><code>IndexedDB</code> — stores autosave snapshots and items you save to <strong>My Library</strong>.</li>
+        <li><code>localStorage</code> — stores application settings, UI layout state, and pinned quick-strip tiles.</li>
+        <li><code>sessionStorage</code> — stores temporary session recovery state for the open tab.</li>
+        <li><strong>Cache Storage</strong> — stores the offline service-worker application shell and hashed static assets.</li>
+        <li><strong>In-memory undo history</strong> — stays strictly in memory for the active session and is cleared when you close the tab.</li>
+      </ul>
+      <p>All audio synthesis, offline WAV/stem rendering, MIDI/Scala import, export conversion, and local SFZ/SF2 sample loading run directly inside your browser. You can clear all saved site data at any time through your browser settings.</p>
+    </section>
+
+    <section>
+      <h2>2. Infrastructure &amp; third-party requests</h2>
+      <ul>
+        <li><strong>Vercel:</strong> Provides static web hosting for <code>rmt.world</code> and documentation at <code>docs.rmt.world</code>, processing standard HTTP access metadata (such as IP address, user agent, and requested static asset path) to deliver files reliably.</li>
+        <li><strong>Google Fonts:</strong> The application stylesheet (<code>styles.css</code>) loads the <code>Roboto Mono</code> typeface from Google Fonts to render interface typography.</li>
+        <li><strong>Cloudflare:</strong> Provides DNS resolution for <code>rmt.world</code>.</li>
+        <li><strong>Optional external links:</strong> If you choose to click links to external pages—such as the <a href="https://github.com/3merillon/rmt-compose-poc" rel="noopener noreferrer">GitHub repository</a>, the <a href="/license.html">MIT License</a>, or the <strong>Donate</strong> link powered by Stripe—those services operate under their own privacy policies. No requests are sent to Stripe unless you click <strong>Donate</strong>.</li>
       </ul>
     </section>
 
     <section>
-      <h2>2. Optional Community Library Hub (<code>hub.rmt.world</code>)</h2>
-      <p>If you choose to sign in to publish, star, or report modules:</p>
-      <ul>
-        <li><strong>Google or GitHub sign-in:</strong> Authentication uses OAuth with minimal profile scope (<code>openid profile</code> for Google; <code>read:user</code> for GitHub). RMT Compose stores only your provider name (<code>google</code> or <code>github</code>), provider account identifier, generated public handle, and public display name. RMT Compose does <strong>not</strong> request or store your email address, password, contacts, files, or OAuth access token.</li>
-        <li><strong>Essential cookies:</strong> Only two strictly necessary first-party cookies (<code>HttpOnly; Secure; SameSite=Lax</code>) are used for authentication — <code>__Host-rmt_hub_oauth_state</code> (expires in 10 minutes to prevent login CSRF) and <code>rmt_hub_session</code> (expires in 14 days; only its SHA-256 hash is stored server-side). There are no advertising or cross-site tracking cookies.</li>
-        <li><strong>Published submissions &amp; moderation:</strong> When you publish a module, its canonicalized symbolic score JSON (math expressions only — no scripts or audio files), title, description, tags, chosen open license, stars, and any abuse/DMCA reports or moderation log entries are stored on Cloudflare D1 (and optionally Cloudflare R2).</li>
-        <li><strong>Abuse protection:</strong> Temporary rate-limit counters (keyed by IP address for sign-in starts and by account ID for uploads, stars, and reports) are stored to prevent abuse and pruned after expiration. Publishing is protected by Cloudflare Turnstile (<code>challenges.cloudflare.com</code>).</li>
-      </ul>
-    </section>
-
-    <section>
-      <h2>3. Infrastructure &amp; third-party services</h2>
-      <ul>
-        <li><strong>Vercel:</strong> Hosts the static web application (<code>rmt.world</code>) and documentation (<code>docs.rmt.world</code>), processing standard HTTP access metadata.</li>
-        <li><strong>Cloudflare:</strong> Provides DNS for <code>rmt.world</code>, hosts the Community Library Hub API (<code>hub.rmt.world</code>) via Workers and D1, and supplies Turnstile verification during module upload. Worker invocation logging is disabled, structured event logs record only opaque internal account IDs and action metadata (no OAuth tokens or secrets), and 20% trace sampling runs with query-string redaction enabled.</li>
-        <li><strong>Google Fonts:</strong> The web app stylesheet fetches font files from Google Fonts to render interface typography.</li>
-      </ul>
-    </section>
-
-    <section>
-      <h2>4. Data retention, sharing &amp; deletion</h2>
-      <ul>
-        <li>Personal data is never sold, rented, or used for advertising.</li>
-        <li>Signing out deletes your active server-side session immediately; expired sessions and OAuth state entries are cleaned up automatically.</li>
-        <li>Public modules you publish under CC0 or Creative Commons licenses remain publicly accessible unless unlisted or removed. To request deletion of your account record or removal of a module (including copyright/DMCA notices), use the in-app <strong>Report</strong> action or open a request on the <a href="https://github.com/3merillon/rmt-compose-poc/issues">GitHub issue tracker</a>.</li>
-      </ul>
+      <h2>3. Contact</h2>
+      <p>RMT Compose is maintained by Cyril Monkewitz. If you have privacy questions, please open an issue on the <a href="https://github.com/3merillon/rmt-compose-poc/issues" rel="noopener noreferrer">GitHub repository issue tracker</a>.</p>
     </section>
 
     <footer>

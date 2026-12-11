@@ -362,10 +362,10 @@ console.log('\ntoNumber: the same double as counting digits');
     const s = frac.s != null && frac.s < 0n ? -1 : 1;
     const nDigits = bigDigits(n), dDigits = bigDigits(d);
     if (nDigits > 300 || dDigits > 300) {
-      const shift = BigInt(Math.min(nDigits, dDigits) - 15 > 0 ? Math.min(nDigits, dDigits) - 15 : 0);
+      const shift = BigInt(Math.min(nDigits, dDigits) - 18 > 0 ? Math.min(nDigits, dDigits) - 18 : 0);
       const p = 10n ** shift;
       const nv = Number(n / p), dv = Number(d / p);
-      if (dv === 0) return s * (nv === 0 ? fallback : Infinity);
+      if (dv === 0) return nv === 0 ? fallback : s * Infinity;
       return s * (nv / dv);
     }
     return s * (Number(n) / Number(d));

@@ -8,6 +8,47 @@
  * studio sample packs served from Cloudflare R2 when `VITE_SAMPLES_CDN_URL` is set.
  */
 import { applyVoiceEnvelope, envelopeLength, makeVoice, type Envelope, type Instrument, type NoteShape, type Voice } from '../instruments/instrument-manager.ts';
+import { finiteClamp, isForbiddenObjectKey, isSafeRelativeAssetPath } from './mix-sanitize.ts';
+
+export { isSafeRelativeAssetPath };
+
+const MAX_SFZ_BYTES = 2 * 1024 * 1024;
+const MAX_SFZ_REGIONS = 256;
+const MAX_SF2_SHDR = 4096;
+const MAX_SF2_TOTAL_FRAMES = 32_000_000;
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const MAX_ASSET_BYTES = 16 * 1024 * 1024;
+
+function emptyOps(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
+
+function isHorizWs(c: number): boolean {
+  return c === 32 || c === 9 || c === 11 || c === 12;
+}
+
+function isNewline(c: number): boolean {
+  return c === 10 || c === 13;
+}
+
+function isHeaderStart(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isIdentChar(c: number): boolean {
+  return isHeaderStart(c) || (c >= 48 && c <= 57);
+}
+
+/** Match `<[a-z_][a-z0-9_]*>` anchored at `start`; returns index past `>`, or -1. */
+function matchSfzHeaderEnd(text: string, start: number): number {
+  const n = text.length;
+  if (start + 2 >= n || text.charCodeAt(start) !== 60 || !isHeaderStart(text.charCodeAt(start + 1))) {
+    return -1;
+  }
+  let j = start + 2;
+  while (j < n && isIdentChar(text.charCodeAt(j))) j++;
+  return j < n && text.charCodeAt(j) === 62 ? j + 1 : -1;
+}
 
 export interface SfzRegion {
   sample: string;
@@ -59,72 +100,142 @@ export function parseSfzNote(raw: string, fallback = 60): number {
 }
 
 export function parseSfzText(text: string): SfzRegion[] {
-  const stripped = text.replace(/\/\/[^\r\n]*/g, ' ');
-  const tokens = stripped.match(/<(?:control|global|master|group|region)>|[a-z0-9_]+=[^\r\n<]+/gi) ?? [];
+  if (text.length > MAX_SFZ_BYTES) {
+    throw new Error('SFZ file exceeds the 2 MiB size limit.');
+  }
   let section = '';
   let defaultPath = '';
-  let globalOps: Record<string, string> = {};
-  let masterOps: Record<string, string> = {};
-  let groupOps: Record<string, string> = {};
+  let globalOps: Record<string, string> = emptyOps();
+  let masterOps: Record<string, string> = emptyOps();
+  let groupOps: Record<string, string> = emptyOps();
   let curRegion: Record<string, string> | null = null;
   const regions: SfzRegion[] = [];
 
   const flush = () => {
     if (!curRegion) return;
-    const merged = { ...globalOps, ...masterOps, ...groupOps, ...curRegion };
+    const merged = Object.assign(emptyOps(), globalOps, masterOps, groupOps, curRegion);
     curRegion = null;
+    if (regions.length >= MAX_SFZ_REGIONS) return;
     if (!merged.sample) return;
-    const key = merged.key != null ? parseSfzNote(merged.key, 60) : null;
     const rawSample = (defaultPath + merged.sample.trim()).replace(/\\/g, '/').replace(/^\.\//, '');
-    // Reject path traversal sequences in local SFZ scripts.
-    if (rawSample.includes('..') || rawSample.startsWith('/')) return;
+    if (!isSafeRelativeAssetPath(rawSample)) return;
+    const key = merged.key != null ? parseSfzNote(merged.key, 60) : null;
+    const lokey = Math.round(finiteClamp(merged.lokey != null ? parseSfzNote(merged.lokey, key ?? 0) : (key ?? 0), 0, 127, key ?? 0));
+    const rawHikey = Math.round(finiteClamp(merged.hikey != null ? parseSfzNote(merged.hikey, key ?? 127) : (key ?? 127), 0, 127, key ?? 127));
+    const pitchKeycenter = Math.round(finiteClamp(merged.pitch_keycenter != null ? parseSfzNote(merged.pitch_keycenter, key ?? 60) : (key ?? 60), 0, 127, key ?? 60));
+    const lovel = Math.round(finiteClamp(merged.lovel, 0, 127, 0));
+    const rawHivel = Math.round(finiteClamp(merged.hivel, 0, 127, 127));
     const lm = merged.loop_mode;
     regions.push({
       sample: rawSample,
-      lokey: merged.lokey != null ? parseSfzNote(merged.lokey, key ?? 0) : (key ?? 0),
-      hikey: merged.hikey != null ? parseSfzNote(merged.hikey, key ?? 127) : (key ?? 127),
-      pitchKeycenter: merged.pitch_keycenter != null ? parseSfzNote(merged.pitch_keycenter, key ?? 60) : (key ?? 60),
-      lovel: merged.lovel != null ? Number(merged.lovel) : 0,
-      hivel: merged.hivel != null ? Number(merged.hivel) : 127,
-      seqLength: Math.max(1, Number(merged.seq_length) || 1),
-      seqPosition: Math.max(1, Number(merged.seq_position) || 1),
-      tuneCents: Number(merged.tune) || 0,
-      volumeDb: Number(merged.volume) || 0,
+      lokey,
+      hikey: Math.max(lokey, rawHikey),
+      pitchKeycenter,
+      lovel,
+      hivel: Math.max(lovel, rawHivel),
+      seqLength: Math.round(finiteClamp(merged.seq_length, 1, 64, 1)),
+      seqPosition: Math.round(finiteClamp(merged.seq_position, 1, 64, 1)),
+      tuneCents: finiteClamp(merged.tune, -2400, 2400, 0),
+      volumeDb: finiteClamp(merged.volume, -96, 24, 0),
       loopMode: lm === 'loop_continuous' || lm === 'one_shot' ? lm : 'no_loop',
-      loopStart: Math.max(0, Number(merged.loop_start) || 0),
-      loopEnd: Math.max(0, Number(merged.loop_end) || 0),
-      attack: Math.max(0.002, Number(merged.ampeg_attack) || 0.004),
-      release: Math.max(0.015, Number(merged.ampeg_release) || 0.2),
+      loopStart: Math.floor(finiteClamp(merged.loop_start, 0, Number.MAX_SAFE_INTEGER, 0)),
+      loopEnd: Math.floor(finiteClamp(merged.loop_end, 0, Number.MAX_SAFE_INTEGER, 0)),
+      attack: finiteClamp(merged.ampeg_attack, 0.002, 10, 0.004),
+      release: finiteClamp(merged.ampeg_release, 0.015, 20, 0.2),
       trigger: merged.trigger === 'release' ? 'release' : 'attack',
     });
   };
 
-  for (const tok of tokens) {
-    if (tok.startsWith('<')) {
-      flush();
-      section = tok.toLowerCase();
-      if (section === '<global>') { globalOps = {}; masterOps = {}; groupOps = {}; }
-      else if (section === '<master>') { masterOps = {}; groupOps = {}; }
-      else if (section === '<group>') { groupOps = {}; }
-      else if (section === '<region>') { curRegion = {}; }
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (isHorizWs(c) || isNewline(c)) {
+      i++;
       continue;
     }
-    const eq = tok.indexOf('=');
-    if (eq <= 0) continue;
-    // Split chained opcodes on the same line while preserving spaces inside `sample=` / `default_path=` filenames.
-    const pairs = tok.trim().split(/\s+(?=[a-z0-9_]+=)/i);
-    for (const pair of pairs) {
-      const i = pair.indexOf('=');
-      if (i <= 0) continue;
-      const k = pair.slice(0, i).toLowerCase();
-      const v = pair.slice(i + 1).trim();
-      if (k === 'default_path') {
-        defaultPath = v;
-      } else if (section === '<global>') globalOps[k] = v;
-      else if (section === '<master>') masterOps[k] = v;
-      else if (section === '<group>') groupOps[k] = v;
-      else if (section === '<region>' && curRegion) curRegion[k] = v;
+    if (c === 47 && i + 1 < n && text.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < n && !isNewline(text.charCodeAt(i))) i++;
+      continue;
     }
+    if (c === 60) {
+      const hEnd = matchSfzHeaderEnd(text, i);
+      if (hEnd !== -1) {
+        flush();
+        if (regions.length >= MAX_SFZ_REGIONS) return regions;
+        const tag = text.slice(i, hEnd).toLowerCase();
+        if (tag === '<control>') { section = '<control>'; }
+        else if (tag === '<global>') { section = '<global>'; globalOps = emptyOps(); masterOps = emptyOps(); groupOps = emptyOps(); }
+        else if (tag === '<master>') { section = '<master>'; masterOps = emptyOps(); groupOps = emptyOps(); }
+        else if (tag === '<group>') { section = '<group>'; groupOps = emptyOps(); }
+        else if (tag === '<region>') { section = '<region>'; curRegion = emptyOps(); }
+        else { section = 'other'; }
+        i = hEnd;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    let kEnd = i;
+    while (kEnd < n && isIdentChar(text.charCodeAt(kEnd))) kEnd++;
+    if (kEnd > i && kEnd < n && text.charCodeAt(kEnd) === 61) {
+      const k = text.slice(i, kEnd).toLowerCase();
+      const vStart = kEnd + 1;
+      let vEnd = vStart;
+      let nextI = vStart;
+      while (vEnd < n) {
+        const vc = text.charCodeAt(vEnd);
+        if (isNewline(vc)) {
+          nextI = vEnd;
+          break;
+        }
+        if (vc === 47 && vEnd + 1 < n && text.charCodeAt(vEnd + 1) === 47) {
+          nextI = vEnd;
+          break;
+        }
+        if (vc === 60 && matchSfzHeaderEnd(text, vEnd) !== -1) {
+          nextI = vEnd;
+          break;
+        }
+        if (isHorizWs(vc)) {
+          let p = vEnd + 1;
+          while (p < n && isHorizWs(text.charCodeAt(p))) p++;
+          if (
+            p >= n
+            || isNewline(text.charCodeAt(p))
+            || (text.charCodeAt(p) === 47 && p + 1 < n && text.charCodeAt(p + 1) === 47)
+            || (text.charCodeAt(p) === 60 && matchSfzHeaderEnd(text, p) !== -1)
+          ) {
+            nextI = p;
+            break;
+          }
+          let q = p;
+          while (q < n && isIdentChar(text.charCodeAt(q))) q++;
+          if (q > p && q < n && text.charCodeAt(q) === 61) {
+            nextI = p;
+            break;
+          }
+          vEnd = q > p ? q : p + 1;
+          nextI = vEnd;
+          continue;
+        }
+        vEnd++;
+        nextI = vEnd;
+      }
+      const v = text.slice(vStart, vEnd).trim();
+      if (!isForbiddenObjectKey(k) && section !== 'other') {
+        if (k === 'default_path') defaultPath = v;
+        else if (section === '<global>') globalOps[k] = v;
+        else if (section === '<master>') masterOps[k] = v;
+        else if (section === '<group>') groupOps[k] = v;
+        else if (section === '<region>' && curRegion) curRegion[k] = v;
+      }
+      i = nextI;
+      continue;
+    }
+    i++;
   }
   flush();
   return regions;
@@ -184,17 +295,26 @@ export class LoadedZoneInstrument implements Instrument {
   }
 
   createOscillator(frequency: number): Voice {
+    if (this.zonesList.length === 0 || !Number.isFinite(frequency) || frequency <= 0) {
+      const silentSrc = this.ctx.createBufferSource();
+      silentSrc.buffer = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
+      const silentGain = this.ctx.createGain();
+      silentGain.gain.value = 0;
+      silentSrc.connect(silentGain);
+      return makeVoice([silentSrc], silentGain, Number.isFinite(frequency) && frequency > 0 ? frequency : 0);
+    }
     const zone = this.pickZone(frequency);
     const src = this.ctx.createBufferSource();
     src.buffer = zone.buffer;
-    src.playbackRate.value = Math.max(0.125, Math.min(8, frequency / zone.rootHz));
+    const rate = zone.rootHz > 0 && Number.isFinite(zone.rootHz) ? frequency / zone.rootHz : 1;
+    src.playbackRate.value = Math.max(0.125, Math.min(8, Number.isFinite(rate) ? rate : 1));
     if (zone.loop && zone.loopEndSec > zone.loopStartSec + 0.02) {
       src.loop = true;
       src.loopStart = zone.loopStartSec;
       src.loopEnd = zone.loopEndSec;
     }
     const trim = this.ctx.createGain();
-    trim.gain.value = zone.gain;
+    trim.gain.value = finiteClamp(zone.gain, 0, 16, 1);
     src.connect(trim);
     return makeVoice([src], trim, frequency);
   }
@@ -225,25 +345,31 @@ export function parseSf2Zones(ctx: BaseAudioContext, arrayBuffer: ArrayBuffer, m
     const id = readTag(bytes, pos);
     const size = view.getUint32(pos + 4, true);
     if (id === 'LIST' && pos + 12 <= bytes.byteLength) {
+      const form = readTag(bytes, pos + 8);
       let sub = pos + 12;
       const listEnd = Math.min(bytes.byteLength, pos + 8 + size);
       while (sub + 8 <= listEnd) {
         const sid = readTag(bytes, sub);
         const ssize = view.getUint32(sub + 4, true);
-        if (sid === 'smpl') { smplOff = sub + 8; smplLen = ssize; }
-        else if (sid === 'shdr') { shdrOff = sub + 8; shdrLen = ssize; }
+        const avail = Math.max(0, Math.min(listEnd, bytes.byteLength) - (sub + 8));
+        const clampedLen = Math.min(ssize, avail);
+        if (form === 'sdta' && sid === 'smpl' && !smplOff) { smplOff = sub + 8; smplLen = clampedLen; }
+        else if (form === 'pdta' && sid === 'shdr' && !shdrOff) { shdrOff = sub + 8; shdrLen = clampedLen; }
         sub += 8 + ssize + (ssize & 1);
       }
     }
     pos += 8 + size + (size & 1);
   }
-  if (!smplOff || !shdrOff || smplLen < 4) {
+  if (!smplOff || !shdrOff || smplLen < 4 || shdrLen < 46) {
     throw new Error('SF2 file is missing smpl/shdr chunks.');
   }
-  const count = Math.max(0, Math.floor(shdrLen / 46) - 1);
+  const safeMaxZones = Math.round(finiteClamp(maxZones, 1, 256, 48));
+  const count = Math.min(MAX_SF2_SHDR, Math.max(0, Math.floor(shdrLen / 46) - 1));
   const raw: Array<{ start: number; end: number; lStart: number; lEnd: number; rate: number; key: number; corr: number }> = [];
+  let cumulativeFrames = 0;
   for (let i = 0; i < count; i++) {
     const o = shdrOff + i * 46;
+    if (o + 46 > shdrOff + shdrLen || o + 46 > bytes.byteLength) break;
     const start = view.getUint32(o + 20, true);
     const end = view.getUint32(o + 24, true);
     const lStart = view.getUint32(o + 28, true);
@@ -252,11 +378,16 @@ export function parseSf2Zones(ctx: BaseAudioContext, arrayBuffer: ArrayBuffer, m
     const key = view.getUint8(o + 40);
     const corr = view.getInt8(o + 41);
     const linkType = view.getUint16(o + 44, true);
-    if (linkType === 4) continue; // skip paired right duplicate for lean zone mapping
+    if ((linkType & 0x8000) !== 0) continue; // skip ROM sample pointers
+    if ((linkType & 0x7FFF) === 2) continue; // skip right stereo duplicate channel (SF2 spec rightSample = 2)
     if (end <= start + 64 || rate < 8000 || rate > 192000) continue;
-    if (smplOff + end * 2 > bytes.byteLength) continue;
+    if (end * 2 > smplLen || smplOff + end * 2 > bytes.byteLength) continue;
+    const frameLen = end - start;
+    if (cumulativeFrames >= MAX_SF2_TOTAL_FRAMES) break;
+    if (cumulativeFrames + frameLen > MAX_SF2_TOTAL_FRAMES) continue;
+    cumulativeFrames += frameLen;
     raw.push({ start, end, lStart, lEnd, rate, key: key <= 127 ? key : 60, corr });
-    if (raw.length >= maxZones) break;
+    if (raw.length >= safeMaxZones) break;
   }
   if (raw.length === 0) throw new Error('No playable PCM sample records found inside SF2.');
   raw.sort((a, b) => a.key - b.key);
@@ -267,8 +398,12 @@ export function parseSf2Zones(ctx: BaseAudioContext, arrayBuffer: ArrayBuffer, m
     for (let s = 0; s < len; s++) {
       ch[s] = view.getInt16(smplOff + (r.start + s) * 2, true) / 32768;
     }
-    const loKey = i === 0 ? 0 : Math.floor((raw[i - 1].key + r.key) / 2) + 1;
-    const hiKey = i === raw.length - 1 ? 127 : Math.floor((r.key + raw[i + 1].key) / 2);
+    let prevIdx = i - 1;
+    while (prevIdx >= 0 && raw[prevIdx].key === r.key) prevIdx--;
+    let nextIdx = i + 1;
+    while (nextIdx < raw.length && raw[nextIdx].key === r.key) nextIdx++;
+    const loKey = prevIdx < 0 ? 0 : Math.floor((raw[prevIdx].key + r.key) / 2) + 1;
+    const hiKey = Math.max(loKey, nextIdx >= raw.length ? 127 : Math.floor((r.key + raw[nextIdx].key) / 2));
     const loopLen = r.lEnd - r.lStart;
     return {
       buffer: buf,
@@ -294,6 +429,7 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
   const list = [...files];
   const sfz = list.find((f) => /\.sfz$/i.test(f.name));
   if (!sfz) throw new Error('Select a folder containing an .sfz file and its audio samples.');
+  if (sfz.size > MAX_SFZ_BYTES) throw new Error('SFZ file exceeds the 2 MiB size limit.');
   const regions = parseSfzText(await sfz.text()).filter((r) => r.trigger === 'attack');
   if (regions.length === 0) throw new Error('No playable <region> entries found in SFZ file.');
 
@@ -312,24 +448,31 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
     if (!match) continue;
     let buf = decodedCache.get(match);
     if (!buf) {
-      buf = await ctx.decodeAudioData(await match.arrayBuffer());
+      try {
+        buf = await ctx.decodeAudioData(await match.arrayBuffer());
+      } catch (err) {
+        console.warn(`[sfz-loader] Skipping undecodable sample "${match.name}":`, err);
+        continue;
+      }
       decodedCache.set(match, buf);
     }
+    const loopStart = finiteClamp(r.loopStart, 0, buf.length, 0);
+    const loopEnd = finiteClamp(r.loopEnd, 0, buf.length, 0);
     zones.push({
       buffer: buf,
-      rootHz: midiToHz(r.pitchKeycenter + r.tuneCents / 100),
-      loKey: r.lokey,
-      hiKey: r.hikey,
-      loVel: r.lovel,
-      hiVel: r.hivel,
-      seqLen: r.seqLength,
-      seqPos: r.seqPosition,
-      gain: Math.pow(10, r.volumeDb / 20),
-      loop: r.loopMode === 'loop_continuous' && r.loopEnd > r.loopStart,
-      loopStartSec: r.loopStart / buf.sampleRate,
-      loopEndSec: r.loopEnd / buf.sampleRate,
-      attack: r.attack,
-      release: r.release,
+      rootHz: midiToHz(r.pitchKeycenter + finiteClamp(r.tuneCents, -2400, 2400, 0) / 100),
+      loKey: Math.round(finiteClamp(r.lokey, 0, 127, 0)),
+      hiKey: Math.round(finiteClamp(r.hikey, 0, 127, 127)),
+      loVel: Math.round(finiteClamp(r.lovel, 0, 127, 0)),
+      hiVel: Math.round(finiteClamp(r.hivel, 0, 127, 127)),
+      seqLen: Math.round(finiteClamp(r.seqLength, 1, 64, 1)),
+      seqPos: Math.round(finiteClamp(r.seqPosition, 1, 64, 1)),
+      gain: Math.pow(10, finiteClamp(r.volumeDb, -96, 24, 0) / 20),
+      loop: r.loopMode === 'loop_continuous' && loopEnd > loopStart,
+      loopStartSec: loopStart / buf.sampleRate,
+      loopEndSec: loopEnd / buf.sampleRate,
+      attack: finiteClamp(r.attack, 0.002, 10, 0.004),
+      release: finiteClamp(r.release, 0.015, 20, 0.2),
     });
   }
   if (zones.length === 0) throw new Error('Could not match any sample audio files referenced by the .sfz script.');
@@ -374,29 +517,39 @@ export interface RemotePackProgress {
   total: number;
 }
 
+function normalizeCdnBaseUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const isLoopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
 export function getSamplesCdnBaseUrl(): string | null {
   try {
-    const override = localStorage.getItem(SAMPLES_CDN_STORAGE);
-    if (override && /^https?:\/\//i.test(override.trim())) return override.trim().replace(/\/+$/, '');
+    const override = normalizeCdnBaseUrl(localStorage.getItem(SAMPLES_CDN_STORAGE));
+    if (override) return override;
   } catch {}
   const envUrl = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_SAMPLES_CDN_URL;
-  if (envUrl && /^https?:\/\//i.test(envUrl.trim())) return envUrl.trim().replace(/\/+$/, '');
-  return null;
+  return normalizeCdnBaseUrl(envUrl);
 }
 
 export function setSamplesCdnBaseUrl(url: string | null): void {
   try {
-    if (!url || !url.trim()) localStorage.removeItem(SAMPLES_CDN_STORAGE);
-    else if (/^https?:\/\//i.test(url.trim())) localStorage.setItem(SAMPLES_CDN_STORAGE, url.trim().replace(/\/+$/, ''));
+    if (!url || !url.trim()) {
+      localStorage.removeItem(SAMPLES_CDN_STORAGE);
+      return;
+    }
+    const safe = normalizeCdnBaseUrl(url);
+    if (safe) localStorage.setItem(SAMPLES_CDN_STORAGE, safe);
   } catch {}
-}
-
-export function isSafeRelativeAssetPath(relPath: string): boolean {
-  if (!relPath || relPath.length > 260) return false;
-  if (relPath.startsWith('/') || relPath.startsWith('//') || relPath.includes('\\')) return false;
-  if (/[:?#\u0000-\u001F\u007F]/.test(relPath)) return false;
-  const parts = relPath.split('/');
-  return parts.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
 }
 
 function resolveSameOriginAssetUrl(baseUrl: string, relPath: string): string {
@@ -405,22 +558,64 @@ function resolveSameOriginAssetUrl(baseUrl: string, relPath: string): string {
   }
   const base = new URL(`${baseUrl.replace(/\/+$/, '')}/`);
   const resolved = new URL(relPath, base);
-  if (resolved.origin !== base.origin) {
+  if (resolved.origin !== base.origin || !resolved.pathname.startsWith(base.pathname)) {
     throw new Error(`Blocked off-origin sample asset URL for "${relPath}".`);
   }
   return resolved.toString();
 }
 
-async function fetchCachedBytes(url: string, expectedOrigin: string): Promise<Response> {
+async function readResponseBytesBounded(resp: Response, maxBytes: number): Promise<ArrayBuffer> {
+  const lenHeader = resp.headers.get('Content-Length');
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`Remote sample asset exceeds the ${Math.round(maxBytes / (1024 * 1024))} MiB size limit.`);
+    }
+  }
+  if (!resp.body) {
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Remote sample asset exceeds the ${Math.round(maxBytes / (1024 * 1024))} MiB size limit.`);
+    }
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new Error(`Remote sample asset exceeds the ${Math.round(maxBytes / (1024 * 1024))} MiB size limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out.buffer;
+}
+
+async function fetchCachedBytes(url: string, expectedOrigin: string, maxBytes: number): Promise<ArrayBuffer> {
   let cache: Cache | null = null;
   try {
     if (typeof caches !== 'undefined') cache = await caches.open(SAMPLES_CACHE_NAME);
   } catch {}
   if (cache) {
     const hit = await cache.match(url);
-    if (hit && hit.ok) return hit;
+    if (hit && hit.ok) return readResponseBytesBounded(hit, maxBytes);
   }
-  const resp = await fetch(url, { mode: 'cors' });
+  const resp = await fetch(url, { mode: 'cors', redirect: 'error' });
   if (resp.url) {
     const finalOrigin = new URL(resp.url).origin;
     if (finalOrigin !== expectedOrigin) {
@@ -432,10 +627,14 @@ async function fetchCachedBytes(url: string, expectedOrigin: string): Promise<Re
       ? `Pack resource not found (404) at ${url}. Upload it with scripts/upload-sample-pack.mjs.`
       : `Failed to fetch pack asset (${resp.status}).`);
   }
+  const buf = await readResponseBytesBounded(resp, maxBytes);
   if (cache) {
-    try { await cache.put(url, resp.clone()); } catch {}
+    try {
+      const contentType = resp.headers.get('Content-Type') ?? 'application/octet-stream';
+      await cache.put(url, new Response(buf.slice(0), { status: 200, headers: { 'Content-Type': contentType } }));
+    } catch {}
   }
-  return resp;
+  return buf;
 }
 
 /** Lazy-fetch, cache, validate, and decode a remote R2 Studio Sample Pack manifest. */
@@ -453,8 +652,8 @@ export async function loadRemoteStudioPack(
   const manifestDir = manifestUrl.slice(0, manifestUrl.lastIndexOf('/') + 1);
 
   onProgress?.({ stage: 'manifest', loaded: 0, total: 1 });
-  const mResp = await fetchCachedBytes(manifestUrl, expectedOrigin);
-  const manifest = (await mResp.json()) as Partial<RemotePackManifest>;
+  const mBytes = await fetchCachedBytes(manifestUrl, expectedOrigin, MAX_MANIFEST_BYTES);
+  const manifest = JSON.parse(new TextDecoder().decode(mBytes)) as Partial<RemotePackManifest>;
   if (!manifest || !Array.isArray(manifest.zones) || manifest.zones.length === 0) {
     throw new Error(`Manifest for "${pack.name}" contains no playable sample zones.`);
   }
@@ -476,8 +675,7 @@ export async function loadRemoteStudioPack(
   for (let i = 0; i < uniqueUrls.length; i++) {
     const assetUrl = uniqueUrls[i];
     onProgress?.({ stage: 'downloading', loaded: i, total: uniqueUrls.length });
-    const aResp = await fetchCachedBytes(assetUrl, expectedOrigin);
-    const bytes = await aResp.arrayBuffer();
+    const bytes = await fetchCachedBytes(assetUrl, expectedOrigin, MAX_ASSET_BYTES);
     onProgress?.({ stage: 'decoding', loaded: i + 1, total: uniqueUrls.length });
     decodedCache.set(assetUrl, await ctx.decodeAudioData(bytes));
   }
@@ -486,24 +684,29 @@ export async function loadRemoteStudioPack(
   for (const [z, assetUrl] of zoneUrlMap.entries()) {
     const buf = decodedCache.get(assetUrl);
     if (!buf) continue;
-    const rootMidi = Math.max(0, Math.min(127, z.rootMidi));
-    const loopStart = Math.max(0, Number(z.loopStart) || 0);
-    const loopEnd = Math.max(0, Number(z.loopEnd) || 0);
+    const rootMidi = Math.round(finiteClamp(z.rootMidi, 0, 127, 60));
+    const tuneCents = finiteClamp(z.tuneCents, -2400, 2400, 0);
+    const loKey = Math.round(finiteClamp(z.loKey, 0, 127, 0));
+    const hiKey = Math.max(loKey, Math.round(finiteClamp(z.hiKey, 0, 127, 127)));
+    const loVel = Math.round(finiteClamp(z.loVel, 0, 127, 0));
+    const hiVel = Math.max(loVel, Math.round(finiteClamp(z.hiVel, 0, 127, 127)));
+    const loopStart = finiteClamp(z.loopStart, 0, buf.length, 0);
+    const loopEnd = finiteClamp(z.loopEnd, 0, buf.length, 0);
     zones.push({
       buffer: buf,
-      rootHz: midiToHz(rootMidi + (Number(z.tuneCents) || 0) / 100),
-      loKey: Math.max(0, Math.min(127, z.loKey ?? 0)),
-      hiKey: Math.max(0, Math.min(127, z.hiKey ?? 127)),
-      loVel: Math.max(0, Math.min(127, z.loVel ?? 0)),
-      hiVel: Math.max(0, Math.min(127, z.hiVel ?? 127)),
-      seqLen: Math.max(1, Number(z.seqLen) || 1),
-      seqPos: Math.max(1, Number(z.seqPos) || 1),
-      gain: Math.pow(10, (Number(z.volumeDb) || 0) / 20),
+      rootHz: midiToHz(rootMidi + tuneCents / 100),
+      loKey,
+      hiKey,
+      loVel,
+      hiVel,
+      seqLen: Math.round(finiteClamp(z.seqLen, 1, 64, 1)),
+      seqPos: Math.round(finiteClamp(z.seqPos, 1, 64, 1)),
+      gain: Math.pow(10, finiteClamp(z.volumeDb, -96, 24, 0) / 20),
       loop: Boolean(z.loop && loopEnd > loopStart),
       loopStartSec: loopStart / buf.sampleRate,
       loopEndSec: loopEnd / buf.sampleRate,
-      attack: Math.max(0.002, Number(z.attack) || 0.004),
-      release: Math.max(0.015, Number(z.release) || 0.22),
+      attack: finiteClamp(z.attack, 0.002, 10, 0.004),
+      release: finiteClamp(z.release, 0.015, 20, 0.22),
     });
   }
   if (zones.length === 0) throw new Error(`No decodable sample zones found in "${pack.name}".`);

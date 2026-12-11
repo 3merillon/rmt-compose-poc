@@ -87,12 +87,13 @@ export function toNumber(frac: NumericInput, fallback?: number): number;
 export function toNumber(frac: NumericInput, fallback: number | null): number | null;
 export function toNumber(frac: NumericInput, fallback: number | null = 0): number | null {
   if (frac == null || typeof frac === 'string') return fallback;
-  if (typeof frac === 'number') return frac;
+  if (typeof frac === 'number') return Number.isFinite(frac) ? frac : fallback;
   if (typeof frac === 'bigint') return Number(frac);
 
   const n = frac.n;
   const d = frac.d;
   if (typeof n === 'bigint' && typeof d === 'bigint') {
+    if (d === 0n) return fallback;
     const s = frac.s != null && frac.s < 0n ? -1 : 1;
     // Both within SAFE_DIGITS digits (every value the editor meets): the plain
     // division below. Comparing magnitudes costs nothing; counting digits wrote
@@ -105,11 +106,11 @@ export function toNumber(frac: NumericInput, fallback: number | null = 0): numbe
     if (nDigits > SAFE_DIGITS || dDigits > SAFE_DIGITS) {
       // Shift both down by a common power of ten so at least one side lands
       // well inside double range; the ratio is preserved to double precision.
-      const shift = BigInt(Math.min(nDigits, dDigits) - 15 > 0 ? Math.min(nDigits, dDigits) - 15 : 0);
+      const shift = BigInt(Math.min(nDigits, dDigits) - 18 > 0 ? Math.min(nDigits, dDigits) - 18 : 0);
       const p = 10n ** shift;
       const nv = Number(n / p);
       const dv = Number(d / p);
-      if (dv === 0) return s * (nv === 0 ? Number(fallback) : Infinity);
+      if (dv === 0) return nv === 0 ? fallback : s * Infinity;
       return s * (nv / dv);
     }
     return s * (Number(n) / Number(d));

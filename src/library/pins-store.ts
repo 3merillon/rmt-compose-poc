@@ -4,7 +4,8 @@
  *   2. Recently used library item IDs
  *   3. Personal "My Library" user modules/pieces (IndexedDB with localStorage fallback)
  */
-import type { InputScore } from '../model-types.ts';
+import { isInputScore, type InputScore } from '../model-types.ts';
+import { isSafeRelativeAssetPath } from '../audio/mix-sanitize.ts';
 import type { IntervalDirection } from './interval-catalog.ts';
 import type { CommaMode, TuningProfile, VoicingStyle } from './harmony-templates.ts';
 import { INTERVAL_CATALOG, compileIntervalScore } from './interval-catalog.ts';
@@ -53,6 +54,40 @@ const LOCAL_FALLBACK_KEY = 'rmt:v3:localModulesFallback';
 const IDB_NAME = 'rmt-compose-v3-library';
 const IDB_VERSION = 1;
 const IDB_STORE = 'modules';
+const MAX_PIN_SCORE_CACHE_BYTES = 64 * 1024;
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const SAFE_RGB_COLOR_RE = /^rgba?\(\s*\d{1,3}(?:\.\d+)?%?\s*,\s*\d{1,3}(?:\.\d+)?%?\s*,\s*\d{1,3}(?:\.\d+)?%?(?:\s*,\s*(?:0|1|0?\.\d+|\d{1,3}%))?\s*\)$/i;
+const SAFE_HSL_COLOR_RE = /^hsla?\(\s*-?\d{1,3}(?:\.\d+)?(?:deg)?\s*,\s*\d{1,3}(?:\.\d+)?%\s*,\s*\d{1,3}(?:\.\d+)?%(?:\s*,\s*(?:0|1|0?\.\d+|\d{1,3}%))?\s*\)$/i;
+
+export function sanitizeAccentColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  if (!s || s.length > 64) return undefined;
+  if (SAFE_HEX_COLOR_RE.test(s) || SAFE_RGB_COLOR_RE.test(s) || SAFE_HSL_COLOR_RE.test(s)) {
+    return s;
+  }
+  return undefined;
+}
+
+function sanitizePinnedTile(tile: PinnedTile): PinnedTile {
+  const out: PinnedTile = { ...tile };
+  const accent = sanitizeAccentColor(tile.accent);
+  if (accent) out.accent = accent;
+  else delete out.accent;
+  if (tile.scoreCache !== undefined) {
+    let keep = false;
+    if (isInputScore(tile.scoreCache)) {
+      try {
+        const bytes = new TextEncoder().encode(JSON.stringify(tile.scoreCache)).byteLength;
+        keep = bytes <= MAX_PIN_SCORE_CACHE_BYTES;
+      } catch {
+        keep = false;
+      }
+    }
+    if (!keep) delete out.scoreCache;
+  }
+  return out;
+}
 
 const DEFAULT_PINS: PinnedTile[] = [
   { id: 'pin:int:3-2:up', kind: 'interval', refId: 'int:3-2', label: 'P5', badge: '3/2 ↑', accent: 'rgba(242,167,27,0.85)', params: { direction: 'up' } },
@@ -74,17 +109,27 @@ export function loadPinnedTiles(): PinnedTile[] {
     if (!raw) return DEFAULT_PINS.map((p) => ({ ...p }));
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return DEFAULT_PINS.map((p) => ({ ...p }));
-    return parsed.filter((x): x is PinnedTile => x && typeof x.id === 'string' && typeof x.refId === 'string' && typeof x.label === 'string');
+    return parsed
+      .filter((x): x is PinnedTile => Boolean(x) && typeof x === 'object' && typeof x.id === 'string' && typeof x.refId === 'string' && typeof x.label === 'string')
+      .map(sanitizePinnedTile);
   } catch {
     return DEFAULT_PINS.map((p) => ({ ...p }));
   }
 }
 
-export function savePinnedTiles(tiles: PinnedTile[]): void {
+export function savePinnedTiles(tiles: PinnedTile[]): boolean {
+  const clean = tiles.slice(0, 60).map(sanitizePinnedTile);
+  let saved = false;
   try {
-    localStorage.setItem(PINS_KEY, JSON.stringify(tiles.slice(0, 60)));
-  } catch {}
-  try { eventBus.emit('library:pinsChanged'); } catch {}
+    localStorage.setItem(PINS_KEY, JSON.stringify(clean));
+    saved = true;
+  } catch {
+    saved = false;
+  }
+  if (saved) {
+    try { eventBus.emit('library:pinsChanged'); } catch {}
+  }
+  return saved;
 }
 
 export function isPinned(id: string): boolean {
@@ -99,9 +144,8 @@ export function togglePinTile(tile: PinnedTile): boolean {
     savePinnedTiles(list);
     return false;
   }
-  list.push(tile);
-  savePinnedTiles(list);
-  return true;
+  list.push(sanitizePinnedTile(tile));
+  return savePinnedTiles(list);
 }
 
 export function movePinTile(fromIndex: number, toIndex: number): void {
@@ -144,6 +188,7 @@ export async function resolvePinnedTileScore(tile: PinnedTile): Promise<InputSco
     return prog ? compileProgressionScore(prog, tile.params).score : null;
   }
   if (tile.kind === 'shipped') {
+    if (!isSafeRelativeAssetPath(tile.refId)) return null;
     const resp = await fetch(`/modules/${tile.refId.split('/').map(encodeURIComponent).join('/')}`);
     if (!resp.ok) return null;
     return (await resp.json()) as InputScore;
@@ -152,7 +197,7 @@ export async function resolvePinnedTileScore(tile: PinnedTile): Promise<InputSco
     const item = await getLocalUserModule(tile.refId);
     return item ? item.score : null;
   }
-  if (tile.kind === 'community' && tile.scoreCache) {
+  if (tile.kind === 'community' && isInputScore(tile.scoreCache)) {
     return tile.scoreCache;
   }
   return null;
@@ -160,9 +205,12 @@ export async function resolvePinnedTileScore(tile: PinnedTile): Promise<InputSco
 
 // ---- Personal IndexedDB Library ("My Library") ----
 
+let libDbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openLibDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (typeof indexedDB === 'undefined' || !indexedDB) return Promise.resolve(null);
+  if (libDbPromise) return libDbPromise;
+  const opening = new Promise<IDBDatabase | null>((resolve) => {
     try {
       const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
@@ -171,12 +219,29 @@ function openLibDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_STORE, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          if (libDbPromise === opening) libDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onblocked = () => {
+        if (libDbPromise === opening) libDbPromise = null;
+        resolve(null);
+      };
+      req.onerror = () => {
+        if (libDbPromise === opening) libDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      if (libDbPromise === opening) libDbPromise = null;
       resolve(null);
     }
   });
+  libDbPromise = opening;
+  return opening;
 }
 
 function readFallbackLocal(): LocalUserModule[] {
@@ -198,6 +263,7 @@ export async function listLocalUserModules(): Promise<LocalUserModule[]> {
       const req = tx.objectStore(IDB_STORE).getAll();
       req.onsuccess = () => resolve(((req.result || []) as LocalUserModule[]).sort((a, b) => b.updatedAt - a.updatedAt));
       req.onerror = () => resolve(readFallbackLocal());
+      tx.onabort = () => resolve(readFallbackLocal());
     } catch {
       resolve(readFallbackLocal());
     }
@@ -213,6 +279,7 @@ export async function getLocalUserModule(id: string): Promise<LocalUserModule | 
       const req = tx.objectStore(IDB_STORE).get(id);
       req.onsuccess = () => resolve((req.result as LocalUserModule | undefined) ?? null);
       req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -245,6 +312,7 @@ export async function saveLocalUserModule(mod: Omit<LocalUserModule, 'id' | 'cre
     tx.objectStore(IDB_STORE).put(record);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
   });
   return record;
 }
@@ -261,5 +329,6 @@ export async function deleteLocalUserModule(id: string): Promise<void> {
     tx.objectStore(IDB_STORE).delete(id);
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
+    tx.onabort = () => resolve();
   });
 }

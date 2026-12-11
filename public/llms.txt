@@ -2,12 +2,14 @@
 
 > Free, open-source ratio-based music composition studio built around Relative Music Theory (RMT), created by Cyril Monkewitz.
 
-RMT Compose represents every note's frequency, onset time, and duration as exact symbolic dependencies (such as rational Just Intonation fractions `3/2`, `5/4`, `7/4` or exact equal-tempered roots `2^(k/12)`) rather than locking notes to a fixed 12-TET piano-roll grid.
+RMT Compose represents every note's frequency, onset time, and duration as exact symbolic dependencies (such as rational Just Intonation fractions `3/2`, `5/4`, `7/4` or exact equal-tempered roots `2^(k/12)`) rather than locking notes to a fixed 12-TET piano-roll grid. Everything runs 100% locally in the browser with no account required.
 
 ## Primary Links
 
 - Studio App: https://rmt.world/
 - What is Relative Music Theory (RMT)?: https://docs.rmt.world/relative-music-theory.html
+- RMT Compose v3 Studio Guide: https://docs.rmt.world/v3-guide.html
+- Release Notes: https://docs.rmt.world/release-notes.html
 - Documentation Home: https://docs.rmt.world/
 - Getting Started: https://docs.rmt.world/getting-started/
 - User Guide: https://docs.rmt.world/user-guide/
@@ -16,12 +18,13 @@ RMT Compose represents every note's frequency, onset time, and duration as exact
 - Developer Architecture: https://docs.rmt.world/developer/
 - GitHub Repository: https://github.com/3merillon/rmt-compose-poc
 - License (MIT): https://rmt.world/license.html
+- Privacy Policy: https://rmt.world/privacy.html
 
 ## Key Capabilities
 
-- Exact arbitrary-precision rational and symbolic power evaluation (`rmt-core` TypeScript + Rust/WASM engine) with cycle checks per `(note, variable)`.
+- Exact arbitrary-precision rational and symbolic power evaluation (TypeScript `BigInt`-backed engine) with cycle checks per `(note, variable)`.
 - Built-in Library Browser: 249 classified intervals (3-limit through 17+-limit, commas, Indian 22 shruti, Partch 43, maqam, Bohlen-Pierce, and equal temperaments), 60 parametric chord shapes, and 118 chord progressions rendered in 5-limit JI, 7-limit JI, Pythagorean, or 12-TET (`tonic-anchored` or `pure-chain` comma mode).
-- Forward and backward drop anchoring (insert a progression ending right before or landing directly onto a future target note).
-- Rust/WASM studio DSP AudioWorklet synthesis, local SFZ/SF2 microtonal sampler, channel mixer, and deterministic 16/24/32-bit WAV and multi-track stem ZIP export.
-- Interop bridge: MIDI/MPE-to-RMT rational interpretation plus export to MIDI, MPE, MIDI 2.0 UMP, Scala (`.scl`/`.kbm`), AnaMark (`.tun`), MTS SysEx, DAWproject, and MusicXML.
-- Zero-trust verified local IndexedDB library and optional Cloudflare Workers/D1/R2 Community Hub.
+- Forward and backward drop anchoring (insert a progression ending right before or landing directly onto a future target note) with configurable drop-anchor and overflow preferences in Settings.
+- Rust/WASM studio DSP engine (`rmt_dsp.wasm`, ~88 KB) driving 6 built-in AudioWorklet instruments, offline local SFZ/SF2 microtonal sampler, live Studio Mixer (Mute/Solo/Gain/Pan on every instrument, plus Reverb/Delay sends and Pure/Expr mode on the 6 Studio DSP instruments), and deterministic 16/24/32-bit WAV and multi-track stem ZIP export.
+- Interop bridge: MIDI, MPE, and Scala (`.scl`) import plus export to MIDI, MPE, MIDI 2.0 Clip (`.midi2`, `SMF2CLIP`), Scala (`.scl`/`.kbm`), AnaMark (`.tun`), MTS SysEx, DAWproject, MusicXML 4.0, and `.rmt.zip`.
+- Zero-trust verified local IndexedDB module library (**My Library**).

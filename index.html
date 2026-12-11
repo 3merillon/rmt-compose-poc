@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#15171c">
   <link rel="manifest" href="/manifest.webmanifest">
   <title>Relative Music Theory — RMT Compose DAW</title>
@@ -78,8 +78,8 @@
           "60 parametric chord shapes and 118 chord progressions compiled in 5-limit JI, 7-limit JI, Pythagorean, or 12-TET",
           "Forward and backward harmonic drop anchoring with exact comma drift tracking",
           "Rust/WASM DSP studio audio engine with AudioWorklet playback, SFZ/SF2 sampler, and deterministic WAV/stem ZIP export",
-          "Import and export for MIDI, MPE, MIDI 2.0 UMP, Scala (.scl/.kbm), AnaMark (.tun), MTS SysEx, DAWproject, and MusicXML",
-          "Zero-trust verified local and community module library"
+          "Import for MIDI, MPE, and Scala (.scl); export for MIDI, MPE, MIDI 2.0 Clip (.midi2), Scala (.scl/.kbm), AnaMark (.tun), MTS SysEx, DAWproject, MusicXML, and .rmt.zip",
+          "Zero-trust verified local IndexedDB module library"
         ],
         "offers": {
           "@type": "Offer",
@@ -110,10 +110,10 @@
 <body>
   <div class="top-bar">
     <div class="controls-group">
-      <button id="playPauseBtn" title="Play/Pause">
+      <button id="playPauseBtn" title="Play/Pause" aria-label="Play or pause">
         <div class="pp"><span></span></div>
       </button>
-      <button id="stopButton" title="Stop" class="stop-button">
+      <button id="stopButton" title="Stop" class="stop-button" aria-label="Stop playback">
         <div class="stop">
           <span></span><span></span><span></span><span></span>
         </div>
@@ -121,7 +121,7 @@
       <input type="range" id="volumeSlider" title="Volume Slider" min="0" max="1" step="0.01" value="1">
     </div>
     <div class="right-controls">
-      <button id="resetViewBtn" title="Reset View"></button>
+      <button id="resetViewBtn" title="Reset View" aria-label="Reset canvas view"></button>
       <div class="tracking-zone">
         <label class="toggle-switch">
           <input type="checkbox" id="trackingToggle">
@@ -135,7 +135,7 @@
         </svg>
       </button>
       <div class="menu-container">
-        <button class="dropdown-button" title="Main Menu">
+        <button class="dropdown-button" title="Main Menu" aria-label="Main menu">
           <div class="plusminus"></div>
         </button>
       </div>
@@ -158,12 +158,11 @@
       <button id="saveModuleBtn" class="module-action-btn">Save Module</button>
       <button id="exportMidiBtn" class="module-action-btn">Export MIDI</button>
       <button id="openLibraryMenuBtn" class="module-action-btn">Library Browser… (L)</button>
-      <button id="openMixerMenuBtn" class="module-action-btn">Studio Mixer &amp; Bounce…</button>
+      <button id="openMixerMenuBtn" class="module-action-btn">Studio Mixer &amp; Bounce… (M)</button>
       <button id="openVoicesMenuBtn" class="module-action-btn">Voices &amp; Layers…</button>
-      <button id="openLanesMenuBtn" class="module-action-btn">Expression &amp; Tempo Lanes</button>
+      <button id="openLanesMenuBtn" class="module-action-btn">Expression Lanes</button>
       <button id="openImportWizardBtn" class="module-action-btn">Import MIDI / Scala…</button>
       <button id="openExportBridgeBtn" class="module-action-btn">Export DAW / Tuning / WAV…</button>
-      <button id="openPublishHubBtn" class="module-action-btn">Publish to Community…</button>
       <button id="openPaletteMenuBtn" class="module-action-btn">Transforms &amp; Palette (⌘K)</button>
       <input type="file" id="loadModuleInput" accept=".json" style="display: none;">
       <button id="loadModuleBtn" class="module-action-btn">Load Module ▾</button>
@@ -174,7 +173,7 @@
     </div>
     <div class="widget-footer">
       <div class="docs-section">
-        <a href="https://docs.rmt.world" target="_blank" class="docs-button">
+        <a href="https://docs.rmt.world" target="_blank" rel="noopener noreferrer" class="docs-button">
           <svg class="docs-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M4 4C4 2.89543 4.89543 2 6 2H14L20 8V20C20 21.1046 19.1046 22 18 22H6C4.89543 22 4 21.1046 4 20V4Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M14 2V8H20" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -250,7 +249,7 @@
       <li><strong>Harmony &amp; Interval Library:</strong> 249 classified intervals, 60 parametric chord shapes, and 118 chord progressions realizable in 5-limit JI, 7-limit JI, Pythagorean, and 12-TET with tonic-locked or pure-chain comma handling.</li>
       <li><strong>Backward &amp; Forward Anchoring:</strong> Drop intervals, cadences, and reusable modules to start after a note or resolve cleanly onto a future target note.</li>
       <li><strong>Studio Audio Engine:</strong> Built-in Rust/WASM DSP AudioWorklet instruments, local SFZ/SF2 microtonal sampler, live mixer, and deterministic 16/24/32-bit WAV and multi-track stem ZIP rendering.</li>
-      <li><strong>DAW Interoperability:</strong> MIDI/MPE import into relational fractions, plus export to MIDI, MPE, MIDI 2.0 UMP, Scala (<code>.scl</code>/<code>.kbm</code>), AnaMark (<code>.tun</code>), DAWproject, and MusicXML.</li>
+      <li><strong>DAW Interoperability:</strong> MIDI/MPE import into relational fractions, plus export to MIDI, MPE, MIDI 2.0 Clip (<code>.midi2</code>), Scala (<code>.scl</code>/<code>.kbm</code>), AnaMark (<code>.tun</code>), DAWproject, and MusicXML.</li>
     </ul>
     <nav aria-label="Documentation and project links">
       <a href="https://docs.rmt.world/relative-music-theory.html">What is Relative Music Theory?</a>

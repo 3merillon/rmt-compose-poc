@@ -24,21 +24,68 @@ export function crc32Bytes(data: Uint8Array): number {
   return (c ^ 0xFFFFFFFF) >>> 0;
 }
 
+function normalizeZipEntryName(raw: string): string {
+  const cleaned = raw
+    .replace(/\\/g, '/')
+    .replace(/^[a-zA-Z]:/, '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/^[a-zA-Z]:/, '');
+  const parts = cleaned.split('/').filter((seg) => seg !== '' && seg !== '.' && seg !== '..');
+  return parts.length > 0 ? parts.join('/') : 'file';
+}
+
+function deduplicateZipName(name: string, used: Set<string>): string {
+  if (!used.has(name)) {
+    used.add(name);
+    return name;
+  }
+  const slash = name.lastIndexOf('/');
+  const dir = slash >= 0 ? name.slice(0, slash + 1) : '';
+  const base = slash >= 0 ? name.slice(slash + 1) : name;
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : '';
+  let n = 2;
+  let candidate = `${dir}${stem}-${n}${ext}`;
+  while (used.has(candidate)) {
+    n++;
+    candidate = `${dir}${stem}-${n}${ext}`;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
 export function buildZipArchive(entries: readonly ZipEntryInput[]): Uint8Array {
+  if (entries.length > 0xFFFF) {
+    throw new RangeError(`ZIP archive exceeds the 65,535 entry limit (got ${entries.length}).`);
+  }
   const enc = new TextEncoder();
+  const usedNames = new Set<string>();
   const prepared = entries.map((e) => {
-    const safeName = e.name.replace(/^\/+/, '').replace(/\\/g, '/');
+    const safeName = deduplicateZipName(normalizeZipEntryName(e.name), usedNames);
     const nameBytes = enc.encode(safeName);
+    if (nameBytes.length > 0xFFFF) {
+      throw new RangeError(`ZIP entry filename exceeds 65,535 UTF-8 bytes: "${safeName.slice(0, 64)}…".`);
+    }
     const dataBytes = typeof e.data === 'string' ? enc.encode(e.data) : e.data;
+    if (dataBytes.byteLength > 0xFFFFFFFF) {
+      throw new RangeError(`ZIP entry "${safeName}" exceeds the 4 GiB ZIP32 size limit.`);
+    }
     return { nameBytes, dataBytes, crc: crc32Bytes(dataBytes), offset: 0 };
   });
 
   let localTotal = 0;
   let centralTotal = 0;
   for (const p of prepared) {
+    if (localTotal > 0xFFFFFFFF) {
+      throw new RangeError('ZIP local header offset exceeds the 4 GiB ZIP32 limit.');
+    }
     p.offset = localTotal;
-    localTotal += 30 + p.nameBytes.length + p.dataBytes.length;
+    localTotal += 30 + p.nameBytes.length + p.dataBytes.byteLength;
     centralTotal += 46 + p.nameBytes.length;
+  }
+  if (centralTotal > 0xFFFFFFFF || localTotal > 0xFFFFFFFF) {
+    throw new RangeError('ZIP central directory exceeds the 4 GiB ZIP32 limit.');
   }
 
   const out = new Uint8Array(localTotal + centralTotal + 22);

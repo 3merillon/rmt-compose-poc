@@ -9,7 +9,8 @@ interface TimingSummary {
 export interface ExpressionUpdate {noteId: number; varName: string; expr: string}
 import { snapshotPages, changedRows } from './store/snapshot-pages.ts';
 import Fraction from 'fraction.js';
-import { Note, EXPRESSION_VARS, isMeasureNote } from './note.ts';
+import { Note, EXPRESSION_VARS, isMeasureNote, isExpressionName } from './note.ts';
+import { isForbiddenObjectKey, sanitizeMixState } from './audio/mix-sanitize.ts';
 import { remapNoteIds } from './dsl/remap-note-ids.ts';
 import { migrateTimeModel } from './migrate/relational-time.ts';
 import { migrateSyntax } from './migrate/legacy-syntax.ts';
@@ -67,6 +68,7 @@ function extractV3Meta(raw: InputFields): Partial<ScoreFields> | undefined {
   if (typeof raw.vibrato === 'number' && Number.isFinite(raw.vibrato)) meta.vibrato = Math.max(0, Math.min(1, raw.vibrato));
   if (typeof raw.articulation === 'string' && raw.articulation) meta.articulation = raw.articulation;
   if (typeof raw.voice === 'string' && raw.voice) meta.voice = raw.voice;
+  if (typeof raw.sustain === 'boolean') meta.sustain = raw.sustain;
   return Object.keys(meta).length > 0 ? meta : undefined;
 }
 
@@ -92,6 +94,7 @@ function noteJSON(note: Note): ScoreNote {
     if (typeof meta.vibrato === 'number' && Number.isFinite(meta.vibrato)) noteObj.vibrato = meta.vibrato;
     if (typeof meta.articulation === 'string' && meta.articulation) noteObj.articulation = meta.articulation;
     if (typeof meta.voice === 'string' && meta.voice) noteObj.voice = meta.voice;
+    if (typeof meta.sustain === 'boolean') noteObj.sustain = meta.sustain;
   }
   return noteObj;
 }
@@ -130,6 +133,7 @@ function noteJSONText(note: Note) {
       kept.instrument === props.instrument && kept.measure === props.measure && kept.timeSignature === props.timeSignature &&
       kept.v3Meta === meta && kept.pan === meta?.pan && kept.brightness === meta?.brightness &&
       kept.vibrato === meta?.vibrato && kept.articulation === meta?.articulation && kept.voice === meta?.voice &&
+      kept.sustain === meta?.sustain &&
       keptSource(ex.startTime) === kept.s0 && keptSource(ex.duration) === kept.s1 &&
       keptSource(ex.frequency) === kept.s2 && keptSource(ex.amplitude) === kept.s3 &&
       keptSource(ex.attack) === kept.s4 && keptSource(ex.release) === kept.s5) {
@@ -148,6 +152,7 @@ function noteJSONText(note: Note) {
     vibrato: meta?.vibrato,
     articulation: meta?.articulation,
     voice: meta?.voice,
+    sustain: meta?.sustain,
     s0: keptSource(ex.startTime), s1: keptSource(ex.duration), s2: keptSource(ex.frequency),
     s3: keptSource(ex.amplitude), s4: keptSource(ex.attack), s5: keptSource(ex.release)
   };
@@ -225,13 +230,16 @@ export class Module {
     };
 
     // Merge defaults with provided variables (convert functions to strings if needed)
-    const finalVars: InputFields = { ...defaultBaseNoteVariables };
+    const finalVars: InputFields = Object.assign(Object.create(null) as InputFields, defaultBaseNoteVariables);
     for (const [key, value] of Object.entries(baseNoteVariables)) {
+      if (isForbiddenObjectKey(key)) continue;
+      if (key === 'instrument' && typeof value === 'string' && isForbiddenObjectKey(value.trim().toLowerCase())) continue;
       if (key === 'color' || key === 'instrument' || key === 'repeat') {
         finalVars[key] = value;
       } else if (key.endsWith('String')) {
         // Use the string value directly
         const baseName = key.slice(0, -6);
+        if (isForbiddenObjectKey(baseName)) continue;
         finalVars[baseName] = value;
       } else if (typeof value === 'string') {
         finalVars[key] = value;
@@ -396,17 +404,23 @@ export class Module {
     // isn't in the cache when the dependent note tries to load it.
     // We need transitive closure because A->B->C means A needs both B and C.
     const visited = new Set<number>();
-    const addDependenciesRecursive = (noteId: number) => {
-      if (visited.has(noteId)) return;
-      visited.add(noteId);
-      const dependencies = this._dependencyGraph.getDependencies(noteId);
+    const stack: number[] = [];
+    for (const numId of idsToProcess) {
+      if (!visited.has(numId)) {
+        visited.add(numId);
+        stack.push(numId);
+      }
+    }
+    while (stack.length > 0) {
+      const currentId = stack.pop()!;
+      const dependencies = this._dependencyGraph.getDependencies(currentId);
       for (const depId of dependencies) {
         allDirty.add(depId);
-        addDependenciesRecursive(depId);
+        if (!visited.has(depId)) {
+          visited.add(depId);
+          stack.push(depId);
+        }
       }
-    };
-    for (const numId of idsToProcess) {
-      addDependenciesRecursive(numId);
     }
 
     // Add all to dirty set
@@ -457,7 +471,7 @@ export class Module {
 
       if (typeof note._setExpressionSilent === 'function') {
         note._setExpressionSilent(baseName, expr);
-      } else {
+      } else if (isExpressionName(baseName)) {
         // Fallback: compile directly (for compatibility)
         try {
           note.expressions[baseName] = compiler.compile(expr, baseName);
@@ -701,13 +715,15 @@ export class Module {
    * Remove a note
    */
   removeNote(id: number | string) {
-    this._recordEvaluation(null);
-    this._historyIds = null;
-    this._canPatchHistory = false;
     const numId = Number(id);
     // String IDs are object keys. A noncanonical key such as an empty string
     // must never coerce to an unrelated note (in particular the BaseNote).
     if (typeof id === 'string' && id !== String(numId)) return;
+    if (numId === 0) return;
+    this._recordEvaluation(null);
+    this._historyIds = null;
+    this._canPatchHistory = false;
+    this.anchors = undefined;
     // Warn about dependents left dangling: a LOAD_REF to a removed note pushes
     // hardcoded evaluator defaults (frequency 440, startTime 0, duration 1)
     // with no error. The UI's delete paths liberate dependents first; this
@@ -943,7 +959,11 @@ export class Module {
    *   notes passes one Map, so each line is walked once rather than once per note
    */
   findInstrument(note: Note, memo: Parameters<typeof instrumentOf>[2] = null) {
-    return instrumentOf(this, note, memo, _defaultInstrumentName);
+    const resolved = instrumentOf(this, note, memo, _defaultInstrumentName);
+    if (typeof resolved === 'string' && isForbiddenObjectKey(resolved.trim().toLowerCase())) {
+      return _defaultInstrumentName;
+    }
+    return resolved;
   }
 
   /**
@@ -1013,8 +1033,11 @@ export class Module {
     }
 
     // Create base note variables from JSON
-    const baseVars: InputFields = {};
+    const baseVars: InputFields = Object.create(null) as InputFields;
     for (const [key, value] of Object.entries(data.baseNote)) {
+      if (isForbiddenObjectKey(key)) continue;
+      if (key.endsWith('String') && isForbiddenObjectKey(key.slice(0, -6))) continue;
+      if (key === 'instrument' && typeof value === 'string' && isForbiddenObjectKey(value.trim().toLowerCase())) continue;
       baseVars[key] = value;
     }
 
@@ -1023,29 +1046,33 @@ export class Module {
     let previousId = 0;
     moduleInstance._canPatchHistory = true;
     // Load notes
-    // SECURITY: Blocked note IDs that could cause prototype pollution
-    const blockedNoteIds = ['__proto__', 'constructor', 'prototype'];
-
     for (const noteData of data.notes) {
-      const noteId = parseInt(String(noteData.id), 10);
-      const variables: InputFields = {};
-
-      // SECURITY: Validate note ID to prevent prototype pollution and invalid values.
-      // Cap at MAX_NOTE_ID (src/binary-note.js), the largest id a note can have:
-      // a larger one is skipped, never truncated to another note.
-      if (isNaN(noteId) || !Number.isInteger(noteId) || noteId < 0 || noteId > MAX_NOTE_ID) {
-        console.warn(`[RMT Security] Invalid note ID: ${noteData.id} (must be 0-${MAX_NOTE_ID}), skipping`);
-        continue;
-      }
+      const raw = noteData.id;
+      const rawLabel = typeof raw === 'number' || typeof raw === 'string' ? String(raw) : typeof raw;
 
       // SECURITY: Check for prototype pollution vectors
-      if (blockedNoteIds.includes(String(noteData.id))) {
-        console.error(`[RMT Security] Blocked dangerous note ID: ${noteData.id}`);
+      if (typeof raw === 'string' && isForbiddenObjectKey(raw.trim())) {
+        console.error(`[RMT Security] Blocked dangerous note ID: ${rawLabel}`);
         continue;
       }
 
+      const noteId = typeof raw === 'number'
+        ? raw
+        : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
+
+      // SECURITY: Validate strict canonical integer note ID in 1..MAX_NOTE_ID.
+      // Rejecting 0 avoids splitting baseNote from notes[0]; capping at MAX_NOTE_ID
+      // ensures oversized IDs are skipped rather than truncated.
+      if (!Number.isInteger(noteId) || noteId < 1 || noteId > MAX_NOTE_ID) {
+        console.warn(`[RMT Security] Invalid note ID: ${rawLabel} (must be 1-${MAX_NOTE_ID}), skipping`);
+        continue;
+      }
+
+      const variables: InputFields = Object.create(null) as InputFields;
       for (const [key, value] of Object.entries(noteData)) {
-        if (key === 'id') continue;
+        if (key === 'id' || isForbiddenObjectKey(key)) continue;
+        if (key.endsWith('String') && isForbiddenObjectKey(key.slice(0, -6))) continue;
+        if (key === 'instrument' && typeof value === 'string' && isForbiddenObjectKey(value.trim().toLowerCase())) continue;
         variables[key] = value;
       }
 
@@ -1082,7 +1109,8 @@ export class Module {
       moduleInstance.anchors = structuredClone(data.anchors) as ModuleAnchors;
     }
     if (isRecord(data.mix)) {
-      moduleInstance.mix = structuredClone(data.mix) as ScoreMixState;
+      const cleanMix = sanitizeMixState(data.mix);
+      if (cleanMix) moduleInstance.mix = cleanMix;
     }
 
     // Mark all notes dirty for initial evaluation using invalidateAll for clean slate
@@ -1320,7 +1348,8 @@ export class Module {
     regularNotes.sort(sortByStartTime);
 
     // Build ID mapping
-    const newMapping: Record<number, number> = { 0: 0 };
+    const newMapping: Record<number, number> = Object.create(null) as Record<number, number>;
+    newMapping[0] = 0;
     let newId = 1;
 
     for (const note of measureNotes) {
@@ -1339,7 +1368,20 @@ export class Module {
       }
     }
 
-    const updateReferences = (source: string) => remapNoteIds(source, (id: number) => newMapping[id] ?? id)!;
+    // Remap dangling note references to unique unused IDs above the compacted range
+    // so they never collide with newly compacted note IDs or create self-cycles.
+    const danglingMap = new Map<number, number>();
+    let nextDanglingId = newId;
+    const updateReferences = (source: string) => remapNoteIds(source, (id: number) => {
+      if (id === 0) return 0;
+      if (Object.hasOwn(newMapping, id)) return newMapping[id];
+      let mapped = danglingMap.get(id);
+      if (mapped === undefined) {
+        mapped = nextDanglingId++;
+        danglingMap.set(id, mapped);
+      }
+      return mapped;
+    })!;
 
     // The BaseNote keeps its identity across reindexing. Its frequency and
     // other fields may read ordinary notes whose IDs are about to change.
@@ -1388,18 +1430,44 @@ export class Module {
       const newNote = new Note(updatedId, variables);
       newNote.module = this;
 
+      const existingMeta = getNoteV3Meta(note);
+      if (existingMeta) {
+        (newNote as unknown as { v3Meta?: Partial<ScoreFields> }).v3Meta = { ...existingMeta };
+      }
+      if (note.originalFilename !== undefined) {
+        newNote.originalFilename = note.originalFilename;
+      }
+
       // Update parent reference
       if (parentRelationships[oldId] !== undefined) {
         const oldParentId = parentRelationships[oldId];
-        newNote.parentId = newMapping[oldParentId] !== undefined ? newMapping[oldParentId] : 0;
+        newNote.parentId = Object.hasOwn(newMapping, oldParentId) ? newMapping[oldParentId] : 0;
       }
 
       newNotes[updatedId] = newNote;
     }
 
+    // Remap anchor note IDs to match compacted numbering, dropping missing entries.
+    if (this.anchors) {
+      const nextAnchors: ModuleAnchors = {};
+      if (this.anchors.endTimeNoteId !== undefined && Object.hasOwn(newMapping, this.anchors.endTimeNoteId)) {
+        nextAnchors.endTimeNoteId = newMapping[this.anchors.endTimeNoteId];
+      }
+      if (this.anchors.landOnNoteId !== undefined && Object.hasOwn(newMapping, this.anchors.landOnNoteId)) {
+        nextAnchors.landOnNoteId = newMapping[this.anchors.landOnNoteId];
+      }
+      if (this.anchors.endPitchNoteId !== undefined && Object.hasOwn(newMapping, this.anchors.endPitchNoteId)) {
+        nextAnchors.endPitchNoteId = newMapping[this.anchors.endPitchNoteId];
+      }
+      if (this.anchors.resolvesToBase !== undefined) {
+        nextAnchors.resolvesToBase = this.anchors.resolvesToBase;
+      }
+      this.anchors = Object.keys(nextAnchors).length > 0 ? nextAnchors : undefined;
+    }
+
     // Replace notes
     this.notes = newNotes;
-    this.nextId = newId;
+    this.nextId = nextDanglingId;
 
     // Rebuild dependency graph
     this._dependencyGraph.clear();

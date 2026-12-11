@@ -45,8 +45,8 @@ const FAMILY_ALIAS: Record<string, string> = {
 };
 
 export function familyHue(family: string) {
-  const key = FAMILY_ALIAS[family] || family;
-  return FAMILY_HUES[key] || FAMILY_HUES.default;
+  const key = Object.hasOwn(FAMILY_ALIAS, family) ? FAMILY_ALIAS[family] : family;
+  return Object.hasOwn(FAMILY_HUES, key) ? FAMILY_HUES[key] : FAMILY_HUES.default;
 }
 
 // Relative luminance (sRGB) → legible ink colour for text on the hue.

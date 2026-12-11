@@ -13,6 +13,7 @@
  */
 
 import { eventBus } from '../utils/event-bus.ts';
+import { FORBIDDEN_OBJECT_KEYS } from '../audio/mix-sanitize.ts';
 import {
   type Settings,
   SETTINGS_VERSION,
@@ -40,7 +41,7 @@ function getAtPath(obj: unknown, path: string): unknown {
   const parts = path.split('.');
   let cur = obj;
   for (const p of parts) {
-    if (cur == null || typeof cur !== 'object') return undefined;
+    if (cur == null || typeof cur !== 'object' || FORBIDDEN_OBJECT_KEYS.has(p) || !Object.hasOwn(cur, p)) return undefined;
     cur = (cur as Record<string, unknown>)[p];
   }
   return cur;
@@ -48,10 +49,11 @@ function getAtPath(obj: unknown, path: string): unknown {
 
 function setAtPath(obj: Settings, path: string, value: unknown) {
   const parts = path.split('.');
+  if (parts.some((p) => !p || FORBIDDEN_OBJECT_KEYS.has(p))) return;
   let cur: Record<string, unknown> = obj;
   for (let i = 0; i < parts.length - 1; i++) {
     const p = parts[i];
-    if (cur[p] == null || typeof cur[p] !== 'object') cur[p] = {};
+    if (!Object.hasOwn(cur, p) || cur[p] == null || typeof cur[p] !== 'object') cur[p] = {};
     cur = cur[p] as Record<string, unknown>;
   }
   cur[parts[parts.length - 1]] = value;

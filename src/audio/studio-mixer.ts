@@ -6,11 +6,13 @@ import type { ChannelMixState, ScoreMixState } from '../model-types.ts';
 import { isMeasureNote } from '../note.ts';
 import { audioEngine } from '../player/audio-engine.ts';
 import { settingsStore } from '../settings/settings-store.ts';
-import { getPlayerBridge } from '../store/player-bridge.ts';
+import { getPlayerBridge, onPlayerBridgeReady } from '../store/player-bridge.ts';
 import { moduleSnapshot, setBeforeHistoryAction } from '../store/history.ts';
+import { bindModalStack } from '../ui/modal-stack.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
 import {
+  BUILTIN_STUDIO_INSTRUMENTS,
   StudioDspInstrument,
   ensureDspWorklet,
   getDspWorkletStatus,
@@ -19,6 +21,13 @@ import {
   renderScoreStemsZip,
   renderScoreWav,
 } from './dsp-worklet-host.ts';
+import {
+  cloneMixState,
+  createNullChannelMap,
+  finiteClamp,
+  isForbiddenObjectKey,
+  sanitizeMixState,
+} from './mix-sanitize.ts';
 import {
   LoadedZoneInstrument,
   STUDIO_PACK_CATALOG,
@@ -38,8 +47,54 @@ const MIX_PRESETS: Record<string, ScoreMixState> = {
   'cinematic-wide': { preset: 'cinematic-wide', irPreset: 'cathedral', reverbWet: 0.46, delayTimeSec: 0.42, delayFeedback: 0.38, delayWet: 0.14, masterTiltDb: 0.6, masterCeilingDb: -1.0 },
 };
 
+const ALLOWED_IR_PRESETS: ReadonlySet<string> = new Set([
+  'chamber',
+  'studio',
+  'recital',
+  'hall',
+  'cathedral',
+  'plate',
+  'algorithmic',
+]);
+
+const STUDIO_DSP_INSTRUMENT_SET: ReadonlySet<string> = new Set(
+  BUILTIN_STUDIO_INSTRUMENTS.map(([name]) => name.toLowerCase()),
+);
+
+export function isStudioDspInstrument(name: string): boolean {
+  return typeof name === 'string' && STUDIO_DSP_INSTRUMENT_SET.has(name.trim().toLowerCase());
+}
+
+function createDefaultChannelState(): ChannelMixState {
+  return {
+    gain: 1,
+    mute: false,
+    solo: false,
+    pan: 0,
+    reverbSend: 0.26,
+    delaySend: 0,
+    purityMode: 'pure',
+    vibratoDepthCents: 6,
+    humanizeCents: 0,
+  };
+}
+
 function createDefaultMixState(): ScoreMixState {
-  return { ...MIX_PRESETS['classical-hall'], channels: {} };
+  return { ...MIX_PRESETS['classical-hall'], sympatheticAmount: 0.045, channels: createNullChannelMap() };
+}
+
+function mergeSanitizedMix(savedMix: unknown): ScoreMixState {
+  const base = createDefaultMixState();
+  const clean = sanitizeMixState(savedMix);
+  if (!clean) return base;
+  const chans = createNullChannelMap();
+  if (clean.channels) {
+    for (const key of Object.keys(clean.channels)) {
+      if (isForbiddenObjectKey(key)) continue;
+      chans[key] = { ...clean.channels[key] };
+    }
+  }
+  return { ...base, ...clean, channels: chans };
 }
 
 let mixState: ScoreMixState = createDefaultMixState();
@@ -47,48 +102,106 @@ let sympatheticAmount = 0.045;
 let mixCommitTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingMixSnapshotStr: string | null = null;
 let modalEl: HTMLDivElement | null = null;
+let unbindModalStack: (() => void) | null = null;
 let loadedCustomInstruments: Array<{ name: string; zones: number }> = [];
 const packStatusMap = new Map<string, string>();
 let unsubMeter: (() => void) | null = null;
+let initialized = false;
 
 export function getScoreMixState(): ScoreMixState {
   return mixState;
 }
 
-function getOrCreateChannel(name: string): ChannelMixState {
-  const k = name.toLowerCase();
-  if (!mixState.channels) mixState.channels = {};
-  if (!mixState.channels[k]) {
-    mixState.channels[k] = {
-      gain: 1,
-      mute: false,
-      solo: false,
-      pan: 0,
-      reverbSend: 0.26,
-      delaySend: 0,
-      purityMode: 'pure',
-      vibratoDepthCents: 6,
-      humanizeCents: 0,
-    };
+function ensureNullChannels(): Record<string, ChannelMixState> {
+  if (!mixState.channels || Object.getPrototypeOf(mixState.channels) !== null) {
+    const safeMap = createNullChannelMap();
+    if (mixState.channels) {
+      for (const key of Object.keys(mixState.channels)) {
+        if (!isForbiddenObjectKey(key)) safeMap[key] = mixState.channels[key];
+      }
+    }
+    mixState.channels = safeMap;
   }
-  return mixState.channels[k];
+  return mixState.channels;
 }
 
-const BUILTIN_STUDIO_INSTRUMENTS: ReadonlyArray<[string, number, string, number, number, string]> = [
-  ['studio-grand', 0, 'struck', 2.0, 0.78, 'Grand Piano'],
-  ['studio-va-lead', 1, 'sustained', 2.0, 0.75, 'Analog Lead'],
-  ['studio-tz-fm', 2, 'struck', 2.0, 0.82, 'Through-Zero FM'],
-  ['studio-pipe-organ', 3, 'sustained', 2.0, 0.72, 'Pipe Organ'],
-  ['studio-spectral-bp', 4, 'sustained', 3.0, 0.76, 'Bohlen-Pierce'],
-  ['studio-plucked-wg', 5, 'struck', 2.0, 0.75, 'Plucked String'],
-];
+function getOrCreateChannel(name: string): ChannelMixState {
+  const k = name.trim().toLowerCase();
+  if (!k || isForbiddenObjectKey(k)) {
+    return createDefaultChannelState();
+  }
+  const channels = ensureNullChannels();
+  if (!Object.hasOwn(channels, k)) {
+    channels[k] = createDefaultChannelState();
+  }
+  return channels[k];
+}
+
+export function getChannelMixSnapshot(name: string): ChannelMixState {
+  const k = name.trim().toLowerCase();
+  const def = createDefaultChannelState();
+  if (!k || isForbiddenObjectKey(k) || !mixState.channels || !Object.hasOwn(mixState.channels, k)) {
+    return def;
+  }
+  const ch = mixState.channels[k];
+  return {
+    ...def,
+    ...ch,
+    gain: finiteClamp(ch.gain, 0, 2, 1),
+    pan: finiteClamp(ch.pan, -1, 1, 0),
+    reverbSend: finiteClamp(ch.reverbSend, 0, 1, 0.26),
+    delaySend: finiteClamp(ch.delaySend, 0, 1, 0),
+  };
+}
+
+export function toggleChannelMute(name: string): boolean {
+  const k = name.trim().toLowerCase();
+  if (!k || isForbiddenObjectKey(k)) return false;
+  const ch = getOrCreateChannel(k);
+  ch.mute = !ch.mute;
+  syncMixToScoreAndDsp(true);
+  if (modalEl) renderMixerModal();
+  return Boolean(ch.mute);
+}
+
+export function toggleChannelSolo(name: string): boolean {
+  const k = name.trim().toLowerCase();
+  if (!k || isForbiddenObjectKey(k)) return false;
+  const ch = getOrCreateChannel(k);
+  ch.solo = !ch.solo;
+  syncMixToScoreAndDsp(true);
+  if (modalEl) renderMixerModal();
+  return Boolean(ch.solo);
+}
 
 function isChannelAudible(name: string): boolean {
-  const ch = getOrCreateChannel(name);
+  const ch = getChannelMixSnapshot(name);
   if (ch.mute) return false;
-  const all = Object.values(mixState.channels ?? {});
-  const anySolo = all.some((c) => c.solo);
+  const active = activeScoreInstruments();
+  const anySolo = active.some((inst) => Boolean(getChannelMixSnapshot(inst).solo));
   return !anySolo || Boolean(ch.solo);
+}
+
+function formatActiveWorkletLabel(): string {
+  let khz = 48;
+  try {
+    const sr = audioEngine.nodes().audioContext?.sampleRate;
+    if (typeof sr === 'number' && Number.isFinite(sr) && sr > 0) {
+      khz = Math.round(sr / 100) / 10;
+    }
+  } catch {}
+  return `Rust AudioWorklet active (${khz} kHz pure-pitch lock)`;
+}
+
+function isValidSamplesCdnInput(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    const isLoopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback)) return false;
+    return !u.username && !u.password && !u.search && !u.hash;
+  } catch {
+    return false;
+  }
 }
 
 async function previewInstrumentTriad(name: string): Promise<void> {
@@ -127,6 +240,10 @@ async function previewInstrumentTriad(name: string): Promise<void> {
 
 function applyInstrumentToPiece(name: string): void {
   const bridge = getPlayerBridge();
+  if (bridge?.getSandboxState?.()) {
+    bridge.notify('Sandbox preview is read-only — copy to your workspace to edit.', 'info', 2600);
+    return;
+  }
   const mod = bridge?.getModule();
   settingsStore.set('audio.defaultInstrument', name);
   let preservedMultiVoice = false;
@@ -187,18 +304,21 @@ export function adoptMixFromActiveModule(): void {
   pendingMixSnapshotStr = null;
   const mod = getPlayerBridge()?.getModule();
   const savedMix = (mod as unknown as { mix?: ScoreMixState } | null)?.mix;
-  mixState = savedMix ? structuredClone(savedMix) : createDefaultMixState();
+  mixState = mergeSanitizedMix(savedMix);
+  sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
   pushMixToWorklet(mixState, sympatheticAmount);
   if (modalEl) renderMixerModal();
 }
 
 function syncMixToScoreAndDsp(commitNow = false): void {
+  sympatheticAmount = finiteClamp(sympatheticAmount, 0, 0.14, 0.045);
+  mixState.sympatheticAmount = sympatheticAmount;
   const bridge = getPlayerBridge();
   const mod = bridge?.getModule();
   if (mod && !bridge?.getSandboxState?.()) {
     const beforeSnap = moduleSnapshot(mod);
     const beforeStr = beforeSnap.snapshotStr ?? JSON.stringify(beforeSnap.snapshot);
-    (mod as unknown as { mix?: ScoreMixState }).mix = structuredClone(mixState);
+    (mod as unknown as { mix?: ScoreMixState }).mix = cloneMixState(mixState);
     const afterSnap = moduleSnapshot(mod);
     const afterStr = afterSnap.snapshotStr ?? JSON.stringify(afterSnap.snapshot);
     if (afterStr !== beforeStr) {
@@ -206,7 +326,7 @@ function syncMixToScoreAndDsp(commitNow = false): void {
         eventBus.emit('history:seedIfEmpty', { label: 'Initial', snapshotStr: beforeStr });
       }
       pendingMixSnapshotStr = afterStr;
-      eventBus.emit('score:mutated', { reason: 'mix' });
+      eventBus.emit('score:mutated', { reason: 'mix:panel' });
       if (commitNow) {
         flushPendingMixSnapshot();
       } else {
@@ -219,9 +339,10 @@ function syncMixToScoreAndDsp(commitNow = false): void {
 }
 
 function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const blob = new Blob([copy], { type: mime });
+  const part: Uint8Array<ArrayBuffer> = bytes.buffer instanceof ArrayBuffer
+    ? (bytes as Uint8Array<ArrayBuffer>)
+    : new Uint8Array(bytes);
+  const blob = new Blob([part], { type: mime });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = filename;
@@ -238,7 +359,8 @@ function activeScoreInstruments(): string[] {
       if (id === 0) continue;
       const n = mod.notes[id];
       if (isMeasureNote(n) || !n.hasExpression('frequency')) continue;
-      set.add((mod.findInstrument(n) || 'sine-wave').toLowerCase());
+      const inst = (mod.findInstrument(n) || 'sine-wave').trim().toLowerCase();
+      set.add(!inst || isForbiddenObjectKey(inst) ? 'sine-wave' : inst);
     }
   }
   if (set.size === 0) set.add('studio-grand');
@@ -248,12 +370,22 @@ function activeScoreInstruments(): string[] {
 function renderMixerModal(): void {
   if (!modalEl) return;
   const channels = activeScoreInstruments();
+  const hasNonDsp = channels.some((c) => !isStudioDspInstrument(c));
+  const cdnBaseUrl = getSamplesCdnBaseUrl();
+  const reverbWet = finiteClamp(mixState.reverbWet, 0, 1, 0.25);
+  const delayWet = finiteClamp(mixState.delayWet, 0, 1, 0);
+  const safeSymp = finiteClamp(sympatheticAmount, 0, 0.14, 0.045);
+  const masterTiltDb = finiteClamp(mixState.masterTiltDb, -6, 6, 0);
+  const masterCeilingDb = finiteClamp(mixState.masterCeilingDb, -6, -0.1, -1.0);
   const status = getDspWorkletStatus();
   const statusLabel = status === 'ready'
-    ? 'Rust AudioWorklet active (48 kHz pure-pitch lock)'
+    ? formatActiveWorkletLabel()
     : status === 'fallback'
       ? 'Web Audio fallback (offline bounce still uses Rust WASM)'
       : 'Rust DSP ready (activates on playback / Test DSP)';
+  const bounceSubtitle = hasNonDsp
+    ? 'Bit-deterministic faster-than-real-time stereo render or multi-track ZIP stems. Non-DSP instruments bounce using their closest built-in Studio DSP voice.'
+    : 'Bit-deterministic faster-than-real-time stereo render or multi-track ZIP stems.';
 
   modalEl.innerHTML = `
     <section class="rmt-modal-card xl" role="dialog" aria-modal="true" aria-label="Studio Mixer and Offline Bounce">
@@ -280,46 +412,53 @@ function renderMixerModal(): void {
               ${['chamber', 'studio', 'recital', 'hall', 'cathedral', 'plate'].map((p) => `<option value="${p}" ${(mixState.irPreset ?? 'hall') === p ? 'selected' : ''}>${p}</option>`).join('')}
             </select>
           </label>
-          <label class="rmt-field"><span>Reverb Wet (${Math.round((mixState.reverbWet ?? 0.25) * 100)}%)</span>
-            <input type="range" min="0" max="0.85" step="0.01" value="${mixState.reverbWet ?? 0.25}" data-m="reverbWet">
+          <label class="rmt-field"><span>Reverb Wet (${Math.round(reverbWet * 100)}%)</span>
+            <input type="range" min="0" max="0.85" step="0.01" value="${reverbWet}" data-m="reverbWet">
           </label>
-          <label class="rmt-field"><span>Stereo Delay (${Math.round((mixState.delayWet ?? 0) * 100)}%)</span>
-            <input type="range" min="0" max="0.65" step="0.01" value="${mixState.delayWet ?? 0}" data-m="delayWet">
+          <label class="rmt-field"><span>Stereo Delay (${Math.round(delayWet * 100)}%)</span>
+            <input type="range" min="0" max="0.65" step="0.01" value="${delayWet}" data-m="delayWet">
           </label>
-          <label class="rmt-field"><span>Sympathetic Strings (${Math.round(sympatheticAmount * 1000) / 10}%)</span>
-            <input type="range" min="0" max="0.14" step="0.005" value="${sympatheticAmount}" data-m="symp">
+          <label class="rmt-field"><span>Sympathetic Strings (${Math.round(safeSymp * 1000) / 10}%)</span>
+            <input type="range" min="0" max="0.14" step="0.005" value="${safeSymp}" data-m="symp">
           </label>
         </div>
 
         <div class="rmt-mixer-strips">
           ${channels.map((name) => {
             const ch = getOrCreateChannel(name);
+            const isDsp = isStudioDspInstrument(name);
+            const chGain = finiteClamp(ch.gain, 0, 2, 1);
+            const chPan = finiteClamp(ch.pan, -1, 1, 0);
+            const chRevSend = finiteClamp(ch.reverbSend, 0, 1, 0.26);
+            const chDlySend = finiteClamp(ch.delaySend, 0, 1, 0);
             return `
               <div class="rmt-strip" data-ch="${escapeHtml(name)}">
                 <div class="rmt-strip-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
                 <div style="display:flex;gap:4px">
                   <button type="button" class="rmt-ms-btn mute ${ch.mute ? 'active' : ''}" data-cact="mute">M</button>
                   <button type="button" class="rmt-ms-btn solo ${ch.solo ? 'active' : ''}" data-cact="solo">S</button>
-                  <button type="button" class="rmt-ms-btn" data-cact="purity" title="Toggle locked pure intonation vs expressive vibrato">${ch.purityMode === 'expressive' ? 'Expr' : 'Pure'}</button>
+                  ${isDsp ? `<button type="button" class="rmt-ms-btn" data-cact="purity" title="Toggle locked pure intonation vs expressive vibrato">${ch.purityMode === 'expressive' ? 'Expr' : 'Pure'}</button>` : ''}
                 </div>
-                <label class="rmt-strip-row"><span>Gain</span><span>${Math.round((ch.gain ?? 1) * 100)}%</span></label>
-                <input type="range" min="0" max="1.6" step="0.02" value="${ch.gain ?? 1}" data-cfield="gain">
-                <label class="rmt-strip-row"><span>Pan</span><span>${(ch.pan ?? 0).toFixed(2)}</span></label>
-                <input type="range" min="-1" max="1" step="0.02" value="${ch.pan ?? 0}" data-cfield="pan">
-                <label class="rmt-strip-row"><span>Reverb</span><span>${Math.round((ch.reverbSend ?? 0.26) * 100)}%</span></label>
-                <input type="range" min="0" max="1" step="0.02" value="${ch.reverbSend ?? 0.26}" data-cfield="reverbSend">
-                <label class="rmt-strip-row"><span>Delay</span><span>${Math.round((ch.delaySend ?? 0) * 100)}%</span></label>
-                <input type="range" min="0" max="1" step="0.02" value="${ch.delaySend ?? 0}" data-cfield="delaySend">
+                <label class="rmt-strip-row"><span>Gain</span><span>${Math.round(chGain * 100)}%</span></label>
+                <input type="range" min="0" max="1.6" step="0.02" value="${chGain}" data-cfield="gain">
+                <label class="rmt-strip-row"><span>Pan</span><span>${chPan.toFixed(2)}</span></label>
+                <input type="range" min="-1" max="1" step="0.02" value="${chPan}" data-cfield="pan">
+                ${isDsp ? `
+                  <label class="rmt-strip-row"><span>Reverb</span><span>${Math.round(chRevSend * 100)}%</span></label>
+                  <input type="range" min="0" max="1" step="0.02" value="${chRevSend}" data-cfield="reverbSend">
+                  <label class="rmt-strip-row"><span>Delay</span><span>${Math.round(chDlySend * 100)}%</span></label>
+                  <input type="range" min="0" max="1" step="0.02" value="${chDlySend}" data-cfield="delaySend">
+                ` : `<div class="rmt-lib-foot-muted" style="font-size:10px;margin-top:4px">Web Audio / Sampler</div>`}
               </div>
             `;
           }).join('')}
           <div class="rmt-strip master">
             <div class="rmt-strip-name">Master Bus</div>
-            <label class="rmt-strip-row"><span>Tilt EQ</span><span>${(mixState.masterTiltDb ?? 0).toFixed(1)} dB</span></label>
-            <input type="range" min="-6" max="6" step="0.2" value="${mixState.masterTiltDb ?? 0}" data-m="masterTiltDb">
-            <label class="rmt-strip-row"><span>Ceiling</span><span>${(mixState.masterCeilingDb ?? -1.0).toFixed(1)} dBTP</span></label>
-            <input type="range" min="-6" max="-0.1" step="0.1" value="${mixState.masterCeilingDb ?? -1.0}" data-m="masterCeilingDb">
-            <div class="rmt-strip-row"><span>Output</span><span data-role="lufs-readout">−∞ LUFS</span></div>
+            <label class="rmt-strip-row"><span>Tilt EQ</span><span>${masterTiltDb.toFixed(1)} dB</span></label>
+            <input type="range" min="-6" max="6" step="0.2" value="${masterTiltDb}" data-m="masterTiltDb">
+            <label class="rmt-strip-row"><span>Ceiling</span><span>${masterCeilingDb.toFixed(1)} dBTP</span></label>
+            <input type="range" min="-6" max="-0.1" step="0.1" value="${masterCeilingDb}" data-m="masterCeilingDb">
+            <div class="rmt-strip-row"><span>Output</span><span data-role="lufs-readout">−∞ dB RMS</span></div>
             <div class="rmt-meter-bar"><div class="rmt-meter-fill" data-role="meter-fill"></div></div>
             <button type="button" class="rmt-btn-sec" data-act="init-dsp" style="margin-top:4px">Activate Rust DSP</button>
           </div>
@@ -328,7 +467,7 @@ function renderMixerModal(): void {
         <div class="rmt-preflight-box" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
           <div>
             <strong>Offline Studio Bounce (Rust <code>rmt_dsp.wasm</code>)</strong>
-            <div class="rmt-lib-foot-muted" data-role="bounce-status">Bit-deterministic faster-than-real-time stereo render or multi-track ZIP stems.</div>
+            <div class="rmt-lib-foot-muted" data-role="bounce-status">${escapeHtml(bounceSubtitle)}</div>
           </div>
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
             <select class="rmt-lib-select" data-b="sr" aria-label="Sample rate">
@@ -341,7 +480,7 @@ function renderMixerModal(): void {
               <option value="24" selected>24-bit WAV</option>
               <option value="32">32-bit Float WAV</option>
             </select>
-            <label class="rmt-lib-inline-check"><input type="checkbox" data-b="norm" checked><span>−14 LUFS</span></label>
+            <label class="rmt-lib-inline-check"><input type="checkbox" data-b="norm" checked><span>−14 dB RMS</span></label>
             <label class="rmt-lib-inline-check"><input type="checkbox" data-b="loop"><span>Wrap loop tail</span></label>
             <button type="button" class="rmt-btn-accent" data-act="bounce-wav">Export WAV</button>
             <button type="button" class="rmt-btn-sec" data-act="bounce-stems">Export Stems (.zip)</button>
@@ -395,17 +534,16 @@ function renderMixerModal(): void {
           </div>
         </div>
 
+        ${cdnBaseUrl ? `
         <details style="font-size:11.5px;color:var(--v3-muted)" data-role="r2-packs-details">
-          <summary style="cursor:pointer;font-weight:600;color:var(--v3-text)">Optional External R2 Sample Packs (${STUDIO_PACK_CATALOG.length} packs · ${getSamplesCdnBaseUrl() ? 'CDN connected' : 'not hosted yet'})</summary>
-          ${getSamplesCdnBaseUrl() ? '' : `<div class="rmt-lib-foot-muted" style="margin-top:6px;padding:6px 8px;border-radius:7px;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.3);color:var(--v3-warn)">The 6 built-in Studio DSP instruments above already work offline. These optional ~390 MB multisample packs require hosting on Cloudflare R2 with <code>scripts/upload-sample-pack.mjs</code> and setting <code>VITE_SAMPLES_CDN_URL</code> or saving your public R2 bucket URL below.</div>`}
+          <summary style="cursor:pointer;font-weight:600;color:var(--v3-text)">Optional External R2 Sample Packs (${STUDIO_PACK_CATALOG.length} packs · CDN connected)</summary>
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px">
-            <input type="url" class="rmt-lib-hub-url" data-role="samples-cdn-url" value="${escapeHtml(getSamplesCdnBaseUrl() ?? '')}" placeholder="R2 Samples CDN URL (e.g. https://samples.rmt.world)">
+            <input type="url" class="rmt-lib-hub-url" data-role="samples-cdn-url" value="${escapeHtml(cdnBaseUrl)}" placeholder="R2 Samples CDN URL (e.g. https://samples.rmt.world)">
             <button type="button" class="rmt-btn-sec rmt-btn-xs" data-act="save-samples-cdn">Save CDN URL</button>
           </div>
           <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:6px;margin-top:6px">
             ${STUDIO_PACK_CATALOG.map((p) => {
-              const hasCdn = Boolean(getSamplesCdnBaseUrl());
-              const packState = packStatusMap.get(p.id) ?? (hasCdn ? 'Ready to stream & cache offline' : 'Requires R2 CDN URL');
+              const packState = packStatusMap.get(p.id) ?? 'Ready to stream & cache offline';
               const isIr = p.category === 'Spaces (IRs)';
               return `
                 <div style="padding:7px 9px;border-radius:8px;background:var(--v3-surface-2);border:1px solid var(--v3-border);display:flex;flex-direction:column;gap:4px">
@@ -416,13 +554,14 @@ function renderMixerModal(): void {
                     <span data-pack-status="${escapeHtml(p.id)}" style="font-size:10.5px;opacity:0.85">${escapeHtml(packState)}</span>
                     ${isIr
                       ? `<span style="font-size:10.5px;opacity:0.7">IR manifest</span>`
-                      : `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-load-pack="${escapeHtml(p.id)}" ${hasCdn ? '' : 'disabled title="Configure an R2 Samples CDN URL above first"'}>${hasCdn ? 'Load Pack' : 'Needs R2 URL'}</button>`}
+                      : `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-load-pack="${escapeHtml(p.id)}">Load Pack</button>`}
                   </div>
                 </div>
               `;
             }).join('')}
           </div>
         </details>
+        ` : ''}
       </div>
       <div class="rmt-modal-foot">
         <button type="button" class="rmt-btn-sec" data-close>Close</button>
@@ -435,20 +574,35 @@ function renderMixerModal(): void {
     const isSelect = el.tagName === 'SELECT';
     el.addEventListener(isSelect ? 'change' : 'input', () => {
       if (key === 'preset') {
-        const chosen = MIX_PRESETS[(el as HTMLSelectElement).value];
-        if (chosen) {
-          mixState = { ...chosen, channels: mixState.channels ? structuredClone(mixState.channels) : {} };
+        const presetId = (el as HTMLSelectElement).value;
+        if (Object.hasOwn(MIX_PRESETS, presetId)) {
+          const chosen = MIX_PRESETS[presetId];
+          mixState = {
+            ...chosen,
+            sympatheticAmount,
+            channels: cloneMixState(mixState).channels,
+          };
           syncMixToScoreAndDsp(true);
           renderMixerModal();
         }
         return;
       }
+      const rawVal = (el as HTMLInputElement).value;
       if (key === 'symp') {
-        sympatheticAmount = Number((el as HTMLInputElement).value);
+        sympatheticAmount = finiteClamp(rawVal, 0, 0.14, 0.045);
       } else if (key === 'irPreset') {
-        mixState.irPreset = (el as HTMLSelectElement).value as ScoreMixState['irPreset'];
-      } else {
-        (mixState as Record<string, unknown>)[key] = Number((el as HTMLInputElement).value);
+        const presetVal = (el as HTMLSelectElement).value;
+        if (ALLOWED_IR_PRESETS.has(presetVal)) {
+          mixState.irPreset = presetVal as ScoreMixState['irPreset'];
+        }
+      } else if (key === 'reverbWet') {
+        mixState.reverbWet = finiteClamp(rawVal, 0, 1, 0.25);
+      } else if (key === 'delayWet') {
+        mixState.delayWet = finiteClamp(rawVal, 0, 1, 0);
+      } else if (key === 'masterTiltDb') {
+        mixState.masterTiltDb = finiteClamp(rawVal, -6, 6, 0);
+      } else if (key === 'masterCeilingDb') {
+        mixState.masterCeilingDb = finiteClamp(rawVal, -6, -0.1, -1.0);
       }
       syncMixToScoreAndDsp(isSelect);
     });
@@ -462,7 +616,11 @@ function renderMixerModal(): void {
     strip.querySelectorAll<HTMLInputElement>('[data-cfield]').forEach((inp) => {
       inp.addEventListener('input', () => {
         const ch = getOrCreateChannel(name);
-        (ch as Record<string, unknown>)[inp.dataset.cfield!] = Number(inp.value);
+        const field = inp.dataset.cfield;
+        if (field === 'gain') ch.gain = finiteClamp(inp.value, 0, 2, 1);
+        else if (field === 'pan') ch.pan = finiteClamp(inp.value, -1, 1, 0);
+        else if (field === 'reverbSend') ch.reverbSend = finiteClamp(inp.value, 0, 1, 0.26);
+        else if (field === 'delaySend') ch.delaySend = finiteClamp(inp.value, 0, 1, 0);
         syncMixToScoreAndDsp(false);
       });
       inp.addEventListener('change', () => flushPendingMixSnapshot());
@@ -557,7 +715,7 @@ function renderMixerModal(): void {
         const pill = modalEl?.querySelector<HTMLElement>('.rmt-modal-head .rmt-drift-pill');
         if (pill && getDspWorkletStatus() === 'ready') {
           pill.className = 'rmt-drift-pill ok';
-          pill.textContent = 'Rust AudioWorklet active (48 kHz pure-pitch lock)';
+          pill.textContent = formatActiveWorkletLabel();
         }
       });
     });
@@ -570,8 +728,8 @@ function renderMixerModal(): void {
   modalEl.querySelector('[data-act="save-samples-cdn"]')?.addEventListener('click', () => {
     const inp = modalEl?.querySelector<HTMLInputElement>('[data-role="samples-cdn-url"]');
     const raw = inp?.value.trim() ?? '';
-    if (raw && !/^https?:\/\//i.test(raw)) {
-      getPlayerBridge()?.notify('CDN URL must start with https:// or http://', 'error', 3000);
+    if (raw && !isValidSamplesCdnInput(raw)) {
+      getPlayerBridge()?.notify('CDN URL must use https:// (or http://localhost) with no credentials, query, or hash.', 'error', 3500);
       return;
     }
     setSamplesCdnBaseUrl(raw || null);
@@ -625,6 +783,8 @@ function renderMixerModal(): void {
 export function toggleStudioMixer(force?: boolean): void {
   const open = force ?? !modalEl;
   if (!open) {
+    unbindModalStack?.();
+    unbindModalStack = null;
     unsubMeter?.();
     unsubMeter = null;
     modalEl?.remove();
@@ -634,10 +794,12 @@ export function toggleStudioMixer(force?: boolean): void {
   const mod = getPlayerBridge()?.getModule();
   const savedMix = (mod as unknown as { mix?: ScoreMixState } | null)?.mix;
   if (!pendingMixSnapshotStr) {
-    mixState = savedMix ? structuredClone(savedMix) : createDefaultMixState();
+    mixState = mergeSanitizedMix(savedMix);
+    sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
     pushMixToWorklet(mixState, sympatheticAmount);
   }
 
+  let created = false;
   if (!modalEl) {
     modalEl = document.createElement('div');
     modalEl.className = 'rmt-modal-backdrop open';
@@ -645,21 +807,28 @@ export function toggleStudioMixer(force?: boolean): void {
       if (e.target === modalEl || (e.target as HTMLElement).closest('[data-close]')) toggleStudioMixer(false);
     });
     document.body.appendChild(modalEl);
+    created = true;
   }
   renderMixerModal();
+  if (created || !unbindModalStack) {
+    unbindModalStack?.();
+    unbindModalStack = bindModalStack(modalEl, () => toggleStudioMixer(false));
+  }
   unsubMeter?.();
   unsubMeter = onDspMeter(({ peak, rms }) => {
     const fill = modalEl?.querySelector<HTMLElement>('[data-role="meter-fill"]');
     const txt = modalEl?.querySelector<HTMLElement>('[data-role="lufs-readout"]');
     if (fill) fill.style.width = `${Math.min(100, Math.round(peak * 105))}%`;
     if (txt) {
-      const lufs = rms > 1e-6 ? (20 * Math.log10(rms) - 0.691).toFixed(1) : '−∞';
-      txt.textContent = `${lufs} LUFS`;
+      const rmsDb = rms > 1e-6 ? (20 * Math.log10(rms)).toFixed(1) : '−∞';
+      txt.textContent = `${rmsDb} dB RMS`;
     }
   });
 }
 
 export function initStudioAudioAndMixer(): void {
+  if (initialized) return;
+  initialized = true;
   try {
     const { audioContext, instrumentManager, generalVolumeGainNode } = audioEngine.nodes();
     for (const [name, prog, art, period, bright] of BUILTIN_STUDIO_INSTRUMENTS) {
@@ -671,6 +840,15 @@ export function initStudioAudioAndMixer(): void {
         }),
       );
     }
+    audioEngine.setChannelMixProvider((inst) => {
+      const ch = getChannelMixSnapshot(inst);
+      return {
+        audible: isChannelAudible(inst),
+        gain: ch.gain ?? 1,
+        pan: ch.pan ?? 0,
+        isStudioDsp: isStudioDspInstrument(inst),
+      };
+    });
     eventBus.emit('instruments:changed');
     // Warm up the Rust AudioWorklet gently after the first user gesture unlocks audio.
     const warm = () => {
@@ -685,21 +863,13 @@ export function initStudioAudioAndMixer(): void {
 
   setBeforeHistoryAction(flushPendingMixSnapshot);
   adoptMixFromActiveModule();
+  onPlayerBridgeReady(() => adoptMixFromActiveModule());
   eventBus.on('score:mutated', ({ reason }) => {
-    if (reason !== 'mix') adoptMixFromActiveModule();
+    if (reason !== 'mix:panel' && reason !== 'mix') adoptMixFromActiveModule();
   });
   eventBus.on('history:restored', () => adoptMixFromActiveModule());
   eventBus.on('mixer:toggle', (opts) => toggleStudioMixer(opts?.open));
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && modalEl) {
-      const modals = document.querySelectorAll<HTMLElement>('.rmt-modal-backdrop.open');
-      if (modals.length === 0 || modals[modals.length - 1] === modalEl) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        toggleStudioMixer(false);
-        return;
-      }
-    }
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) return;
     if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey) {

@@ -103,13 +103,27 @@ for (const shape of CHORD_SHAPES) {
         const mod = await Module.loadFromJSON(res.score);
         mod.evaluateModule();
         const baseHz = X.toNumber(mod.baseNote.getExactVariable('frequency')!);
-        const octs = new Array<number>(shape.tet12.length).fill(0);
-        if (voicing === 'drop-2' && shape.tet12.length >= 3) octs[shape.tet12.length - 2] -= 1;
-        else if (voicing === 'bass-triad') octs[0] -= 1;
-        for (let i = 0; i < inv; i++) octs[i] += 1;
-        for (let i = 0; i < shape.tet12.length; i++) {
+        // Invert sorted voices first (avoiding unisons on wide chords), then apply drop-2 / bass-triad.
+        const steps: readonly number[] = shape.tet12;
+        const count = steps.length;
+        const octs = new Array<number>(count).fill(0);
+        const order = Array.from({ length: count }, (_, i) => i).sort((a, b) => steps[a] - steps[b] || a - b);
+        if (inv > 0) {
+          const bass = steps[order[inv]];
+          const collides = (idx: number): boolean => steps.some((s: number, j: number) => j !== idx && s + octs[j] * 12 === steps[idx] + octs[idx] * 12);
+          for (let i = 0; i < inv; i++) {
+            const idx = order[i];
+            while (steps[idx] + octs[idx] * 12 <= bass || collides(idx)) octs[idx] += 1;
+          }
+        }
+        const invOrder = Array.from({ length: count }, (_, i) => i).sort(
+          (a, b) => (steps[a] + octs[a] * 12) - (steps[b] + octs[b] * 12) || a - b,
+        );
+        if (voicing === 'drop-2' && count >= 3) octs[invOrder[count - 2]] -= 1;
+        else if (voicing === 'bass-triad') octs[invOrder[0]] -= 1;
+        for (let i = 0; i < count; i++) {
           const gotCents = 1200 * Math.log2(X.toNumber(mod.notes[i + 1].getExactVariable('frequency')!) / baseHz);
-          const wantCents = (shape.tet12[i] + octs[i] * 12) * 100;
+          const wantCents = (steps[i] + octs[i] * 12) * 100;
           assert.ok(Math.abs(gotCents - wantCents) < 1e-4, `${shape.id} tet-12 ${voicing} inv=${inv} note ${i + 1}: got ${gotCents.toFixed(2)}¢ want ${wantCents}¢`);
         }
         voicingChecks++;
@@ -132,11 +146,25 @@ for (const shape of CHORD_SHAPES) {
     mod.evaluateModule();
     const baseHz = X.toNumber(mod.baseNote.getExactVariable('frequency')!);
     const stepCents = 1200 * Math.log2(3) / 13;
-    for (let i = 0; i < shape.bp13.length; i++) {
+    const bpSteps = shape.bp13;
+    const bpOrder = Array.from({ length: bpSteps.length }, (_, i) => i).sort((a, b) => bpSteps[a] - bpSteps[b] || a - b);
+    const bpShifts = new Array<number>(bpSteps.length).fill(0);
+    if (bpSteps.length > 1) {
+      const idx = bpOrder[0];
+      const bass = bpSteps[bpOrder[1]];
+      while (
+        bpSteps[idx] + bpShifts[idx] * 13 <= bass
+        || bpSteps.some((s, j) => j !== idx && s + bpShifts[j] * 13 === bpSteps[idx] + bpShifts[idx] * 13)
+      ) {
+        bpShifts[idx] += 1;
+      }
+    }
+    for (let i = 0; i < bpSteps.length; i++) {
       const gotCents = 1200 * Math.log2(X.toNumber(mod.notes[i + 1].getExactVariable('frequency')!) / baseHz);
-      const wantCents = (shape.bp13[i] + (i === 0 ? 13 : 0)) * stepCents;
+      const wantCents = (bpSteps[i] + bpShifts[i] * 13) * stepCents;
       assert.ok(Math.abs(gotCents - wantCents) < 1e-4, `${shape.id} bp-13 inv=1 note ${i + 1}: got ${gotCents.toFixed(2)}¢ want ${wantCents.toFixed(2)}¢`);
     }
+    assert.ok(res.ratioLabel.includes('13-ED3'), `${shape.id} under tet-12 should report 13-ED3 label, got ${res.ratioLabel}`);
     voicingChecks++;
   }
 }
