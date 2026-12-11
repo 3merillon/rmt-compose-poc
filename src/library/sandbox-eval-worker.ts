@@ -28,11 +28,14 @@ export type SandboxEvalResponse =
   | {
       ok: true;
       mode: 'audition';
-      notes: Array<{ startSec: number; durSec: number; freqHz: number; instrument?: string }>;
+      notes: Array<{ startSec: number; durSec: number; freqHz: number; amp: number; instrument?: string }>;
     }
   | { ok: false; error: string };
 
 const MAX_STATS_WARNINGS = 20;
+const AUDITION_MIN_HZ = 27.5;
+const AUDITION_MAX_HZ = 8000;
+const AUDITION_MIN_DUR_SEC = 0.02;
 
 self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
   const payload = ev.data;
@@ -51,8 +54,19 @@ self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
     const mod = await Module.loadFromJSON(score);
     mod.evaluateModule();
 
+    if (evalErrors.some((e) => /cycle/i.test(e))) {
+      const res: SandboxEvalResponse = { ok: false, error: 'Dependency cycle detected — cyclic modules cannot be uploaded.' };
+      self.postMessage(res);
+      return;
+    }
+
     if (mode === 'audition') {
-      const notes: Array<{ startSec: number; durSec: number; freqHz: number; instrument?: string }> = [];
+      const rawBaseAmp = mod.baseNote?.hasExpression('amplitude')
+        ? X.toNumber(mod.baseNote.getExactVariable('amplitude'), 1)
+        : 1;
+      const baseAmp = Number.isFinite(rawBaseAmp) ? Math.max(0, Math.min(1, rawBaseAmp)) : 1;
+      const baseInst = mod.baseNote?.properties.instrument ?? undefined;
+      const notes: Array<{ startSec: number; durSec: number; freqHz: number; amp: number; instrument?: string }> = [];
       for (const key of Object.keys(mod.notes)) {
         const nid = Number(key);
         if (nid === 0) continue;
@@ -62,20 +76,22 @@ self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
         const s = X.toNumber(note.getExactVariable('startTime'), NaN);
         const d = X.toNumber(note.getExactVariable('duration'), NaN);
         if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d)) continue;
+        if (f < AUDITION_MIN_HZ || f > AUDITION_MAX_HZ || d < AUDITION_MIN_DUR_SEC) continue;
+        const rawAmp = note.hasExpression('amplitude')
+          ? X.toNumber(note.getExactVariable('amplitude'), NaN)
+          : baseAmp;
+        if (!Number.isFinite(rawAmp)) continue;
+        const amp = Math.max(0, Math.min(1, rawAmp));
+        if (amp <= 0) continue;
         notes.push({
           startSec: s,
           durSec: d,
           freqHz: f,
-          instrument: note.properties.instrument ?? undefined,
+          amp,
+          instrument: note.properties.instrument ?? baseInst,
         });
       }
       const res: SandboxEvalResponse = { ok: true, mode: 'audition', notes };
-      self.postMessage(res);
-      return;
-    }
-
-    if (evalErrors.some((e) => /cycle/i.test(e))) {
-      const res: SandboxEvalResponse = { ok: false, error: 'Dependency cycle detected — cyclic modules cannot be uploaded.' };
       self.postMessage(res);
       return;
     }

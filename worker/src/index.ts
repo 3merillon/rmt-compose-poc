@@ -1,29 +1,57 @@
 /**
- * RMT Compose v3 Community Library Hub — Cloudflare Worker (D1 + optional R2).
+ * RMT Compose v3 Unsupervised Community Library Hub — Cloudflare Worker (D1 + optional R2).
  *
- * All uploaded modules pass bounded streaming UTF-8 read, strict CSRF/Origin/session
- * auth, fixed-window atomic rate limiting, optional fail-closed Turnstile verification,
- * hash banlist, and fuel-capped canonical AST re-serialization before immutable
- * content-addressed storage in R2 (or the D1 `module_blobs` fallback when `BUCKET`
- * is not bound yet).
+ * Security & privacy invariants:
+ *   1. Fail-closed operational modes (`HUB_MODE`: `'off'` | `'read_only'` | `'public'`),
+ *      with Bearer-authenticated `/api/v1/admin/*` operator routes active in all modes.
+ *   2. Zero-free-form-text public surface: deterministic musicological titles, opaque
+ *      vowel-free `m-...` slugs, strict allowlist tags, and `X-Robots-Tag: noindex, nofollow, noarchive`
+ *      on every response. Author-private `privateTitle` / `privateNotes` are returned ONLY
+ *      to the authenticated author on `GET /api/v1/my/modules`.
+ *   3. Zero PII stored: OAuth callbacks verify email verification + GitHub account age,
+ *      immediately discard raw emails/names/logins/avatars, key accounts by
+ *      `HMAC-SHA256(SUBJECT_HMAC_SECRET, provider + ":" + subject)`, assign deterministic
+ *      musical pseudonyms, and enforce permanent non-PII erasure tombstones.
+ *   4. Mandatory `CC0-1.0` public-domain dedication logged in `publish_consents`, fail-closed
+ *      Turnstile verification, progressive atomic upload quotas + hourly global circuit breaker,
+ *      dual exact (`sha256`) + structural (`structure_sha256`) deduplication & hash banlist,
+ *      author-diverse keyset cursor pagination, and grief-proof distinct-subject/distinct-IP
+ *      auto-quarantine.
  */
-import { MAX_UPLOAD_BYTES, parseSafeJson, readBoundedUtf8, sanitizePlainText, validateAndCanonicalizeScore } from './validator.ts';
+import {
+  ALLOWED_PUBLIC_TAGS,
+  MAX_UPLOAD_BYTES,
+  PUBLIC_HUB_CONSENT_VERSION,
+  PUBLIC_HUB_LICENSE,
+  PUBLIC_MAX_SCORE_BYTES,
+  computeStructureSha256,
+  isAllowedPublicKind,
+  isAllowedReportReason,
+  parseSafeJson,
+  readBoundedUtf8,
+  sanitizePlainText,
+  sha256Hex,
+  validateAndCanonicalizeScore,
+  validatePublicTags,
+  type HubMode,
+  type PublicHubTag,
+} from './validator.ts';
 
 // Minimal structural interfaces so the Worker stays strict without generated binding types.
-interface D1Prepared {
+export interface D1Prepared {
   bind: (...values: unknown[]) => D1Prepared;
   first: <T = Record<string, unknown>>() => Promise<T | null>;
   all: <T = Record<string, unknown>>() => Promise<{ results: T[] }>;
   run: () => Promise<{ success: boolean }>;
 }
-interface D1DatabaseLike {
+export interface D1DatabaseLike {
   prepare: (sql: string) => D1Prepared;
   batch?: (statements: D1Prepared[]) => Promise<unknown[]>;
 }
-interface R2ObjectBodyLike {
+export interface R2ObjectBodyLike {
   text: () => Promise<string>;
 }
-interface R2BucketLike {
+export interface R2BucketLike {
   head: (key: string) => Promise<unknown | null>;
   get: (key: string) => Promise<R2ObjectBodyLike | null>;
   put: (key: string, value: string | Uint8Array, opts?: { httpMetadata?: { contentType?: string } }) => Promise<void>;
@@ -33,42 +61,64 @@ interface R2BucketLike {
 export interface Env {
   DB: D1DatabaseLike;
   BUCKET?: R2BucketLike;
+  HUB_MODE?: string;
   PUBLIC_HUB_ENABLED?: string;
-  TRUST_AUTO_PROMOTE?: string;
-  MAX_PENDING_PER_USER?: string;
-  MAX_PENDING_GLOBAL?: string;
+  BLOB_STORAGE_MODE?: string;
   D1_TOTAL_BLOB_MAX_BYTES?: string;
+  GLOBAL_MAX_UPLOADS_PER_HOUR?: string;
+  MAX_UPLOADS_PER_HOUR?: string;
+  MIN_GITHUB_ACCOUNT_AGE_DAYS?: string;
+  QUARANTINE_DISTINCT_REPORTERS?: string;
+  MIN_REPORTER_AGE_HOURS?: string;
+  MAX_QUARANTINED_GLOBAL?: string;
+  SUBJECT_HMAC_SECRET?: string;
   IP_HASH_SECRET?: string;
+  ADMIN_API_TOKEN?: string;
   ALLOWED_ORIGIN: string;
   PUBLIC_APP_URL: string;
-  MAX_UPLOADS_PER_HOUR: string;
-  TRUST_APPROVAL_THRESHOLD: string;
   ALLOW_LOCAL_DEV_ORIGIN?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_HOSTNAMES?: string;
+  TURNSTILE_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
-  TURNSTILE_SECRET?: string;
+  // Retained optional legacy vars for backward-compatible test fixtures:
+  TRUST_AUTO_PROMOTE?: string;
+  TRUST_APPROVAL_THRESHOLD?: string;
+  MAX_PENDING_PER_USER?: string;
+  MAX_PENDING_GLOBAL?: string;
 }
 
-export const D1_BLOB_MAX_BYTES = 900_000;
+export type BlobStorageMode = 'auto' | 'd1' | 'r2';
+
+export const D1_BLOB_MAX_BYTES = PUBLIC_MAX_SCORE_BYTES; // 256 KiB public canonical score cap
 const DEFAULT_D1_TOTAL_BLOB_MAX_BYTES = 400_000_000;
-const DEFAULT_MAX_PENDING_PER_USER = 5;
-const DEFAULT_MAX_PENDING_GLOBAL = 200;
+const DEFAULT_GLOBAL_MAX_UPLOADS_PER_HOUR = 60;
+const DEFAULT_MAX_UPLOADS_PER_HOUR = 6;
+const DEFAULT_MIN_GITHUB_ACCOUNT_AGE_DAYS = 14;
+const DEFAULT_QUARANTINE_DISTINCT_REPORTERS = 4;
+const DEFAULT_MIN_REPORTER_AGE_HOURS = 72;
+const DEFAULT_MAX_QUARANTINED_GLOBAL = 200;
+
 const TURNSTILE_ACTION = 'publish_module';
-const MAX_LIST_READS_PER_HOUR = 240;
-const MAX_MODULE_READS_PER_HOUR = 300;
-const MAX_REPORTS_PER_HOUR = 20;
+const MAX_LIST_READS_PER_HOUR = 360;
+const MAX_MODULE_READS_PER_HOUR = 480;
 const MAX_AUTH_STARTS_PER_HOUR = 30;
+const MAX_AUTH_CALLBACKS_PER_HOUR = 60;
 const MAX_STARS_PER_HOUR = 120;
+const MAX_REPORTS_PER_HOUR_SUB = 5;
+const MAX_REPORTS_PER_DAY_SUB = 15;
+const MAX_REPORTS_PER_HOUR_IP = 8;
+const MAX_PER_AUTHOR_PAGE = 2;
+
 const OAUTH_STATE_TTL_SEC = 600;
 const SESSION_TTL_SEC = 14 * 24 * 60 * 60;
-const ALLOWED_KINDS = new Set(['piece', 'module', 'progression', 'chord', 'interval', 'scale']);
-const ALLOWED_LICENSES = new Set(['CC0-1.0', 'CC-BY-4.0', 'CC-BY-SA-4.0']);
-const ALLOWED_REASONS = new Set(['copyright_dmca', 'spam', 'abusive_metadata', 'performance_dos', 'other']);
-const ASSIGNABLE_ROLES = new Set<AuthedUser['role']>(['user', 'trusted', 'moderator']);
+const RATE_LIMIT_RETENTION_SEC = 172_800; // 48h so 24h rolling quota windows survive housekeeping
+
+const ALLOWED_PUBLIC_TAG_SET: ReadonlySet<string> = new Set<string>(ALLOWED_PUBLIC_TAGS);
+
 const LOCAL_DEV_ORIGINS = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
@@ -81,13 +131,166 @@ const SESSION_COOKIE_LOCAL = 'rmt_hub_session';
 const OAUTH_STATE_COOKIE_HTTPS = '__Host-rmt_hub_oauth_state';
 const OAUTH_STATE_COOKIE_LOCAL = 'rmt_hub_oauth_state';
 
-function isHubEnabled(env: Pick<Env, 'PUBLIC_HUB_ENABLED'>): boolean {
-  return env.PUBLIC_HUB_ENABLED === 'true';
+const OPAQUE_SLUG_ALPHABET = '0123456789bcdfghjkmnpqrstvwxz'; // 29 vowel-free chars
+
+const MUSICAL_ADJECTIVES: readonly string[] = [
+  'amber', 'crystal', 'velvet', 'silver', 'golden', 'lunar', 'harmonic', 'pure',
+  'resonant', 'lucid', 'gentle', 'cobalt', 'radiant', 'serene', 'bright', 'mellow',
+  'warm', 'clear', 'vivid', 'quiet', 'deep', 'lyric', 'aerial', 'airy',
+  'woven', 'opaline', 'indigo', 'coral', 'emerald', 'ivory', 'copper', 'bronze',
+  'azure', 'violet', 'ochre', 'jade', 'pearl', 'satin', 'modal', 'tonal',
+  'choral', 'chamber', 'rustic', 'noble', 'nimble', 'fluid', 'steady', 'even',
+  'tempered', 'just', 'prime', 'septimal', 'undecimal', 'tridecimal', 'acoustic', 'spectral',
+  'stellar', 'solar', 'vernal', 'autumnal', 'boreal', 'calm', 'crisp', 'silken',
+] as const;
+
+const MUSICAL_NOUNS: readonly string[] = [
+  'comma', 'cadence', 'fifth', 'canon', 'octave', 'ratio', 'chord', 'lattice',
+  'overtone', 'prelude', 'drone', 'motet', 'fugue', 'etude', 'sonata', 'nocturne',
+  'chorale', 'aria', 'ostinato', 'arpeggio', 'triad', 'tetrad', 'dyad', 'unison',
+  'fourth', 'sixth', 'seventh', 'ninth', 'eleventh', 'twelfth', 'timbre', 'partial',
+  'undertone', 'cent', 'schisma', 'temperament', 'monochord', 'clavichord', 'organum', 'cantus',
+  'descant', 'counterpoint', 'ricercar', 'toccata', 'fantasia', 'passacaglia', 'chaconne', 'sarabande',
+  'gavotte', 'minuet', 'rondo', 'scherzo', 'ballade', 'caprice', 'invention', 'partita',
+  'suite', 'measure', 'pulse', 'meter', 'tempo', 'phrase', 'voicing', 'consonance',
+] as const;
+
+export function resolveHubMode(env: Pick<Env, 'HUB_MODE' | 'PUBLIC_HUB_ENABLED'>): HubMode {
+  if (env.HUB_MODE === undefined || env.HUB_MODE.trim() === '') {
+    return env.PUBLIC_HUB_ENABLED === 'true' ? 'public' : 'off';
+  }
+  const normalized = env.HUB_MODE.trim();
+  if (normalized === 'public' || normalized === 'read_only' || normalized === 'off') {
+    return normalized;
+  }
+  return 'off';
+}
+
+function resolveBlobStorageConfig(
+  env: Pick<Env, 'BLOB_STORAGE_MODE' | 'BUCKET'>,
+): { valid: boolean; mode: BlobStorageMode; backend: 'r2' | 'd1' } {
+  const raw = (env.BLOB_STORAGE_MODE ?? '').trim();
+  const mode: BlobStorageMode | null =
+    raw === '' || raw === 'auto' ? 'auto' : raw === 'd1' ? 'd1' : raw === 'r2' ? 'r2' : null;
+  if (mode === null) {
+    return { valid: false, mode: 'auto', backend: env.BUCKET ? 'r2' : 'd1' };
+  }
+  if (mode === 'r2') {
+    return { valid: Boolean(env.BUCKET), mode: 'r2', backend: 'r2' };
+  }
+  if (mode === 'd1') {
+    return { valid: true, mode: 'd1', backend: 'd1' };
+  }
+  return { valid: true, mode: 'auto', backend: env.BUCKET ? 'r2' : 'd1' };
+}
+
+export function isTurnstileMisconfigured(
+  env: Pick<Env, 'TURNSTILE_SECRET' | 'TURNSTILE_SITE_KEY' | 'HUB_MODE' | 'PUBLIC_HUB_ENABLED'>,
+): boolean {
+  const hasSecret = Boolean(env.TURNSTILE_SECRET && env.TURNSTILE_SECRET.trim());
+  const hasSiteKey = Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SITE_KEY.trim());
+  if (hasSecret !== hasSiteKey) return true;
+  if (resolveHubMode(env) === 'public') return !hasSecret || !hasSiteKey;
+  return false;
+}
+
+interface PublicReadiness {
+  allReady: boolean;
+  turnstileReady: boolean;
+  subjectHmacReady: boolean;
+  storageReady: boolean;
+  storageBackend: 'r2' | 'd1';
+}
+
+function evaluatePublicReadiness(env: Env): PublicReadiness {
+  const hasSecret = Boolean(env.TURNSTILE_SECRET && env.TURNSTILE_SECRET.trim());
+  const hasSiteKey = Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SITE_KEY.trim());
+  const turnstileReady = hasSecret && hasSiteKey;
+  const subjectHmacReady = Boolean(env.SUBJECT_HMAC_SECRET && env.SUBJECT_HMAC_SECRET.trim().length >= 32);
+  const storageCfg = resolveBlobStorageConfig(env);
+  const storageReady = storageCfg.valid;
+  return {
+    allReady: turnstileReady && subjectHmacReady && storageReady,
+    turnstileReady,
+    subjectHmacReady,
+    storageReady,
+    storageBackend: storageCfg.backend,
+  };
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : fallback;
+}
+
+function parseNonNegInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
+}
+
+function parseSqliteUtcMs(ts: string | null | undefined): number {
+  if (!ts || typeof ts !== 'string') return NaN;
+  const trimmed = ts.trim();
+  if (!trimmed) return NaN;
+  const iso = trimmed.includes('T')
+    ? (trimmed.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(trimmed) ? trimmed : `${trimmed}Z`)
+    : `${trimmed.replace(' ', 'T')}Z`;
+  return Date.parse(iso);
+}
+
+export async function computeSubjectHmac(
+  secret: string,
+  provider: 'github' | 'google',
+  subject: string,
+): Promise<string> {
+  const cleanSecret = secret.trim();
+  if (cleanSecret.length < 32) {
+    throw new Error('SUBJECT_HMAC_SECRET must be at least 32 characters.');
+  }
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(cleanSecret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(`${provider}:${subject}`));
+  const bytes = new Uint8Array(sig);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export function deriveMusicalPseudonym(subjectHmacHex: string, attempt = 0): string {
+  const cleaned = subjectHmacHex.trim().toLowerCase().replace(/[^0-9a-f]/g, '');
+  const padded = (cleaned + 'a5f09c3e7b1d4826e0c9b3a7').slice(0, 24);
+  const w0 = parseInt(padded.slice(0, 8), 16) >>> 0;
+  const w1 = parseInt(padded.slice(8, 16), 16) >>> 0;
+  const w2 = parseInt(padded.slice(16, 24), 16) >>> 0;
+  const step = Math.max(0, Math.trunc(attempt));
+  const adj = MUSICAL_ADJECTIVES[(w0 + step * 17) & 63];
+  const noun = MUSICAL_NOUNS[(w1 + step * 29) & 63];
+  const num = 1000 + ((w2 + step * 7919) % 9000);
+  return `${adj}-${noun}-${num}`;
+}
+
+export function makeOpaqueSlug(): string {
+  const chars: string[] = [];
+  const limit = OPAQUE_SLUG_ALPHABET.length * 8; // 232 -> unbiased mod 29
+  const buf = new Uint8Array(32);
+  while (chars.length < 16) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && chars.length < 16; i++) {
+      if (buf[i] < limit) {
+        chars.push(OPAQUE_SLUG_ALPHABET[buf[i] % OPAQUE_SLUG_ALPHABET.length]);
+      }
+    }
+  }
+  return `m-${chars.join('')}`;
 }
 
 async function execBatch(db: D1DatabaseLike, statements: D1Prepared[]): Promise<void> {
@@ -99,10 +302,6 @@ async function execBatch(db: D1DatabaseLike, statements: D1Prepared[]): Promise<
   for (const stmt of statements) await stmt.run();
 }
 
-function getSessionCookieName(env: Pick<Env, 'ALLOW_LOCAL_DEV_ORIGIN'>, req: Request): string {
-  return isLocalDevHttp(env, req) ? SESSION_COOKIE_LOCAL : SESSION_COOKIE_HTTPS;
-}
-
 function isLocalDevHttp(env: Pick<Env, 'ALLOW_LOCAL_DEV_ORIGIN'>, req: Request): boolean {
   const reqUrl = new URL(req.url);
   return (
@@ -112,22 +311,25 @@ function isLocalDevHttp(env: Pick<Env, 'ALLOW_LOCAL_DEV_ORIGIN'>, req: Request):
   );
 }
 
+function getSessionCookieName(env: Pick<Env, 'ALLOW_LOCAL_DEV_ORIGIN'>, req: Request): string {
+  return isLocalDevHttp(env, req) ? SESSION_COOKIE_LOCAL : SESSION_COOKIE_HTTPS;
+}
+
 function getOAuthStateCookieName(env: Pick<Env, 'ALLOW_LOCAL_DEV_ORIGIN'>, req: Request): string {
   return isLocalDevHttp(env, req) ? OAUTH_STATE_COOKIE_LOCAL : OAUTH_STATE_COOKIE_HTTPS;
 }
 
-function buildOAuthStateCookie(env: Pick<Env, 'ALLOW_LOCAL_DEV_ORIGIN'>, req: Request, value: string, maxAgeSec: number): string {
+function buildOAuthStateCookie(
+  env: Pick<Env, 'ALLOW_LOCAL_DEV_ORIGIN'>,
+  req: Request,
+  value: string,
+  maxAgeSec: number,
+): string {
   const name = getOAuthStateCookieName(env, req);
   if (isLocalDevHttp(env, req)) {
     return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
   }
   return `${name}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAgeSec}`;
-}
-
-export function isTurnstileMisconfigured(env: Pick<Env, 'TURNSTILE_SECRET' | 'TURNSTILE_SITE_KEY'>): boolean {
-  const hasSecret = Boolean(env.TURNSTILE_SECRET && env.TURNSTILE_SECRET.trim());
-  const hasSiteKey = Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SITE_KEY.trim());
-  return hasSecret !== hasSiteKey;
 }
 
 export function getAllowedOrigins(env: Pick<Env, 'ALLOWED_ORIGIN' | 'ALLOW_LOCAL_DEV_ORIGIN'>): string[] {
@@ -180,12 +382,8 @@ export function buildSessionCookie(
   appOrigin?: string,
 ): string {
   const reqUrl = new URL(req.url);
-  const isLocalHttp =
-    reqUrl.protocol === 'http:' &&
-    (reqUrl.hostname === 'localhost' || reqUrl.hostname === '127.0.0.1') &&
-    env.ALLOW_LOCAL_DEV_ORIGIN === 'true';
   const cookieName = getSessionCookieName(env, req);
-  if (isLocalHttp) {
+  if (isLocalDevHttp(env, req)) {
     return `${cookieName}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
   }
   const targetRaw = appOrigin || req.headers.get('Origin') || getDefaultAppUrl(env);
@@ -228,14 +426,14 @@ export async function verifyTurnstile(
   ip: string | null,
   fetchImpl: typeof fetch = fetch,
 ): Promise<boolean> {
-  if (!env.TURNSTILE_SECRET) {
-    return !(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SITE_KEY.trim());
-  }
+  // Fail-closed: Turnstile verification NEVER returns true when TURNSTILE_SECRET is missing or empty.
+  const secret = env.TURNSTILE_SECRET?.trim() ?? '';
+  if (!secret) return false;
   if (env.TURNSTILE_SITE_KEY !== undefined && !env.TURNSTILE_SITE_KEY.trim()) return false;
   if (typeof token !== 'string' || token.length === 0 || token.length > 2048) return false;
   const expectedHostnames = getExpectedTurnstileHostnames(env);
   if (expectedHostnames.size === 0) return false;
-  const form = new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: token });
+  const form = new URLSearchParams({ secret, response: token });
   if (ip) form.set('remoteip', ip);
   try {
     const resp = await fetchImpl('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
@@ -261,35 +459,62 @@ async function writeCanonicalBlob(
   sha256: string,
   canonicalJson: string,
   byteLength: number,
-): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
-  if (env.BUCKET) {
-    if (!(await env.BUCKET.head(r2Key))) {
-      await env.BUCKET.put(r2Key, canonicalJson, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
-    }
-    return { ok: true };
-  }
-  if (byteLength > D1_BLOB_MAX_BYTES) {
+): Promise<{ ok: true } | { ok: false; status: number; code: string; error: string }> {
+  if (byteLength > PUBLIC_MAX_SCORE_BYTES) {
     return {
       ok: false,
       status: 413,
-      error: `Score exceeds current D1 fallback storage cap (${Math.round(byteLength / 1024)} KB > ${Math.round(D1_BLOB_MAX_BYTES / 1024)} KB). Enable and bind the R2 BUCKET for scores up to 2 MiB.`,
+      code: 'PAYLOAD_TOO_LARGE',
+      error: `Canonical score exceeds ${PUBLIC_MAX_SCORE_BYTES} bytes.`,
     };
   }
-  const existing = await env.DB.prepare('SELECT 1 FROM module_blobs WHERE sha256 = ?').bind(sha256).first();
-  if (existing) return { ok: true };
-  const maxTotalBytes = parsePositiveInt(env.D1_TOTAL_BLOB_MAX_BYTES, DEFAULT_D1_TOTAL_BLOB_MAX_BYTES);
-  const sumRow = await env.DB.prepare('SELECT COALESCE(SUM(byte_len), 0) AS total FROM module_blobs')
-    .first<{ total: number }>();
-  if (Number(sumRow?.total ?? 0) + byteLength > maxTotalBytes) {
+  const storageCfg = resolveBlobStorageConfig(env);
+  if (!storageCfg.valid) {
     return {
       ok: false,
-      status: 507,
-      error: 'Hub storage capacity limit reached. Please try again later.',
+      status: 503,
+      code: 'STORAGE_MISCONFIGURED',
+      error: 'Hub blob storage backend is misconfigured.',
     };
   }
+  if (storageCfg.backend === 'r2') {
+    if (!env.BUCKET) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'STORAGE_MISCONFIGURED',
+        error: 'R2 storage mode requires a bound BUCKET.',
+      };
+    }
+    if (!(await env.BUCKET.head(r2Key))) {
+      await env.BUCKET.put(r2Key, canonicalJson, {
+        httpMetadata: { contentType: 'application/json; charset=utf-8' },
+      });
+    }
+    return { ok: true };
+  }
+
+  const existing = await env.DB.prepare('SELECT 1 AS ok FROM module_blobs WHERE sha256 = ?')
+    .bind(sha256).first<{ ok: number }>();
+  if (existing) return { ok: true };
+
+  const maxTotalBytes = parsePositiveInt(env.D1_TOTAL_BLOB_MAX_BYTES, DEFAULT_D1_TOTAL_BLOB_MAX_BYTES);
   await env.DB.prepare(
-    'INSERT OR IGNORE INTO module_blobs (sha256, canonical_json, byte_len) VALUES (?, ?, ?)',
-  ).bind(sha256, canonicalJson, byteLength).run();
+    `INSERT OR IGNORE INTO module_blobs (sha256, canonical_json, byte_len)
+     SELECT ?, ?, ?
+     WHERE (SELECT COALESCE(SUM(byte_len), 0) FROM module_blobs) + ? <= ?`,
+  ).bind(sha256, canonicalJson, byteLength, byteLength, maxTotalBytes).run();
+
+  const verified = await env.DB.prepare('SELECT 1 AS ok FROM module_blobs WHERE sha256 = ?')
+    .bind(sha256).first<{ ok: number }>();
+  if (!verified) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'STORAGE_CAP_REACHED',
+      error: 'Hub storage capacity limit reached; uploads temporarily paused.',
+    };
+  }
   return { ok: true };
 }
 
@@ -323,18 +548,28 @@ async function gcOrphanedBlobs(env: Env, shas: Iterable<string>): Promise<void> 
 }
 
 async function readCanonicalBlob(env: Env, r2Key: string, sha256: string): Promise<string | null> {
-  if (env.BUCKET) {
+  const storageCfg = resolveBlobStorageConfig(env);
+  if (storageCfg.backend === 'r2' && env.BUCKET) {
+    const obj = await env.BUCKET.get(r2Key);
+    if (obj) return obj.text();
+    if (storageCfg.mode === 'r2') return null;
+  }
+  if (storageCfg.mode !== 'r2') {
+    const row = await env.DB.prepare('SELECT canonical_json FROM module_blobs WHERE sha256 = ?')
+      .bind(sha256).first<{ canonical_json: string }>();
+    if (row) return row.canonical_json;
+  }
+  if (env.BUCKET && storageCfg.backend !== 'r2') {
     const obj = await env.BUCKET.get(r2Key);
     if (obj) return obj.text();
   }
-  const row = await env.DB.prepare('SELECT canonical_json FROM module_blobs WHERE sha256 = ?')
-    .bind(sha256).first<{ canonical_json: string }>();
-  return row ? row.canonical_json : null;
+  return null;
 }
 
 function baseHeaders(env: Env, reqOrigin: string | null): Headers {
   const h = new Headers({
     'X-Content-Type-Options': 'nosniff',
+    'X-Robots-Tag': 'noindex, nofollow, noarchive',
     'Referrer-Policy': 'no-referrer',
     'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
     'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; sandbox",
@@ -345,16 +580,25 @@ function baseHeaders(env: Env, reqOrigin: string | null): Headers {
     h.set('Access-Control-Allow-Origin', reqOrigin);
     h.set('Access-Control-Allow-Credentials', 'true');
     h.set('Access-Control-Allow-Headers', 'Content-Type, X-CSRF-Token');
-    h.set('Access-Control-Allow-Methods', isHubEnabled(env) ? 'GET, HEAD, POST, DELETE, OPTIONS' : 'GET, HEAD, OPTIONS');
+    h.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
+    h.set('Access-Control-Expose-Headers', 'Retry-After');
     h.set('Access-Control-Max-Age', '86400');
   }
   return h;
 }
 
-function jsonResp(env: Env, req: Request, status: number, body: unknown, extraHeaders?: Record<string, string>): Response {
+function jsonResp(
+  env: Env,
+  req: Request,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): Response {
   const h = baseHeaders(env, req.headers.get('Origin'));
   h.set('Content-Type', 'application/json; charset=utf-8');
-  if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) h.set(k, v);
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) h.set(k, v);
+  }
   return new Response(JSON.stringify(body), { status, headers: h });
 }
 
@@ -364,21 +608,21 @@ function randomTokenHex(bytes = 32): string {
   return [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function hashIp(env: Pick<Env, 'IP_HASH_SECRET'>, ip: string | null | undefined): Promise<string> {
+export async function hashIp(env: Pick<Env, 'IP_HASH_SECRET'>, ip: string | null | undefined): Promise<string> {
   const raw = (ip || 'unknown').trim() || 'unknown';
   const prefix = env.IP_HASH_SECRET || 'rmt-ip-v1:';
-  return (await sha256Hex(`${prefix}${raw}`)).slice(0, 32);
+  return (await sha256Hex(`${prefix}:${raw}`)).slice(0, 32);
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+export function constantTimeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  const len = Math.max(ab.length, bb.length);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  }
   return diff === 0;
 }
 
@@ -416,8 +660,32 @@ function clampIntQuery(raw: string | null, fallback: number, min: number, max: n
   return Math.max(min, Math.min(max, Math.trunc(n)));
 }
 
+function filterAllowedTagsCsv(rawCsv: unknown): PublicHubTag[] {
+  if (typeof rawCsv !== 'string' || !rawCsv) return [];
+  const out: PublicHubTag[] = [];
+  const seen = new Set<string>();
+  for (const part of rawCsv.split(',')) {
+    const norm = part.trim().toLowerCase();
+    if (norm && ALLOWED_PUBLIC_TAG_SET.has(norm) && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm as PublicHubTag);
+    }
+  }
+  return out;
+}
+
+function parseStatsJsonSafe(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== 'string' || !raw) return {};
+  try {
+    const val: unknown = JSON.parse(raw);
+    return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
 async function purgeExpiredRows(env: Env): Promise<void> {
-  const cutoffSec = Math.floor(Date.now() / 1000) - 7200;
+  const cutoffSec = Math.floor(Date.now() / 1000) - RATE_LIMIT_RETENTION_SEC;
   try {
     await env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= datetime('now')").run();
     await env.DB.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')").run();
@@ -427,12 +695,82 @@ async function purgeExpiredRows(env: Env): Promise<void> {
   }
 }
 
+export async function runScheduledGc(env: Env): Promise<void> {
+  await purgeExpiredRows(env);
+  // Scrub hashed reporter IPs after retention windows (30d resolved/dismissed, 90d open)
+  await env.DB.prepare(
+    `UPDATE reports
+     SET reporter_ip_hash = ''
+     WHERE reporter_ip_hash != ''
+       AND status IN ('resolved', 'dismissed')
+       AND created_at <= datetime('now', '-30 days')`,
+  ).run();
+  await env.DB.prepare(
+    `UPDATE reports
+     SET reporter_ip_hash = ''
+     WHERE reporter_ip_hash != ''
+       AND status = 'open'
+       AND created_at <= datetime('now', '-90 days')`,
+  ).run();
+
+  // Hard-delete modules marked `removed` older than 30 days and GC orphaned blobs
+  const oldRemovedVersions = await env.DB.prepare(
+    `SELECT DISTINCT mv.sha256
+     FROM module_versions mv
+     JOIN modules m ON m.id = mv.module_id
+     WHERE m.status = 'removed'
+       AND m.updated_at <= datetime('now', '-30 days')`,
+  ).all<{ sha256: string }>();
+  const oldRemovedLatest = await env.DB.prepare(
+    `SELECT DISTINCT latest_sha256 AS sha256
+     FROM modules
+     WHERE status = 'removed'
+       AND updated_at <= datetime('now', '-30 days')`,
+  ).all<{ sha256: string }>();
+
+  await env.DB.prepare(
+    `DELETE FROM modules
+     WHERE status = 'removed'
+       AND updated_at <= datetime('now', '-30 days')`,
+  ).run();
+
+  const shas = [
+    ...oldRemovedVersions.results.map((r) => r.sha256),
+    ...oldRemovedLatest.results.map((r) => r.sha256),
+  ];
+  await gcOrphanedBlobs(env, shas);
+
+  // Sweep any remaining unreferenced D1 module_blobs rows
+  await env.DB.prepare(
+    `DELETE FROM module_blobs
+     WHERE NOT EXISTS (
+       SELECT 1 FROM module_versions mv
+       JOIN modules m ON m.id = mv.module_id
+       WHERE mv.sha256 = module_blobs.sha256 AND m.status != 'removed'
+     )`,
+  ).run();
+}
+
 interface AuthedUser {
   id: string;
   handle: string;
   displayName: string;
   role: 'user' | 'trusted' | 'moderator' | 'admin';
   csrfToken: string;
+  createdAt: string;
+  subjectHmac: string | null;
+}
+
+interface TombstoneRow {
+  subject_hmac: string;
+  pseudonym: string;
+  first_seen_at: string;
+  deleted_at: string | null;
+  delete_count: number;
+  suspended: number;
+  suspend_reason: string;
+  quarantine_strikes: number;
+  cooldown_until: string | null;
 }
 
 async function getAuthedUser(env: Env, req: Request): Promise<AuthedUser | null> {
@@ -440,12 +778,30 @@ async function getAuthedUser(env: Env, req: Request): Promise<AuthedUser | null>
   if (!raw || raw.length < 32) return null;
   const hash = await sha256Hex(raw);
   const row = await env.DB.prepare(
-    `SELECT u.id, u.handle, u.display_name, u.role, u.suspended, s.csrf_token
-     FROM sessions s JOIN users u ON u.id = s.user_id
+    `SELECT u.id, u.handle, u.display_name, u.role, u.suspended, u.created_at, u.subject_hmac, s.csrf_token
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ? AND s.expires_at > datetime('now')`,
-  ).bind(hash).first<{ id: string; handle: string; display_name: string; role: AuthedUser['role']; suspended: number; csrf_token: string }>();
+  ).bind(hash).first<{
+    id: string;
+    handle: string;
+    display_name: string;
+    role: AuthedUser['role'];
+    suspended: number;
+    created_at?: string;
+    subject_hmac?: string | null;
+    csrf_token: string;
+  }>();
   if (!row || row.suspended) return null;
-  return { id: row.id, handle: row.handle, displayName: row.display_name, role: row.role, csrfToken: row.csrf_token };
+  return {
+    id: row.id,
+    handle: row.handle,
+    displayName: row.handle,
+    role: row.role,
+    csrfToken: row.csrf_token,
+    createdAt: row.created_at || new Date().toISOString(),
+    subjectHmac: row.subject_hmac ?? null,
+  };
 }
 
 function verifyCsrf(req: Request, user: AuthedUser): boolean {
@@ -453,799 +809,2281 @@ function verifyCsrf(req: Request, user: AuthedUser): boolean {
   return header.length >= 16 && constantTimeEqual(header, user.csrfToken);
 }
 
-async function checkRateLimit(env: Env, key: string, maxPerHour: number): Promise<boolean> {
+interface RateLimitCheck {
+  allowed: boolean;
+  count: number;
+  retryAfterSec: number;
+}
+
+async function checkRateLimitWindow(
+  env: Env,
+  key: string,
+  maxCount: number,
+  windowSec: number,
+): Promise<RateLimitCheck> {
   const nowSec = Math.floor(Date.now() / 1000);
-  const windowSec = 3600;
   const row = await env.DB.prepare(
     `INSERT INTO rate_limits (bucket_key, count, window_start)
      VALUES (?, 1, ?)
      ON CONFLICT(bucket_key) DO UPDATE SET
        count = CASE WHEN ? - rate_limits.window_start >= ? THEN 1 ELSE rate_limits.count + 1 END,
        window_start = CASE WHEN ? - rate_limits.window_start >= ? THEN ? ELSE rate_limits.window_start END
-     RETURNING count`,
-  ).bind(key, nowSec, nowSec, windowSec, nowSec, windowSec, nowSec).first<{ count: number }>();
-  if (!row || typeof row.count !== 'number') return false;
-  return row.count <= maxPerHour;
+     RETURNING count, window_start`,
+  ).bind(key, nowSec, nowSec, windowSec, nowSec, windowSec, nowSec)
+    .first<{ count: number; window_start?: number }>();
+  if (!row || typeof row.count !== 'number') {
+    return { allowed: false, count: maxCount + 1, retryAfterSec: windowSec };
+  }
+  const winStart = typeof row.window_start === 'number' ? row.window_start : nowSec;
+  const retryAfterSec = Math.max(1, windowSec - Math.max(0, nowSec - winStart));
+  return {
+    allowed: row.count <= maxCount,
+    count: row.count,
+    retryAfterSec,
+  };
 }
 
-function makeSlug(title: string): string {
-  const base = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 44) || 'module';
-  return `${base}-${randomTokenHex(5)}`;
+async function peekRateLimitWindow(
+  env: Env,
+  key: string,
+  windowSec: number,
+): Promise<{ used: number; retryAfterSec: number }> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const row = await env.DB.prepare(
+    'SELECT count, window_start FROM rate_limits WHERE bucket_key = ?',
+  ).bind(key).first<{ count: number; window_start: number }>();
+  if (!row || typeof row.count !== 'number' || typeof row.window_start !== 'number') {
+    return { used: 0, retryAfterSec: 0 };
+  }
+  const elapsed = nowSec - row.window_start;
+  if (elapsed >= windowSec) {
+    return { used: 0, retryAfterSec: 0 };
+  }
+  return {
+    used: Math.max(0, row.count),
+    retryAfterSec: Math.max(1, windowSec - Math.max(0, elapsed)),
+  };
+}
+
+interface UserQuotaState {
+  tier: 'new' | 'established' | 'veteran';
+  dailyLimit: number;
+  dailyRemaining: number;
+  activeCount: number;
+  publishedCount: number;
+  quarantinedCount: number;
+  maxActive: number;
+  subjectKey: string;
+  tombstone: TombstoneRow | null;
+  cooldownActive: boolean;
+  cooldownRetryAfterSec: number;
+}
+
+async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQuotaState> {
+  const subjectKey = user.subjectHmac || user.id;
+  const tombstone = user.subjectHmac
+    ? await env.DB.prepare('SELECT * FROM account_tombstones WHERE subject_hmac = ?')
+        .bind(user.subjectHmac).first<TombstoneRow>()
+    : null;
+
+  const counts = await env.DB.prepare(
+    `SELECT COUNT(*) AS active_cnt,
+            COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS pub_cnt,
+            COALESCE(SUM(CASE WHEN status = 'quarantined' THEN 1 ELSE 0 END), 0) AS quar_cnt
+     FROM modules
+     WHERE author_id = ? AND status IN ('published', 'quarantined')`,
+  ).bind(user.id).first<{ active_cnt: number; pub_cnt: number; quar_cnt: number }>();
+
+  const activeCount = Number(counts?.active_cnt ?? 0);
+  const publishedCount = Number(counts?.pub_cnt ?? 0);
+  const quarantinedCount = Number(counts?.quar_cnt ?? 0);
+  const strikes = Number(tombstone?.quarantine_strikes ?? 0);
+  const cleanRecord = strikes === 0 && quarantinedCount === 0;
+
+  let effectiveStartMs: number;
+  if (tombstone) {
+    const firstMs = parseSqliteUtcMs(tombstone.first_seen_at);
+    const delMs = parseSqliteUtcMs(tombstone.deleted_at);
+    if (Number(tombstone.delete_count ?? 0) > 0 && Number.isFinite(delMs)) {
+      effectiveStartMs = Number.isFinite(firstMs) ? Math.max(firstMs, delMs) : delMs;
+    } else {
+      effectiveStartMs = Number.isFinite(firstMs) ? firstMs : Date.now();
+    }
+  } else {
+    const createdMs = parseSqliteUtcMs(user.createdAt);
+    effectiveStartMs = Number.isFinite(createdMs) ? createdMs : Date.now();
+  }
+
+  const ageDays = Math.max(0, (Date.now() - effectiveStartMs) / 86_400_000);
+  const isPrivileged = user.role === 'trusted' || user.role === 'moderator' || user.role === 'admin';
+
+  let tier: 'new' | 'established' | 'veteran';
+  if (isPrivileged) {
+    tier = cleanRecord ? 'veteran' : 'new';
+  } else if (!cleanRecord || ageDays < 7) {
+    tier = 'new';
+  } else if (ageDays >= 30 && publishedCount >= 3) {
+    tier = 'veteran';
+  } else {
+    tier = 'established';
+  }
+
+  const dailyLimit = tier === 'veteran' ? 15 : tier === 'established' ? 6 : 2;
+  const maxActive = tier === 'veteran' ? 150 : tier === 'established' ? 40 : 10;
+
+  const dailyUsage = await peekRateLimitWindow(env, `upload24h:sub:${subjectKey}`, 86_400);
+  const dailyRemaining = Math.max(0, dailyLimit - dailyUsage.used);
+
+  const cooldownMs = parseSqliteUtcMs(tombstone?.cooldown_until);
+  const nowMs = Date.now();
+  const cooldownActive = Number.isFinite(cooldownMs) && cooldownMs > nowMs;
+  const cooldownRetryAfterSec = cooldownActive ? Math.max(1, Math.ceil((cooldownMs - nowMs) / 1000)) : 0;
+
+  return {
+    tier,
+    dailyLimit,
+    dailyRemaining,
+    activeCount,
+    publishedCount,
+    quarantinedCount,
+    maxActive,
+    subjectKey,
+    tombstone,
+    cooldownActive,
+    cooldownRetryAfterSec,
+  };
+}
+
+// ---- Base64url Cursor Encoding / Decoding & Per-Author Diversity ----
+
+export interface ModulesFeedCursor {
+  v: 1;
+  s: 'newest' | 'popular';
+  ts: string;
+  st: number;
+  id: string;
+}
+
+export function encodeModulesCursor(cursor: ModulesFeedCursor): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(cursor));
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function decodeModulesCursor(
+  raw: string,
+  expectedSort: 'newest' | 'popular',
+): ModulesFeedCursor | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 512) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  try {
+    const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const bin = atob(b64 + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const parsed = parseSafeJson(text, 512, 4);
+    if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+      return null;
+    }
+    const obj = parsed.value as Record<string, unknown>;
+    if (obj.v !== 1) return null;
+    if (obj.s !== expectedSort) return null;
+    if (typeof obj.ts !== 'string' || obj.ts.length === 0 || obj.ts.length > 40) return null;
+    if (typeof obj.st !== 'number' || !Number.isInteger(obj.st) || obj.st < 0 || obj.st > 1_000_000_000) return null;
+    if (typeof obj.id !== 'string' || obj.id.length === 0 || obj.id.length > 64) return null;
+    return {
+      v: 1,
+      s: expectedSort,
+      ts: obj.ts,
+      st: obj.st,
+      id: obj.id,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reorder a page of items (with at most 2 per author) so no two adjacent entries
+ * share `author_id` whenever another author is present, while preserving natural
+ * rank order whenever possible.
+ */
+function declusterPageByAuthor<T extends Record<string, unknown>>(items: readonly T[]): T[] {
+  if (items.length <= 2) return [...items];
+  const pool = [...items];
+  const remCounts = new Map<string, number>();
+  for (const row of pool) {
+    const a = String(row.author_id ?? '');
+    remCounts.set(a, (remCounts.get(a) ?? 0) + 1);
+  }
+  if (remCounts.size <= 1) return pool;
+
+  const out: T[] = [];
+  let prevAuthor = '';
+  while (pool.length > 0) {
+    const remTotal = pool.length;
+    let forcedAuthor: string | null = null;
+    for (const [author, cnt] of remCounts) {
+      if (author !== prevAuthor && cnt * 2 > remTotal) {
+        forcedAuthor = author;
+        break;
+      }
+    }
+    let pickIdx = -1;
+    if (forcedAuthor !== null) {
+      pickIdx = pool.findIndex((r) => String(r.author_id ?? '') === forcedAuthor);
+    }
+    if (pickIdx < 0) {
+      pickIdx = pool.findIndex((r) => String(r.author_id ?? '') !== prevAuthor);
+    }
+    if (pickIdx < 0) pickIdx = 0;
+
+    const [chosen] = pool.splice(pickIdx, 1);
+    const chosenAuthor = String(chosen.author_id ?? '');
+    remCounts.set(chosenAuthor, Math.max(0, (remCounts.get(chosenAuthor) ?? 1) - 1));
+    prevAuthor = chosenAuthor;
+    out.push(chosen);
+  }
+  return out;
+}
+
+// ---- Bearer Admin Authentication ----
+
+function authenticateAdminRequest(
+  env: Env,
+  request: Request,
+): { ok: true } | { ok: false; status: number; code: string; error: string } {
+  const expected = (env.ADMIN_API_TOKEN ?? '').trim();
+  if (expected.length < 32) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'ADMIN_NOT_CONFIGURED',
+      error: 'ADMIN_API_TOKEN is not configured on this Worker.',
+    };
+  }
+  const authHeader = request.headers.get('Authorization') ?? '';
+  const match = authHeader.match(/^Bearer\s+(\S+)$/);
+  if (!match) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'ADMIN_UNAUTHORIZED',
+      error: 'Bearer authorization token required.',
+    };
+  }
+  if (!constantTimeEqual(match[1], expected)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'ADMIN_FORBIDDEN',
+      error: 'Invalid admin API token.',
+    };
+  }
+  return { ok: true };
+}
+
+async function handleAdminRoutes(request: Request, env: Env, path: string, url: URL): Promise<Response> {
+  const auth = authenticateAdminRequest(env, request);
+  if (!auth.ok) {
+    return jsonResp(
+      env,
+      request,
+      auth.status,
+      { error: auth.error, code: auth.code },
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+  const noStore = { 'Cache-Control': 'no-store' };
+
+  // 1. GET /api/v1/admin/stats
+  if (request.method === 'GET' && path === '/api/v1/admin/stats') {
+    const modRows = await env.DB.prepare(
+      'SELECT status, COUNT(*) AS cnt FROM modules GROUP BY status',
+    ).all<{ status: string; cnt: number }>();
+    const modCounts: Record<string, number> = {
+      published: 0,
+      quarantined: 0,
+      pending_review: 0,
+      unlisted: 0,
+      removed: 0,
+      total: 0,
+    };
+    for (const r of modRows.results) {
+      const c = Number(r.cnt ?? 0);
+      modCounts[r.status] = c;
+      modCounts.total += c;
+    }
+
+    const userRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM users').first<{ cnt: number }>();
+    const tombRow = await env.DB.prepare(
+      'SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN suspended = 1 THEN 1 ELSE 0 END), 0) AS suspended FROM account_tombstones',
+    ).first<{ total: number; suspended: number }>();
+    const repRow = await env.DB.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) AS open_cnt,
+              COALESCE(SUM(CASE WHEN status = 'open' AND reporter_weight >= 1 THEN 1 ELSE 0 END), 0) AS weighted_open_cnt,
+              COALESCE(SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END), 0) AS resolved_cnt,
+              COALESCE(SUM(CASE WHEN status = 'dismissed' THEN 1 ELSE 0 END), 0) AS dismissed_cnt
+       FROM reports`,
+    ).first<{ open_cnt: number; weighted_open_cnt: number; resolved_cnt: number; dismissed_cnt: number }>();
+    const blockRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN hash_kind = 'sha256' THEN 1 ELSE 0 END), 0) AS exact_cnt,
+              COALESCE(SUM(CASE WHEN hash_kind = 'structure_sha256' THEN 1 ELSE 0 END), 0) AS struct_cnt
+       FROM blocked_hashes`,
+    ).first<{ total: number; exact_cnt: number; struct_cnt: number }>();
+    const blobRow = await env.DB.prepare(
+      'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_len), 0) AS bytes FROM module_blobs',
+    ).first<{ cnt: number; bytes: number }>();
+    const globalHour = await peekRateLimitWindow(env, 'global:publish:hour', 3600);
+    const storageCfg = resolveBlobStorageConfig(env);
+
+    return jsonResp(
+      env,
+      request,
+      200,
+      {
+        ok: true,
+        hubMode: resolveHubMode(env),
+        storage: storageCfg.backend,
+        storageMode: storageCfg.mode,
+        modules: modCounts,
+        users: {
+          activeUsers: Number(userRow?.cnt ?? 0),
+          tombstones: Number(tombRow?.total ?? 0),
+          suspendedTombstones: Number(tombRow?.suspended ?? 0),
+        },
+        reports: {
+          open: Number(repRow?.open_cnt ?? 0),
+          weightedOpen: Number(repRow?.weighted_open_cnt ?? 0),
+          resolved: Number(repRow?.resolved_cnt ?? 0),
+          dismissed: Number(repRow?.dismissed_cnt ?? 0),
+        },
+        blockedHashes: {
+          total: Number(blockRow?.total ?? 0),
+          sha256: Number(blockRow?.exact_cnt ?? 0),
+          structureSha256: Number(blockRow?.struct_cnt ?? 0),
+        },
+        uploadsThisHour: {
+          used: globalHour.used,
+          limit: parsePositiveInt(env.GLOBAL_MAX_UPLOADS_PER_HOUR, DEFAULT_GLOBAL_MAX_UPLOADS_PER_HOUR),
+        },
+        d1Blobs: {
+          count: Number(blobRow?.cnt ?? 0),
+          totalBytes: Number(blobRow?.bytes ?? 0),
+          maxBytes: parsePositiveInt(env.D1_TOTAL_BLOB_MAX_BYTES, DEFAULT_D1_TOTAL_BLOB_MAX_BYTES),
+        },
+      },
+      noStore,
+    );
+  }
+
+  // 2. GET /api/v1/admin/quarantine
+  if (request.method === 'GET' && path === '/api/v1/admin/quarantine') {
+    const limit = clampIntQuery(url.searchParams.get('limit'), 50, 1, 100);
+    const rows = await env.DB.prepare(
+      `SELECT m.id, m.slug, m.kind, m.title, m.status, m.latest_sha256, m.structure_sha256,
+              m.note_count, m.tuning, m.quarantined_at, m.quarantine_reason, m.created_at, m.updated_at,
+              u.id AS author_id, u.handle AS author_handle,
+              (SELECT COUNT(*) FROM reports r WHERE r.module_id = m.id AND r.status = 'open') AS open_reports,
+              (SELECT COUNT(DISTINCT r.reporter_subject_hmac) FROM reports r WHERE r.module_id = m.id AND r.status = 'open' AND r.reporter_weight >= 1) AS weighted_distinct_reporters,
+              (SELECT GROUP_CONCAT(DISTINCT r.reason) FROM reports r WHERE r.module_id = m.id AND r.status = 'open') AS reasons_csv
+       FROM modules m
+       LEFT JOIN users u ON u.id = m.author_id
+       WHERE m.status = 'quarantined'
+          OR EXISTS (SELECT 1 FROM reports r WHERE r.module_id = m.id AND r.status = 'open')
+       ORDER BY CASE WHEN m.status = 'quarantined' THEN 0 ELSE 1 END,
+                COALESCE(m.quarantined_at, m.updated_at) DESC
+       LIMIT ?`,
+    ).bind(limit).all<Record<string, unknown>>();
+
+    const items = rows.results.map((r) => ({
+      id: r.id,
+      slug: r.slug,
+      kind: r.kind,
+      title: r.title,
+      status: r.status,
+      sha256: r.latest_sha256,
+      structureSha256: r.structure_sha256,
+      noteCount: r.note_count,
+      tuning: r.tuning,
+      authorId: r.author_id,
+      authorHandle: r.author_handle,
+      quarantinedAt: r.quarantined_at,
+      quarantineReason: r.quarantine_reason,
+      openReports: Number(r.open_reports ?? 0),
+      weightedDistinctReporters: Number(r.weighted_distinct_reporters ?? 0),
+      reasons: typeof r.reasons_csv === 'string' && r.reasons_csv ? r.reasons_csv.split(',').filter(Boolean) : [],
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+    return jsonResp(env, request, 200, { ok: true, items }, noStore);
+  }
+
+  // 2b. POST /api/v1/admin/modules/:slug/quarantine (manual operator quarantine)
+  const quarMatch = path.match(/^\/api\/v1\/admin\/modules\/([a-z0-9-]{2,64})\/quarantine$/);
+  if (request.method === 'POST' && quarMatch) {
+    let reason = 'admin_manual';
+    if (request.body) {
+      const body = await readBoundedUtf8(request.body, 4_096);
+      if (!body.ok) return jsonResp(env, request, 413, { error: body.error }, noStore);
+      if (body.text.trim()) {
+        const data = parseJsonObject(body.text, 4_096);
+        if (!data) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' }, noStore);
+        const r = sanitizePlainText(data.reason, 200);
+        if (r) reason = r;
+      }
+    }
+    const mod = await env.DB.prepare('SELECT id, slug, status FROM modules WHERE slug = ?')
+      .bind(quarMatch[1]).first<{ id: string; slug: string; status: string }>();
+    if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' }, noStore);
+    if (mod.status === 'removed') {
+      return jsonResp(env, request, 409, { error: 'Cannot quarantine a removed module.' }, noStore);
+    }
+    await execBatch(env.DB, [
+      env.DB.prepare(
+        `UPDATE modules
+         SET status = 'quarantined',
+             quarantined_at = datetime('now'),
+             quarantine_reason = ?,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      ).bind(reason, mod.id),
+      env.DB.prepare(
+        'INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, NULL, ?, ?, ?, ?)',
+      ).bind(crypto.randomUUID(), 'admin_quarantine_module', 'module', mod.id, JSON.stringify({ slug: mod.slug, reason })),
+    ]);
+    logEvent('admin_quarantine_module', { moduleId: mod.id, slug: mod.slug, reason });
+    return jsonResp(env, request, 200, { ok: true, moduleId: mod.id, slug: mod.slug, status: 'quarantined' }, noStore);
+  }
+
+  // 3. POST /api/v1/admin/modules/:slug/restore
+  const restoreMatch = path.match(/^\/api\/v1\/admin\/modules\/([a-z0-9-]{2,64})\/restore$/);
+  if (request.method === 'POST' && restoreMatch) {
+    const mod = await env.DB.prepare(
+      'SELECT id, slug, status, latest_sha256, structure_sha256 FROM modules WHERE slug = ?',
+    ).bind(restoreMatch[1]).first<{
+      id: string;
+      slug: string;
+      status: string;
+      latest_sha256: string;
+      structure_sha256: string;
+    }>();
+    if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' }, noStore);
+    if (mod.status === 'removed') {
+      return jsonResp(env, request, 409, { error: 'Cannot restore a permanently removed module.' }, noStore);
+    }
+    const blocked = await env.DB.prepare(
+      `SELECT sha256 FROM blocked_hashes
+       WHERE sha256 = ?
+          OR (? != '' AND sha256 = ?)
+          OR sha256 IN (SELECT sha256 FROM module_versions WHERE module_id = ?)
+       LIMIT 1`,
+    ).bind(mod.latest_sha256, mod.structure_sha256, mod.structure_sha256, mod.id).first<{ sha256: string }>();
+    if (blocked) {
+      return jsonResp(
+        env,
+        request,
+        409,
+        { error: 'Cannot restore module because its content or structural hash is blocked.', code: 'BLOCKED_HASH' },
+        noStore,
+      );
+    }
+
+    await execBatch(env.DB, [
+      env.DB.prepare(
+        `UPDATE modules
+         SET status = 'published',
+             quarantined_at = NULL,
+             quarantine_reason = NULL,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      ).bind(mod.id),
+      env.DB.prepare(
+        "UPDATE reports SET status = 'dismissed' WHERE module_id = ? AND status = 'open'",
+      ).bind(mod.id),
+      env.DB.prepare(
+        'INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, NULL, ?, ?, ?, ?)',
+      ).bind(crypto.randomUUID(), 'admin_restore_module', 'module', mod.id, JSON.stringify({ slug: mod.slug })),
+    ]);
+    logEvent('admin_restore_module', { moduleId: mod.id, slug: mod.slug });
+    return jsonResp(env, request, 200, { ok: true, moduleId: mod.id, slug: mod.slug, status: 'published' }, noStore);
+  }
+
+  // 4. POST /api/v1/admin/modules/:slug/takedown
+  const takedownMatch = path.match(/^\/api\/v1\/admin\/modules\/([a-z0-9-]{2,64})\/takedown$/);
+  if (request.method === 'POST' && takedownMatch) {
+    let data: Record<string, unknown> = {};
+    if (request.body) {
+      const body = await readBoundedUtf8(request.body, 4_096);
+      if (!body.ok) return jsonResp(env, request, 413, { error: body.error }, noStore);
+      if (body.text.trim()) {
+        const parsed = parseJsonObject(body.text, 4_096);
+        if (!parsed) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' }, noStore);
+        data = parsed;
+      }
+    }
+    const blockHashes = data.blockHashes !== false;
+    const strikeAuthor = data.strikeAuthor === true;
+    const reason = sanitizePlainText(data.reason, 200) || 'admin_takedown';
+
+    const mod = await env.DB.prepare(
+      `SELECT m.id, m.slug, m.author_id, m.latest_sha256, m.structure_sha256,
+              u.subject_hmac AS author_subject_hmac
+       FROM modules m
+       LEFT JOIN users u ON u.id = m.author_id
+       WHERE m.slug = ?`,
+    ).bind(takedownMatch[1]).first<{
+      id: string;
+      slug: string;
+      author_id: string;
+      latest_sha256: string;
+      structure_sha256: string;
+      author_subject_hmac: string | null;
+    }>();
+    if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' }, noStore);
+
+    const affectedMods = blockHashes
+      ? await env.DB.prepare(
+          `SELECT id, latest_sha256 FROM modules
+           WHERE id = ?
+              OR latest_sha256 = ?
+              OR (? != '' AND structure_sha256 = ?)`,
+        ).bind(mod.id, mod.latest_sha256, mod.structure_sha256, mod.structure_sha256)
+          .all<{ id: string; latest_sha256: string }>()
+      : { results: [{ id: mod.id, latest_sha256: mod.latest_sha256 }] };
+
+    const affectedIds = affectedMods.results.map((r) => r.id);
+    const shasToGc = new Set<string>(affectedMods.results.map((r) => r.latest_sha256));
+    for (const mid of affectedIds) {
+      const vers = await env.DB.prepare('SELECT DISTINCT sha256 FROM module_versions WHERE module_id = ?')
+        .bind(mid).all<{ sha256: string }>();
+      for (const v of vers.results) shasToGc.add(v.sha256);
+    }
+
+    const stmts: D1Prepared[] = [];
+    if (blockHashes) {
+      stmts.push(
+        env.DB.prepare(
+          "INSERT OR IGNORE INTO blocked_hashes (sha256, hash_kind, reason, blocked_by) VALUES (?, 'sha256', ?, NULL)",
+        ).bind(mod.latest_sha256, reason),
+      );
+      if (mod.structure_sha256) {
+        stmts.push(
+          env.DB.prepare(
+            "INSERT OR IGNORE INTO blocked_hashes (sha256, hash_kind, reason, blocked_by) VALUES (?, 'structure_sha256', ?, NULL)",
+          ).bind(mod.structure_sha256, reason),
+        );
+      }
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE modules
+           SET status = 'removed', updated_at = datetime('now')
+           WHERE id = ?
+              OR latest_sha256 = ?
+              OR (? != '' AND structure_sha256 = ?)`,
+        ).bind(mod.id, mod.latest_sha256, mod.structure_sha256, mod.structure_sha256),
+      );
+      for (const mid of affectedIds) {
+        stmts.push(
+          env.DB.prepare("UPDATE reports SET status = 'resolved' WHERE module_id = ? AND status = 'open'").bind(mid),
+        );
+      }
+    } else {
+      stmts.push(
+        env.DB.prepare("UPDATE modules SET status = 'removed', updated_at = datetime('now') WHERE id = ?").bind(mod.id),
+      );
+      stmts.push(
+        env.DB.prepare("UPDATE reports SET status = 'resolved' WHERE module_id = ? AND status = 'open'").bind(mod.id),
+      );
+    }
+
+    let authorSubject = mod.author_subject_hmac;
+    if (!authorSubject) {
+      const consent = await env.DB.prepare('SELECT subject_hmac FROM publish_consents WHERE module_id = ? LIMIT 1')
+        .bind(mod.id).first<{ subject_hmac: string }>();
+      authorSubject = consent?.subject_hmac ?? null;
+    }
+    if (strikeAuthor && authorSubject) {
+      stmts.push(
+        env.DB.prepare(
+          'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + 1 WHERE subject_hmac = ?',
+        ).bind(authorSubject),
+      );
+    }
+
+    stmts.push(
+      env.DB.prepare(
+        'INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, NULL, ?, ?, ?, ?)',
+      ).bind(
+        crypto.randomUUID(),
+        'admin_takedown_module',
+        'module',
+        mod.id,
+        JSON.stringify({ slug: mod.slug, blockHashes, strikeAuthor, reason, removedCount: affectedIds.length }),
+      ),
+    );
+
+    await execBatch(env.DB, stmts);
+    await gcOrphanedBlobs(env, shasToGc);
+    logEvent('admin_takedown_module', { moduleId: mod.id, slug: mod.slug, blockHashes, strikeAuthor });
+    return jsonResp(
+      env,
+      request,
+      200,
+      {
+        ok: true,
+        moduleId: mod.id,
+        slug: mod.slug,
+        status: 'removed',
+        removedCount: affectedIds.length,
+        blockedHashes: blockHashes,
+        struckAuthor: Boolean(strikeAuthor && authorSubject),
+      },
+      noStore,
+    );
+  }
+
+  // 5. POST /api/v1/admin/users/:target/suspend
+  const suspendMatch = path.match(/^\/api\/v1\/admin\/users\/([^/]{2,128})\/suspend$/);
+  if (request.method === 'POST' && suspendMatch) {
+    let target = '';
+    try {
+      target = decodeURIComponent(suspendMatch[1]).trim();
+    } catch {
+      return jsonResp(env, request, 400, { error: 'Invalid user target.' }, noStore);
+    }
+    if (!target || target.length > 96) {
+      return jsonResp(env, request, 400, { error: 'Invalid user target.' }, noStore);
+    }
+
+    let data: Record<string, unknown> = {};
+    if (request.body) {
+      const body = await readBoundedUtf8(request.body, 4_096);
+      if (!body.ok) return jsonResp(env, request, 413, { error: body.error }, noStore);
+      if (body.text.trim()) {
+        const parsed = parseJsonObject(body.text, 4_096);
+        if (!parsed) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' }, noStore);
+        data = parsed;
+      }
+    }
+    const blockHashes = data.blockHashes === true;
+    const reason = sanitizePlainText(data.reason, 200) || 'admin_suspend';
+
+    let userRow = await env.DB.prepare(
+      'SELECT id, handle, subject_hmac FROM users WHERE id = ? OR handle = ? OR subject_hmac = ? LIMIT 1',
+    ).bind(target, target, target).first<{ id: string; handle: string; subject_hmac: string | null }>();
+
+    let tombRow = await env.DB.prepare(
+      'SELECT subject_hmac, pseudonym FROM account_tombstones WHERE pseudonym = ? OR subject_hmac = ? LIMIT 1',
+    ).bind(target, userRow?.subject_hmac ?? target).first<{ subject_hmac: string; pseudonym: string }>();
+
+    if (!tombRow && userRow?.subject_hmac) {
+      tombRow = await env.DB.prepare(
+        'SELECT subject_hmac, pseudonym FROM account_tombstones WHERE subject_hmac = ?',
+      ).bind(userRow.subject_hmac).first<{ subject_hmac: string; pseudonym: string }>();
+    }
+    if (!userRow && tombRow) {
+      userRow = await env.DB.prepare(
+        'SELECT id, handle, subject_hmac FROM users WHERE subject_hmac = ? OR handle = ? LIMIT 1',
+      ).bind(tombRow.subject_hmac, tombRow.pseudonym).first<{ id: string; handle: string; subject_hmac: string | null }>();
+    }
+
+    if (!userRow && !tombRow) {
+      return jsonResp(env, request, 404, { error: 'User or pseudonym not found.' }, noStore);
+    }
+
+    const subjectHmac = tombRow?.subject_hmac ?? userRow?.subject_hmac ?? null;
+    const pseudonym = tombRow?.pseudonym ?? userRow?.handle ?? target;
+
+    const authorMods = userRow
+      ? await env.DB.prepare(
+          'SELECT id, latest_sha256, structure_sha256 FROM modules WHERE author_id = ?',
+        ).bind(userRow.id).all<{ id: string; latest_sha256: string; structure_sha256: string }>()
+      : { results: [] as Array<{ id: string; latest_sha256: string; structure_sha256: string }> };
+
+    const shasToGc = new Set<string>();
+    for (const m of authorMods.results) {
+      shasToGc.add(m.latest_sha256);
+      const vers = await env.DB.prepare('SELECT DISTINCT sha256 FROM module_versions WHERE module_id = ?')
+        .bind(m.id).all<{ sha256: string }>();
+      for (const v of vers.results) shasToGc.add(v.sha256);
+    }
+
+    const stmts: D1Prepared[] = [];
+    if (userRow) {
+      stmts.push(env.DB.prepare('UPDATE users SET suspended = 1 WHERE id = ?').bind(userRow.id));
+      stmts.push(env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userRow.id));
+      stmts.push(
+        env.DB.prepare("UPDATE modules SET status = 'removed', updated_at = datetime('now') WHERE author_id = ?")
+          .bind(userRow.id),
+      );
+      for (const m of authorMods.results) {
+        stmts.push(
+          env.DB.prepare("UPDATE reports SET status = 'resolved' WHERE module_id = ? AND status = 'open'").bind(m.id),
+        );
+      }
+    }
+
+    if (subjectHmac) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO account_tombstones (subject_hmac, pseudonym, suspended, suspend_reason)
+           VALUES (?, ?, 1, ?)
+           ON CONFLICT(subject_hmac) DO UPDATE SET
+             suspended = 1,
+             suspend_reason = excluded.suspend_reason`,
+        ).bind(subjectHmac, pseudonym, reason),
+      );
+    }
+
+    if (blockHashes) {
+      for (const m of authorMods.results) {
+        if (m.latest_sha256) {
+          stmts.push(
+            env.DB.prepare(
+              "INSERT OR IGNORE INTO blocked_hashes (sha256, hash_kind, reason, blocked_by) VALUES (?, 'sha256', ?, NULL)",
+            ).bind(m.latest_sha256, reason),
+          );
+          stmts.push(
+            env.DB.prepare("UPDATE modules SET status = 'removed', updated_at = datetime('now') WHERE latest_sha256 = ?")
+              .bind(m.latest_sha256),
+          );
+        }
+        if (m.structure_sha256) {
+          stmts.push(
+            env.DB.prepare(
+              "INSERT OR IGNORE INTO blocked_hashes (sha256, hash_kind, reason, blocked_by) VALUES (?, 'structure_sha256', ?, NULL)",
+            ).bind(m.structure_sha256, reason),
+          );
+          stmts.push(
+            env.DB.prepare("UPDATE modules SET status = 'removed', updated_at = datetime('now') WHERE structure_sha256 = ?")
+              .bind(m.structure_sha256),
+          );
+        }
+      }
+    }
+
+    stmts.push(
+      env.DB.prepare(
+        'INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, NULL, ?, ?, ?, ?)',
+      ).bind(
+        crypto.randomUUID(),
+        'admin_suspend_user',
+        'user',
+        userRow?.id ?? pseudonym,
+        JSON.stringify({ pseudonym, blockHashes, reason, removedModules: authorMods.results.length }),
+      ),
+    );
+
+    await execBatch(env.DB, stmts);
+    await gcOrphanedBlobs(env, shasToGc);
+    logEvent('admin_suspend_user', { userId: userRow?.id ?? null, pseudonym, blockHashes });
+    return jsonResp(
+      env,
+      request,
+      200,
+      {
+        ok: true,
+        userId: userRow?.id ?? null,
+        pseudonym,
+        suspended: true,
+        removedModules: authorMods.results.length,
+        blockedHashes: blockHashes,
+      },
+      noStore,
+    );
+  }
+
+  return jsonResp(env, request, 404, { error: 'Admin endpoint not found.' }, noStore);
 }
 
 function logEvent(event: string, fields: Record<string, unknown>): void {
   console.log(JSON.stringify({ ts: new Date().toISOString(), event, ...fields }));
 }
 
-async function handleRequest(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname;
+export async function handleRequest(
+  request: Request,
+  env: Env,
+  opts?: { fetchImpl?: typeof fetch },
+): Promise<Response> {
+  const httpFetch = opts?.fetchImpl ?? globalThis.fetch;
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const hubMode = resolveHubMode(env);
 
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: baseHeaders(env, request.headers.get('Origin')) });
-    }
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: baseHeaders(env, request.headers.get('Origin')) });
+  }
 
-    if ((request.method === 'GET' || request.method === 'HEAD') && path === '/api/v1/health') {
-      const h = baseHeaders(env, request.headers.get('Origin'));
-      h.set('Content-Type', 'application/json; charset=utf-8');
-      h.set('Cache-Control', 'no-store');
-      if (!isHubEnabled(env)) {
-        const body = request.method === 'HEAD' ? null : JSON.stringify({
-          ok: true,
-          hubEnabled: false,
-          service: 'rmt-compose-hub',
-        });
-        return new Response(body, { status: 200, headers: h });
-      }
-      const turnstileMisconfigured = isTurnstileMisconfigured(env);
+  // ---- Admin API works across ALL operational modes (off / read_only / public) ----
+  if (path.startsWith('/api/v1/admin/')) {
+    return handleAdminRoutes(request, env, path, url);
+  }
+
+  // ---- Health endpoint ----
+  if ((request.method === 'GET' || request.method === 'HEAD') && path === '/api/v1/health') {
+    const h = baseHeaders(env, request.headers.get('Origin'));
+    h.set('Content-Type', 'application/json; charset=utf-8');
+    h.set('Cache-Control', 'no-store');
+
+    if (hubMode === 'off') {
       const body = request.method === 'HEAD' ? null : JSON.stringify({
-        ok: !turnstileMisconfigured,
-        hubEnabled: true,
-        turnstileMisconfigured,
+        ok: true,
+        hubEnabled: false,
+        hubMode: 'off',
+        readOnly: false,
+        publishingEnabled: false,
         service: 'rmt-compose-hub',
-        storage: env.BUCKET ? 'r2' : 'd1',
-        maxBlobBytes: env.BUCKET ? MAX_UPLOAD_BYTES : D1_BLOB_MAX_BYTES,
-        providers: {
-          github: Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET),
-          google: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
-        },
-        turnstileSiteKey: !turnstileMisconfigured && env.TURNSTILE_SECRET && env.TURNSTILE_SITE_KEY
-          ? env.TURNSTILE_SITE_KEY.trim()
-          : null,
       });
-      return new Response(body, { status: turnstileMisconfigured ? 503 : 200, headers: h });
+      return new Response(body, { status: 200, headers: h });
     }
 
-    if (!isHubEnabled(env) && path.startsWith('/api/v1/')) {
-      return jsonResp(env, request, 503, { error: 'Community Hub is currently disabled.' }, { 'Cache-Control': 'no-store' });
-    }
-
-    // ---- OAuth sign-in redirect flow (no window.opener required, COOP-safe, cookie-bound state) ----
-    if (request.method === 'GET' && (path === '/api/v1/auth/github' || path === '/api/v1/auth/google')) {
-      const provider = path.endsWith('/github') ? 'github' : 'google';
-      const clientId = provider === 'github' ? env.GITHUB_CLIENT_ID : env.GOOGLE_CLIENT_ID;
-      const clientSecret = provider === 'github' ? env.GITHUB_CLIENT_SECRET : env.GOOGLE_CLIENT_SECRET;
-      if (!clientId || !clientSecret) return jsonResp(env, request, 503, { error: `${provider} OAuth is not configured.` });
-      const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
-      if (!(await checkRateLimit(env, `auth:ip:${ipHash}`, MAX_AUTH_STARTS_PER_HOUR))) {
-        return jsonResp(env, request, 429, { error: 'Too many sign-in attempts. Try again later.' });
-      }
-      await purgeExpiredRows(env);
-      const redirectTo = resolveValidatedRedirectOrigin(env, url.searchParams.get('redirect_to'));
-      const state = randomTokenHex(24);
-      const stateHash = await sha256Hex(state);
-      await env.DB.prepare(
-        "INSERT INTO oauth_states (state_hash, provider, expires_at, redirect_to) VALUES (?, ?, datetime('now', '+10 minutes'), ?)",
-      ).bind(stateHash, provider, redirectTo).run();
-      const callback = `${url.origin}/api/v1/auth/callback/${provider}`;
-      const authUrl = provider === 'github'
-        ? `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(callback)}&scope=read:user&state=${state}`
-        : `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(callback)}&response_type=code&scope=openid%20profile&state=${state}`;
-      const headers = baseHeaders(env, request.headers.get('Origin'));
-      headers.set('Location', authUrl);
-      headers.set('Set-Cookie', buildOAuthStateCookie(env, request, state, OAUTH_STATE_TTL_SEC));
-      headers.set('Cache-Control', 'no-store');
-      return new Response(null, { status: 302, headers });
-    }
-
-    const cbMatch = path.match(/^\/api\/v1\/auth\/callback\/(github|google)$/);
-    if (request.method === 'GET' && cbMatch) {
-      const provider = cbMatch[1] as 'github' | 'google';
-      const code = url.searchParams.get('code') || '';
-      const state = url.searchParams.get('state') || '';
-      const clearStateCookie = buildOAuthStateCookie(env, request, '', 0);
-      if (!code || state.length < 24) {
-        return jsonResp(env, request, 400, { error: 'Invalid OAuth callback parameters.' }, { 'Set-Cookie': clearStateCookie });
-      }
-      // Bind callback strictly to the browser that initiated the OAuth redirect (prevents login CSRF).
-      const cookieState = readCookie(request, getOAuthStateCookieName(env, request)) || '';
-      if (!cookieState || !constantTimeEqual(cookieState, state)) {
-        return jsonResp(env, request, 400, { error: 'Missing or mismatched OAuth state cookie.' }, { 'Set-Cookie': clearStateCookie });
-      }
-      const stateHash = await sha256Hex(state);
-      const savedState = await env.DB.prepare(
-        "DELETE FROM oauth_states WHERE state_hash = ? AND provider = ? AND expires_at > datetime('now') RETURNING redirect_to",
-      ).bind(stateHash, provider).first<{ redirect_to: string | null }>();
-      if (!savedState) {
-        return jsonResp(env, request, 400, { error: 'Expired or invalid OAuth state.' }, { 'Set-Cookie': clearStateCookie });
-      }
-
-      const clientId = provider === 'github' ? env.GITHUB_CLIENT_ID : env.GOOGLE_CLIENT_ID;
-      const clientSecret = provider === 'github' ? env.GITHUB_CLIENT_SECRET : env.GOOGLE_CLIENT_SECRET;
-      if (!clientId || !clientSecret) return jsonResp(env, request, 503, { error: 'OAuth secrets not configured.' }, { 'Set-Cookie': clearStateCookie });
-      const callback = `${url.origin}/api/v1/auth/callback/${provider}`;
-
-      let providerUserId = '';
-      let rawHandle = 'composer';
-      let displayName = 'Composer';
-      if (provider === 'github') {
-        const tokResp = await fetch('https://github.com/login/oauth/access_token', {
-          method: 'POST',
-          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code, redirect_uri: callback }),
-        });
-        if (!tokResp.ok) return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie });
-        const tok = (await tokResp.json()) as { access_token?: string };
-        if (!tok.access_token) return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie });
-        const uResp = await fetch('https://api.github.com/user', {
-          headers: { Authorization: `Bearer ${tok.access_token}`, 'User-Agent': 'rmt-compose-hub' },
-        });
-        if (!uResp.ok) return jsonResp(env, request, 401, { error: 'Could not read GitHub profile.' }, { 'Set-Cookie': clearStateCookie });
-        const gh = (await uResp.json()) as { id?: number | string; login?: string; name?: string };
-        if (!gh.id) return jsonResp(env, request, 401, { error: 'Could not read GitHub profile.' }, { 'Set-Cookie': clearStateCookie });
-        providerUserId = String(gh.id);
-        rawHandle = gh.login || 'composer';
-        displayName = sanitizePlainText(gh.name || gh.login || 'Composer', 64) || 'Composer';
-      } else {
-        const tokResp = await fetch('https://oauth2.googleapis.com/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, code, redirect_uri: callback, grant_type: 'authorization_code' }),
-        });
-        if (!tokResp.ok) return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie });
-        const tok = (await tokResp.json()) as { access_token?: string };
-        if (!tok.access_token) return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie });
-        const uResp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${tok.access_token}` },
-        });
-        if (!uResp.ok) return jsonResp(env, request, 401, { error: 'Could not read Google profile.' }, { 'Set-Cookie': clearStateCookie });
-        const gg = (await uResp.json()) as { sub?: string; name?: string; given_name?: string };
-        if (!gg.sub) return jsonResp(env, request, 401, { error: 'Could not read Google profile.' }, { 'Set-Cookie': clearStateCookie });
-        providerUserId = String(gg.sub);
-        rawHandle = gg.given_name || gg.name || 'composer';
-        displayName = sanitizePlainText(gg.name || 'Composer', 64) || 'Composer';
-      }
-
-      const existing = await env.DB.prepare('SELECT id, suspended FROM users WHERE provider = ? AND provider_user_id = ?')
-        .bind(provider, providerUserId).first<{ id: string; suspended: number }>();
-      let userId: string;
-      if (existing) {
-        if (existing.suspended) return jsonResp(env, request, 403, { error: 'Account suspended.' }, { 'Set-Cookie': clearStateCookie });
-        userId = existing.id;
-      } else {
-        userId = crypto.randomUUID();
-        const baseHandle = rawHandle.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 20) || 'composer';
-        let inserted = false;
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const handle = `${baseHandle}-${randomTokenHex(attempt === 0 ? 3 : 4)}`;
-          try {
-            await env.DB.prepare('INSERT INTO users (id, provider, provider_user_id, handle, display_name) VALUES (?, ?, ?, ?, ?)')
-              .bind(userId, provider, providerUserId, handle, displayName).run();
-            inserted = true;
-            break;
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            if (!/unique/i.test(msg)) throw e;
-          }
-        }
-        if (!inserted) return jsonResp(env, request, 503, { error: 'Could not allocate a unique handle. Please retry.' }, { 'Set-Cookie': clearStateCookie });
-      }
-      await purgeExpiredRows(env);
-      const sessionRaw = randomTokenHex(32);
-      const sessionHash = await sha256Hex(sessionRaw);
-      const csrf = randomTokenHex(24);
-      await env.DB.prepare("INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at) VALUES (?, ?, ?, datetime('now', '+14 days'))")
-        .bind(sessionHash, userId, csrf).run();
-      const returnOrigin = resolveValidatedRedirectOrigin(env, savedState.redirect_to);
-      logEvent('user_signed_in', { userId, provider });
-      const headers = baseHeaders(env, request.headers.get('Origin'));
-      headers.set('Location', returnOrigin);
-      headers.set('Cache-Control', 'no-store');
-      headers.append('Set-Cookie', buildSessionCookie(env, request, sessionRaw, SESSION_TTL_SEC, returnOrigin));
-      headers.append('Set-Cookie', clearStateCookie);
-      return new Response(null, { status: 302, headers });
-    }
-
-    if (request.method === 'GET' && path === '/api/v1/auth/me') {
-      const user = await getAuthedUser(env, request);
-      return jsonResp(env, request, 200, { user }, { 'Cache-Control': 'private, no-store' });
-    }
-
-    if (request.method === 'DELETE' && path === '/api/v1/auth/me') {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
-      if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
-      const verShas = await env.DB.prepare(
-        `SELECT DISTINCT mv.sha256 FROM module_versions mv
-         JOIN modules m ON m.id = mv.module_id
-         WHERE m.author_id = ?`,
-      ).bind(user.id).all<{ sha256: string }>();
-      const modShas = await env.DB.prepare(
-        'SELECT DISTINCT latest_sha256 AS sha256 FROM modules WHERE author_id = ?',
-      ).bind(user.id).all<{ sha256: string }>();
-      const shas = [...verShas.results, ...modShas.results].map((r) => r.sha256);
-      await execBatch(env.DB, [
-        env.DB.prepare('UPDATE blocked_hashes SET blocked_by = NULL WHERE blocked_by = ?').bind(user.id),
-        env.DB.prepare('UPDATE audit_log SET actor_id = NULL WHERE actor_id = ?').bind(user.id),
-        env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id),
-      ]);
-      await gcOrphanedBlobs(env, shas);
-      logEvent('user_erased', { userId: user.id });
-      return jsonResp(env, request, 200, { ok: true }, {
-        'Set-Cookie': buildSessionCookie(env, request, '', 0),
-        'Cache-Control': 'no-store',
+    if (hubMode === 'read_only') {
+      const storageCfg = resolveBlobStorageConfig(env);
+      const ok = storageCfg.valid;
+      const body = request.method === 'HEAD' ? null : JSON.stringify({
+        ok,
+        hubEnabled: true,
+        hubMode: 'read_only',
+        readOnly: true,
+        publishingEnabled: false,
+        service: 'rmt-compose-hub',
+        storage: storageCfg.backend,
+        maxBlobBytes: PUBLIC_MAX_SCORE_BYTES,
+        providers: { github: false, google: false },
+        turnstileSiteKey: null,
       });
+      return new Response(body, { status: ok ? 200 : 503, headers: h });
     }
 
-    if (request.method === 'POST' && path === '/api/v1/auth/logout') {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (user && !verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
-      const raw = readCookie(request, getSessionCookieName(env, request));
-      if (raw) await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(await sha256Hex(raw)).run();
-      return jsonResp(env, request, 200, { ok: true }, {
-        'Set-Cookie': buildSessionCookie(env, request, '', 0),
-        'Cache-Control': 'no-store',
-      });
-    }
+    const readiness = evaluatePublicReadiness(env);
+    const body = request.method === 'HEAD' ? null : JSON.stringify({
+      ok: readiness.allReady,
+      hubEnabled: true,
+      hubMode: 'public',
+      readOnly: false,
+      publishingEnabled: readiness.allReady,
+      turnstileMisconfigured: !readiness.turnstileReady,
+      subjectHmacConfigured: readiness.subjectHmacReady,
+      storageConfigured: readiness.storageReady,
+      service: 'rmt-compose-hub',
+      storage: readiness.storageBackend,
+      maxBlobBytes: PUBLIC_MAX_SCORE_BYTES,
+      providers: {
+        github: readiness.allReady && Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET),
+        google: readiness.allReady && Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+      },
+      turnstileSiteKey: readiness.allReady && env.TURNSTILE_SITE_KEY ? env.TURNSTILE_SITE_KEY.trim() : null,
+    });
+    return new Response(body, { status: readiness.allReady ? 200 : 503, headers: h });
+  }
 
-    // ---- List authenticated author's own modules (any status) ----
-    if (request.method === 'GET' && path === '/api/v1/my/modules') {
-      const user = await getAuthedUser(env, request);
-      if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
-      const rows = await env.DB.prepare(
-        `SELECT m.*,
-                (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv
-         FROM modules m
-         WHERE m.author_id = ?
-         ORDER BY m.updated_at DESC, m.created_at DESC
-         LIMIT 100`,
-      ).bind(user.id).all<Record<string, unknown>>();
-      const items = rows.results.map((r) => ({
-        id: r.id,
-        slug: r.slug,
-        kind: r.kind,
-        title: r.title,
-        description: r.description,
-        authorHandle: user.handle,
-        license: r.license,
-        status: r.status,
-        latestVersion: r.latest_version,
-        sha256: r.latest_sha256,
-        noteCount: r.note_count,
-        tuning: r.tuning,
-        tags: typeof r.tags_csv === 'string' && r.tags_csv ? r.tags_csv.split(',').filter(Boolean) : [],
-        starsCount: r.stars_count,
-        pinsCount: r.pins_count,
-        stats: JSON.parse(String(r.stats_json || '{}')),
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-      }));
-      return jsonResp(env, request, 200, { items }, { 'Cache-Control': 'private, no-store' });
-    }
+  // ---- Mode: 'off' blocks all other /api/v1/* routes ----
+  if (hubMode === 'off' && path.startsWith('/api/v1/')) {
+    return jsonResp(
+      env,
+      request,
+      503,
+      { error: 'Community Hub is currently offline.', code: 'HUB_OFF', hubMode: 'off' },
+      { 'Cache-Control': 'no-store' },
+    );
+  }
 
-    // ---- Author-only module withdraw / delete ----
-    const delModMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})$/);
-    if (request.method === 'DELETE' && delModMatch) {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
-      if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
-      const mod = await env.DB.prepare('SELECT id, author_id, latest_sha256 FROM modules WHERE slug = ?')
-        .bind(delModMatch[1]).first<{ id: string; author_id: string; latest_sha256: string }>();
-      if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
-      if (mod.author_id !== user.id) return jsonResp(env, request, 403, { error: 'Only the author can delete this module.' });
-      const verShas = await env.DB.prepare('SELECT DISTINCT sha256 FROM module_versions WHERE module_id = ?')
-        .bind(mod.id).all<{ sha256: string }>();
-      await env.DB.prepare('DELETE FROM modules WHERE id = ? AND author_id = ?').bind(mod.id, user.id).run();
-      await gcOrphanedBlobs(env, [mod.latest_sha256, ...verShas.results.map((r) => r.sha256)]);
-      logEvent('module_deleted', { modId: mod.id, userId: user.id });
-      return jsonResp(env, request, 200, { ok: true, id: mod.id }, { 'Cache-Control': 'no-store' });
-    }
-
-    // ---- Browse published catalog ----
-    if (request.method === 'GET' && path === '/api/v1/modules') {
-      const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
-      if (!(await checkRateLimit(env, `list:ip:${ipHash}`, MAX_LIST_READS_PER_HOUR))) {
-        return jsonResp(env, request, 429, { error: 'Too many catalog requests. Try again later.' });
-      }
-      const q = sanitizePlainText(url.searchParams.get('q') ?? '', 80);
-      const kind = url.searchParams.get('kind') ?? '';
-      const sort = url.searchParams.get('sort') ?? 'popular';
-      const limit = clampIntQuery(url.searchParams.get('limit'), 24, 1, 60);
-      const offset = clampIntQuery(url.searchParams.get('offset'), 0, 0, 100_000);
-
-      const where: string[] = ["m.status = 'published'"];
-      const binds: unknown[] = [];
-      if (ALLOWED_KINDS.has(kind)) { where.push('m.kind = ?'); binds.push(kind); }
-      if (q) {
-        const cleaned = q.replace(/[%_]/g, '');
-        if (cleaned) {
-          where.push('(m.title LIKE ? OR m.description LIKE ? OR u.handle LIKE ? OR EXISTS (SELECT 1 FROM module_tags mt WHERE mt.module_id = m.id AND mt.tag LIKE ?))');
-          const pat = `%${cleaned}%`;
-          binds.push(pat, pat, pat, pat.toLowerCase());
-        }
-      }
-      const whereSql = where.join(' AND ');
-      const orderBy = sort === 'newest' ? 'm.created_at DESC' : sort === 'pins' ? 'm.pins_count DESC, m.stars_count DESC' : 'm.stars_count DESC, m.created_at DESC';
-      const countRow = await env.DB.prepare(
-        `SELECT COUNT(*) AS total FROM modules m JOIN users u ON u.id = m.author_id WHERE ${whereSql}`,
-      ).bind(...binds).first<{ total: number }>();
-      const rows = await env.DB.prepare(
-        `SELECT m.*, u.handle AS author_handle,
-                (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv
-         FROM modules m JOIN users u ON u.id = m.author_id
-         WHERE ${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-      ).bind(...binds, limit, offset).all<Record<string, unknown>>();
-
-      const viewer = await getAuthedUser(env, request);
-      const starredIds = new Set<string>();
-      if (viewer && rows.results.length > 0) {
-        const ids = rows.results.map((r) => String(r.id));
-        const placeholders = ids.map(() => '?').join(', ');
-        const starRows = await env.DB.prepare(
-          `SELECT module_id FROM stars WHERE user_id = ? AND module_id IN (${placeholders})`,
-        ).bind(viewer.id, ...ids).all<{ module_id: string }>();
-        for (const sr of starRows.results) starredIds.add(sr.module_id);
-      }
-
-      const items = rows.results.map((r) => ({
-        id: r.id,
-        slug: r.slug,
-        kind: r.kind,
-        title: r.title,
-        description: r.description,
-        authorHandle: r.author_handle,
-        license: r.license,
-        status: r.status,
-        latestVersion: r.latest_version,
-        sha256: r.latest_sha256,
-        noteCount: r.note_count,
-        tuning: r.tuning,
-        tags: typeof r.tags_csv === 'string' && r.tags_csv ? r.tags_csv.split(',').filter(Boolean) : [],
-        starsCount: r.stars_count,
-        pinsCount: r.pins_count,
-        viewerStarred: viewer ? starredIds.has(String(r.id)) : false,
-        stats: JSON.parse(String(r.stats_json || '{}')),
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-      }));
-      return jsonResp(env, request, 200, { items, total: Number(countRow?.total ?? items.length) }, { 'Cache-Control': 'private, no-store' });
-    }
-
-    // ---- Fetch immutable canonical version ----
-    const verMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})\/(latest|v\/(\d+))$/);
-    if (request.method === 'GET' && verMatch) {
-      const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
-      if (!(await checkRateLimit(env, `read:ip:${ipHash}`, MAX_MODULE_READS_PER_HOUR))) {
-        return jsonResp(env, request, 429, { error: 'Too many module requests. Try again later.' });
-      }
-      const slug = verMatch[1];
-      const reqVer = verMatch[3] ? Number(verMatch[3]) : null;
-      const modRow = await env.DB.prepare(
-        `SELECT m.*, u.handle AS author_handle FROM modules m JOIN users u ON u.id = m.author_id WHERE m.slug = ?`,
-      ).bind(slug).first<Record<string, unknown>>();
-      if (!modRow) return jsonResp(env, request, 404, { error: 'Module not found.' });
-      if (modRow.status !== 'published') {
-        const viewer = await getAuthedUser(env, request);
-        const canSee = viewer && (viewer.id === modRow.author_id || viewer.role === 'moderator' || viewer.role === 'admin');
-        if (!canSee) return jsonResp(env, request, 404, { error: 'Module not found.' });
-      }
-      const vNum = reqVer ?? Number(modRow.latest_version);
-      const vRow = await env.DB.prepare('SELECT r2_key, sha256 FROM module_versions WHERE module_id = ? AND version_num = ?')
-        .bind(modRow.id, vNum).first<{ r2_key: string; sha256: string }>();
-      if (!vRow) return jsonResp(env, request, 404, { error: 'Version not found.' });
-      const blobText = await readCanonicalBlob(env, vRow.r2_key, vRow.sha256);
-      if (blobText === null) return jsonResp(env, request, 404, { error: 'Canonical score blob missing.' });
-      const cacheCtl = reqVer != null && modRow.status === 'published'
-        ? 'public, max-age=300, stale-while-revalidate=600'
-        : 'private, no-store';
-      const modMeta = {
-        id: modRow.id,
-        slug: modRow.slug,
-        kind: modRow.kind,
-        title: modRow.title,
-        description: modRow.description,
-        authorHandle: modRow.author_handle,
-        license: modRow.license,
-        status: modRow.status,
-        latestVersion: vNum,
-        sha256: vRow.sha256,
-        noteCount: modRow.note_count,
-        stats: JSON.parse(String(modRow.stats_json || '{}')),
-      };
-      const h = baseHeaders(env, request.headers.get('Origin'));
-      h.set('Content-Type', 'application/json; charset=utf-8');
-      h.set('Cache-Control', cacheCtl);
-      return new Response(`{"module":${JSON.stringify(modMeta)},"score":${blobText}}`, { status: 200, headers: h });
-    }
-
-    // ---- Zero-trust canonical module publish ----
-    if (request.method === 'POST' && path === '/api/v1/modules') {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
-      if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
-
-      const maxPerHour = Math.max(1, Number(env.MAX_UPLOADS_PER_HOUR) || 10);
-      const ip = request.headers.get('CF-Connecting-IP');
-      const ipHash = await hashIp(env, ip);
-      if (!(await checkRateLimit(env, `upload:u:${user.id}`, maxPerHour))) {
-        return jsonResp(env, request, 429, { error: 'Hourly upload rate limit reached.' });
-      }
-      if (!(await checkRateLimit(env, `upload:ip:${ipHash}`, maxPerHour * 2))) {
-        return jsonResp(env, request, 429, { error: 'Hourly network upload rate limit reached.' });
-      }
-      if (user.role === 'user') {
-        const maxPendingUser = parsePositiveInt(env.MAX_PENDING_PER_USER, DEFAULT_MAX_PENDING_PER_USER);
-        const maxPendingGlobal = parsePositiveInt(env.MAX_PENDING_GLOBAL, DEFAULT_MAX_PENDING_GLOBAL);
-        const userPending = await env.DB.prepare(
-          "SELECT COUNT(*) AS total FROM modules WHERE author_id = ? AND status = 'pending_review'",
-        ).bind(user.id).first<{ total: number }>();
-        if (Number(userPending?.total ?? 0) >= maxPendingUser) {
-          return jsonResp(env, request, 429, { error: 'Maximum pending submissions reached. Wait for review or withdraw an existing item.' });
-        }
-        const globalPending = await env.DB.prepare(
-          "SELECT COUNT(*) AS total FROM modules WHERE status = 'pending_review'",
-        ).first<{ total: number }>();
-        if (Number(globalPending?.total ?? 0) >= maxPendingGlobal) {
-          return jsonResp(env, request, 503, { error: 'Moderation queue is currently full. Please try again later.' });
-        }
-      }
-      await purgeExpiredRows(env);
-
-      const bodyRead = await readBoundedUtf8(request.body, MAX_UPLOAD_BYTES + 16_384);
-      if (!bodyRead.ok) return jsonResp(env, request, 413, { error: bodyRead.error });
-
-      const payload = parseJsonObject(bodyRead.text);
-      if (!payload) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' });
-      if (!(await verifyTurnstile(env, typeof payload.turnstileToken === 'string' ? payload.turnstileToken : undefined, ip))) {
-        return jsonResp(env, request, 403, { error: 'Turnstile verification failed.' });
-      }
-      const title = sanitizePlainText(payload.title, 80);
-      const description = sanitizePlainText(payload.description, 500);
-      const kind = String(payload.kind || '');
-      const license = String(payload.license || '');
-      if (title.length < 2) return jsonResp(env, request, 400, { error: 'Title must be at least 2 characters.' });
-      if (!ALLOWED_KINDS.has(kind)) return jsonResp(env, request, 400, { error: 'Invalid module kind.' });
-      if (!ALLOWED_LICENSES.has(license)) return jsonResp(env, request, 400, { error: 'Unsupported license.' });
-      if (payload.attestedOriginal !== true) return jsonResp(env, request, 400, { error: 'Originality/public-domain attestation is required.' });
-      if (!payload.score || typeof payload.score !== 'object' || Array.isArray(payload.score)) {
-        return jsonResp(env, request, 400, { error: 'Missing score object.' });
-      }
-
-      const validated = validateAndCanonicalizeScore(JSON.stringify(payload.score));
-      if (!validated.ok) {
-        logEvent('upload_rejected', { userId: user.id, reason: validated.error });
-        return jsonResp(env, request, 400, { error: validated.error });
-      }
-
-      const digest = await sha256Hex(validated.canonicalJson);
-      const banned = await env.DB.prepare('SELECT sha256 FROM blocked_hashes WHERE sha256 = ?').bind(digest).first();
-      if (banned) return jsonResp(env, request, 403, { error: 'This module content has been blocked.' });
-
-      const r2Key = `modules/sha256/${digest}.json`;
-      const stored = await writeCanonicalBlob(env, r2Key, digest, validated.canonicalJson, validated.byteLength);
-      if (!stored.ok) return jsonResp(env, request, stored.status, { error: stored.error });
-
-      const modId = crypto.randomUUID();
-      const verId = crypto.randomUUID();
-      const slug = makeSlug(title);
-      const status = user.role === 'user' ? 'pending_review' : 'published';
-      const statsJson = JSON.stringify(validated.stats);
-      const tuning = sanitizePlainText(payload.tuning, 40) || null;
-
-      const insertStmts: D1Prepared[] = [
-        env.DB.prepare(
-          `INSERT INTO modules (id, slug, author_id, kind, title, description, license, status, latest_version, latest_sha256, note_count, tuning, stats_json, attested_original)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 1)`,
-        ).bind(modId, slug, user.id, kind, title, description, license, status, digest, validated.stats.noteCount, tuning, statsJson),
-        env.DB.prepare(
-          `INSERT INTO module_versions (id, module_id, version_num, sha256, r2_key, byte_len, note_count, stats_json)
-           VALUES (?, ?, 1, ?, ?, ?, ?, ?)`,
-        ).bind(verId, modId, digest, r2Key, validated.byteLength, validated.stats.noteCount, statsJson),
-      ];
-
-      const tags = Array.isArray(payload.tags) ? payload.tags.slice(0, 10) : [];
-      for (const rawTag of tags) {
-        const t = sanitizePlainText(rawTag, 24).toLowerCase().replace(/[^a-z0-9_-]/g, '');
-        if (t) insertStmts.push(env.DB.prepare('INSERT OR IGNORE INTO module_tags (module_id, tag) VALUES (?, ?)').bind(modId, t));
-      }
-      await execBatch(env.DB, insertStmts);
-
-      logEvent('upload_accepted', { modId, slug, userId: user.id, status, notes: validated.stats.noteCount, bytes: validated.byteLength, storage: env.BUCKET ? 'r2' : 'd1' });
-      return jsonResp(env, request, 201, {
-        module: { id: modId, slug, kind, title, description, authorHandle: user.handle, license, status, latestVersion: 1, sha256: digest, stats: validated.stats },
-      });
-    }
-
-    // ---- Star toggle (recounted directly from stars table to avoid drift) ----
-    const starMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})\/star$/);
-    if (request.method === 'POST' && starMatch) {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
-      if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
-      if (!(await checkRateLimit(env, `star:u:${user.id}`, MAX_STARS_PER_HOUR))) {
-        return jsonResp(env, request, 429, { error: 'Hourly star rate limit reached.' });
-      }
-      const mod = await env.DB.prepare("SELECT id FROM modules WHERE slug = ? AND status = 'published'")
-        .bind(starMatch[1]).first<{ id: string }>();
-      if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
-      const exists = await env.DB.prepare('SELECT 1 FROM stars WHERE user_id = ? AND module_id = ?').bind(user.id, mod.id).first();
-      let starred: boolean;
-      if (exists) {
-        await env.DB.prepare('DELETE FROM stars WHERE user_id = ? AND module_id = ?').bind(user.id, mod.id).run();
-        starred = false;
-      } else {
-        await env.DB.prepare('INSERT OR IGNORE INTO stars (user_id, module_id) VALUES (?, ?)').bind(user.id, mod.id).run();
-        starred = true;
-      }
-      await env.DB.prepare('UPDATE modules SET stars_count = (SELECT COUNT(*) FROM stars WHERE module_id = ?) WHERE id = ?')
-        .bind(mod.id, mod.id).run();
-      const countRow = await env.DB.prepare('SELECT COUNT(*) AS c FROM stars WHERE module_id = ?')
-        .bind(mod.id).first<{ c: number }>();
-      return jsonResp(env, request, 200, { starred, starsCount: Number(countRow?.c ?? 0) });
-    }
-
-    // ---- Abuse / DMCA report ----
-    const repMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})\/report$/);
-    if (request.method === 'POST' && repMatch) {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
-      if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
-      if (!(await checkRateLimit(env, `report:u:${user.id}`, MAX_REPORTS_PER_HOUR))) {
-        return jsonResp(env, request, 429, { error: 'Hourly report rate limit reached.' });
-      }
-      const body = await readBoundedUtf8(request.body, 8_192);
-      if (!body.ok) return jsonResp(env, request, 413, { error: body.error });
-      const data = parseJsonObject(body.text, 8_192);
-      if (!data) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' });
-      const reason = String(data.reason || '');
-      if (!ALLOWED_REASONS.has(reason)) return jsonResp(env, request, 400, { error: 'Invalid report reason.' });
-      const details = sanitizePlainText(data.details, 600);
-      const mod = await env.DB.prepare("SELECT id FROM modules WHERE slug = ? AND status = 'published'").bind(repMatch[1]).first<{ id: string }>();
-      if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
-      const existingRep = await env.DB.prepare("SELECT id FROM reports WHERE module_id = ? AND reporter_id = ? AND status = 'open'")
-        .bind(mod.id, user.id).first<{ id: string }>();
-      if (existingRep) return jsonResp(env, request, 409, { error: 'You already have an open report for this module.' });
-      const rid = crypto.randomUUID();
-      try {
-        await env.DB.prepare('INSERT INTO reports (id, module_id, reporter_id, reason, details) VALUES (?, ?, ?, ?, ?)')
-          .bind(rid, mod.id, user.id, reason, details).run();
-      } catch (e) {
-        if (/unique/i.test(e instanceof Error ? e.message : String(e))) {
-          return jsonResp(env, request, 409, { error: 'You already have an open report for this module.' });
-        }
-        throw e;
-      }
-      await env.DB.prepare('INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, ?, ?, ?, ?, ?)')
-        .bind(crypto.randomUUID(), user.id, 'report_created', 'module', mod.id, JSON.stringify({ reason })).run();
-      logEvent('report_created', { reportId: rid, moduleId: mod.id, userId: user.id, reason });
-      return jsonResp(env, request, 201, { ok: true, reportId: rid });
-    }
-
-    // ---- Moderator queue & decision (strict RBAC) ----
-    if (request.method === 'GET' && path === '/api/v1/mod/queue') {
-      const user = await getAuthedUser(env, request);
-      if (!user || (user.role !== 'moderator' && user.role !== 'admin')) {
-        return jsonResp(env, request, 403, { error: 'Moderator access required.' });
-      }
-      const limit = clampIntQuery(url.searchParams.get('limit'), 50, 1, 100);
-      const offset = clampIntQuery(url.searchParams.get('offset'), 0, 0, 100_000);
-      const pendingCount = await env.DB.prepare(
-        "SELECT COUNT(*) AS total FROM modules WHERE status = 'pending_review'",
-      ).first<{ total: number }>();
-      const reportsCount = await env.DB.prepare(
-        "SELECT COUNT(*) AS total FROM reports WHERE status = 'open'",
-      ).first<{ total: number }>();
-      const pending = await env.DB.prepare(
-        `SELECT m.id, m.slug, m.kind, m.title, m.description, m.license, m.latest_version, m.note_count, m.created_at,
-                u.handle AS author_handle
-         FROM modules m JOIN users u ON u.id = m.author_id
-         WHERE m.status = 'pending_review' ORDER BY m.created_at ASC LIMIT ? OFFSET ?`,
-      ).bind(limit, offset).all();
-      const reports = await env.DB.prepare(
-        `SELECT r.id, r.module_id, r.reason, r.details, r.created_at,
-                u.handle AS reporter_handle,
-                m.slug AS module_slug, m.title AS module_title, m.status AS module_status, m.latest_version AS module_version
-         FROM reports r
-         JOIN users u ON u.id = r.reporter_id
-         JOIN modules m ON m.id = r.module_id
-         WHERE r.status = 'open' ORDER BY r.created_at ASC LIMIT ? OFFSET ?`,
-      ).bind(limit, offset).all();
-      return jsonResp(env, request, 200, {
-        pending: pending.results,
-        reports: reports.results,
-        pendingTotal: Number(pendingCount?.total ?? pending.results.length),
-        reportsTotal: Number(reportsCount?.total ?? reports.results.length),
-      }, { 'Cache-Control': 'private, no-store' });
-    }
-
-    const decMatch = path.match(/^\/api\/v1\/mod\/modules\/([a-z0-9-]{8,64})\/decision$/);
-    if (request.method === 'POST' && decMatch) {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user || (user.role !== 'moderator' && user.role !== 'admin') || !verifyCsrf(request, user)) {
-        return jsonResp(env, request, 403, { error: 'Moderator access required.' });
-      }
-      const body = await readBoundedUtf8(request.body, 4_096);
-      if (!body.ok) return jsonResp(env, request, 413, { error: body.error });
-      const data = parseJsonObject(body.text, 4_096);
-      if (!data) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' });
-      const decision = String(data.decision || '');
-      const reason = sanitizePlainText(data.reason, 200);
-      const mod = await env.DB.prepare('SELECT id, author_id, status, latest_sha256 FROM modules WHERE id = ?')
-        .bind(decMatch[1]).first<{ id: string; author_id: string; status: string; latest_sha256: string }>();
-      if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
-      const threshold = Math.max(1, Number(env.TRUST_APPROVAL_THRESHOLD) || 3);
-      if (decision === 'approve') {
-        if (mod.status === 'pending_review') {
-          const transitioned = await env.DB.prepare(
-            `UPDATE modules SET status = 'published', updated_at = datetime('now')
-             WHERE id = ? AND status = 'pending_review'
-               AND latest_sha256 NOT IN (SELECT sha256 FROM blocked_hashes)
-               AND NOT EXISTS (
-                 SELECT 1 FROM module_versions mv
-                 JOIN blocked_hashes bh ON bh.sha256 = mv.sha256
-                 WHERE mv.module_id = modules.id
-               )
-             RETURNING id`,
-          ).bind(mod.id).first<{ id: string }>();
-          if (!transitioned) {
-            return jsonResp(env, request, 409, { error: 'Cannot approve a module whose content hash is banned or whose status has already changed.' });
-          }
-          await env.DB.prepare('UPDATE users SET approved_count = approved_count + 1 WHERE id = ?').bind(mod.author_id).run();
-          if (env.TRUST_AUTO_PROMOTE === 'true') {
-            await env.DB.prepare("UPDATE users SET role = 'trusted' WHERE id = ? AND role = 'user' AND approved_count >= ?")
-              .bind(mod.author_id, threshold).run();
-          }
-        } else if (mod.status !== 'published') {
-          const transitioned = await env.DB.prepare(
-            `UPDATE modules SET status = 'published', updated_at = datetime('now')
-             WHERE id = ? AND status != 'published'
-               AND latest_sha256 NOT IN (SELECT sha256 FROM blocked_hashes)
-               AND NOT EXISTS (
-                 SELECT 1 FROM module_versions mv
-                 JOIN blocked_hashes bh ON bh.sha256 = mv.sha256
-                 WHERE mv.module_id = modules.id
-               )
-             RETURNING id`,
-          ).bind(mod.id).first<{ id: string }>();
-          if (!transitioned) {
-            return jsonResp(env, request, 409, { error: 'Cannot approve a module whose content hash is banned or already published.' });
-          }
-        }
-      } else if (decision === 'unlist' || decision === 'remove' || decision === 'ban_hash') {
-        if (decision === 'ban_hash') {
-          const affectedShas = await env.DB.prepare(
-            `SELECT DISTINCT sha256 FROM module_versions
-             WHERE module_id = ?
-                OR module_id IN (SELECT id FROM modules WHERE latest_sha256 = ?)
-                OR module_id IN (SELECT module_id FROM module_versions WHERE sha256 = ?)`,
-          ).bind(mod.id, mod.latest_sha256, mod.latest_sha256).all<{ sha256: string }>();
-          await env.DB.prepare('INSERT OR IGNORE INTO blocked_hashes (sha256, reason, blocked_by) VALUES (?, ?, ?)')
-            .bind(mod.latest_sha256, reason || 'policy', user.id).run();
-          await env.DB.prepare(
-            `UPDATE modules SET status = 'removed', updated_at = datetime('now')
-             WHERE id = ? OR latest_sha256 = ? OR id IN (SELECT module_id FROM module_versions WHERE sha256 = ?)`,
-          ).bind(mod.id, mod.latest_sha256, mod.latest_sha256).run();
-          await env.DB.prepare(
-            `UPDATE reports SET status = 'resolved'
-             WHERE status = 'open' AND (module_id = ? OR module_id IN (SELECT id FROM modules WHERE latest_sha256 = ?) OR module_id IN (SELECT module_id FROM module_versions WHERE sha256 = ?))`,
-          ).bind(mod.id, mod.latest_sha256, mod.latest_sha256).run();
-          await gcOrphanedBlobs(env, [mod.latest_sha256, ...affectedShas.results.map((r) => r.sha256)]);
-        } else {
-          const nextStatus = decision === 'unlist' ? 'unlisted' : 'removed';
-          await env.DB.prepare("UPDATE modules SET status = ?, updated_at = datetime('now') WHERE id = ?").bind(nextStatus, mod.id).run();
-          if (decision === 'remove') {
-            const verShas = await env.DB.prepare('SELECT DISTINCT sha256 FROM module_versions WHERE module_id = ?')
-              .bind(mod.id).all<{ sha256: string }>();
-            await env.DB.prepare("UPDATE reports SET status = 'resolved' WHERE module_id = ? AND status = 'open'").bind(mod.id).run();
-            await gcOrphanedBlobs(env, [mod.latest_sha256, ...verShas.results.map((r) => r.sha256)]);
-          }
-        }
-      } else {
-        return jsonResp(env, request, 400, { error: 'Invalid moderation decision.' });
-      }
-      await env.DB.prepare('INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, ?, ?, ?, ?, ?)')
-        .bind(crypto.randomUUID(), user.id, `mod_${decision}`, 'module', mod.id, JSON.stringify({ reason })).run();
-      logEvent('mod_decision', { actorId: user.id, moduleId: mod.id, decision });
-      return jsonResp(env, request, 200, { ok: true, decision });
-    }
-
-    const dismissMatch = path.match(/^\/api\/v1\/mod\/reports\/([a-z0-9-]{8,64})\/dismiss$/);
-    if (request.method === 'POST' && dismissMatch) {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user || (user.role !== 'moderator' && user.role !== 'admin') || !verifyCsrf(request, user)) {
-        return jsonResp(env, request, 403, { error: 'Moderator access required.' });
-      }
-      const rep = await env.DB.prepare('SELECT id FROM reports WHERE id = ?')
-        .bind(dismissMatch[1]).first<{ id: string }>();
-      if (!rep) return jsonResp(env, request, 404, { error: 'Report not found.' });
-      await env.DB.prepare("UPDATE reports SET status = 'dismissed' WHERE id = ?").bind(rep.id).run();
-      await env.DB.prepare('INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, ?, ?, ?, ?, ?)')
-        .bind(crypto.randomUUID(), user.id, 'mod_report_dismissed', 'report', rep.id, '{}').run();
-      logEvent('mod_report_dismissed', { actorId: user.id, reportId: rep.id });
-      return jsonResp(env, request, 200, { ok: true, reportId: rep.id });
-    }
-
-    // ---- Admin-only user role & suspension management ----
-    const userStatusMatch = path.match(/^\/api\/v1\/mod\/users\/([a-zA-Z0-9-]{8,64})\/status$/);
-    if (request.method === 'POST' && userStatusMatch) {
-      if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
-      const user = await getAuthedUser(env, request);
-      if (!user || user.role !== 'admin' || !verifyCsrf(request, user)) {
-        return jsonResp(env, request, 403, { error: 'Admin access required.' });
-      }
-      const targetId = userStatusMatch[1];
-      if (targetId === user.id) {
-        return jsonResp(env, request, 400, { error: 'Cannot modify your own account status.' });
-      }
-      const body = await readBoundedUtf8(request.body, 2_048);
-      if (!body.ok) return jsonResp(env, request, 413, { error: body.error });
-      const data = parseJsonObject(body.text, 2_048);
-      if (!data) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' });
-      const hasRole = data.role !== undefined;
-      const hasSuspended = data.suspended !== undefined;
-      if (!hasRole && !hasSuspended) {
-        return jsonResp(env, request, 400, { error: 'Provide role and/or suspended fields.' });
-      }
-      if (hasRole && (typeof data.role !== 'string' || !ASSIGNABLE_ROLES.has(data.role as AuthedUser['role']))) {
-        return jsonResp(env, request, 400, { error: 'Role must be one of user, trusted, or moderator.' });
-      }
-      if (hasSuspended && typeof data.suspended !== 'boolean') {
-        return jsonResp(env, request, 400, { error: 'suspended must be a boolean.' });
-      }
-      const target = await env.DB.prepare('SELECT id, role, suspended FROM users WHERE id = ?')
-        .bind(targetId).first<{ id: string; role: AuthedUser['role']; suspended: number }>();
-      if (!target) return jsonResp(env, request, 404, { error: 'User not found.' });
-      if (target.role === 'admin') {
-        return jsonResp(env, request, 403, { error: 'Cannot modify another admin account via API.' });
-      }
-      const nextRole = hasRole ? (data.role as AuthedUser['role']) : target.role;
-      const nextSuspended = hasSuspended ? (data.suspended ? 1 : 0) : target.suspended;
-      const stmts: D1Prepared[] = [
-        env.DB.prepare('UPDATE users SET role = ?, suspended = ? WHERE id = ?').bind(nextRole, nextSuspended, target.id),
-      ];
-      if (nextSuspended === 1) {
-        stmts.push(env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(target.id));
-      }
-      stmts.push(
-        env.DB.prepare('INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, ?, ?, ?, ?, ?)')
-          .bind(crypto.randomUUID(), user.id, 'admin_user_status', 'user', target.id, JSON.stringify({ role: nextRole, suspended: Boolean(nextSuspended) })),
+  const requirePublicWriteMode = (): Response | null => {
+    if (hubMode === 'read_only') {
+      return jsonResp(
+        env,
+        request,
+        503,
+        { error: 'Community Hub is currently in read-only mode.', code: 'HUB_READ_ONLY', hubMode: 'read_only' },
+        { 'Cache-Control': 'no-store' },
       );
-      await execBatch(env.DB, stmts);
-      logEvent('admin_user_status', { actorId: user.id, targetUserId: target.id, role: nextRole, suspended: Boolean(nextSuspended) });
-      return jsonResp(env, request, 200, { ok: true, userId: target.id, role: nextRole, suspended: Boolean(nextSuspended) });
+    }
+    const readiness = evaluatePublicReadiness(env);
+    if (!readiness.allReady) {
+      return jsonResp(
+        env,
+        request,
+        503,
+        {
+          error: 'Community Hub publishing/authentication is not fully configured.',
+          code: 'HUB_MISCONFIGURED',
+          hubMode: 'public',
+        },
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    return null;
+  };
+
+  // ---- OAuth sign-in redirect flow (cookie-bound state, zero PII storage) ----
+  const authStartMatch = path.match(/^\/api\/v1\/auth\/(?:login\/)?(github|google)$/);
+  if (request.method === 'GET' && authStartMatch) {
+    const blocked = requirePublicWriteMode();
+    if (blocked) return blocked;
+
+    const provider = authStartMatch[1] as 'github' | 'google';
+    const clientId = provider === 'github' ? env.GITHUB_CLIENT_ID : env.GOOGLE_CLIENT_ID;
+    const clientSecret = provider === 'github' ? env.GITHUB_CLIENT_SECRET : env.GOOGLE_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      return jsonResp(env, request, 503, { error: `${provider} OAuth is not configured.` }, { 'Cache-Control': 'no-store' });
+    }
+    const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
+    const rl = await checkRateLimitWindow(env, `auth:ip:${ipHash}`, MAX_AUTH_STARTS_PER_HOUR, 3600);
+    if (!rl.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Too many sign-in attempts. Try again later.', code: 'RATE_LIMITED', retryAfterSec: rl.retryAfterSec },
+        { 'Retry-After': String(rl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+    await purgeExpiredRows(env);
+    const redirectTo = resolveValidatedRedirectOrigin(env, url.searchParams.get('redirect_to'));
+    const state = randomTokenHex(24);
+    const stateHash = await sha256Hex(state);
+    await env.DB.prepare(
+      "INSERT INTO oauth_states (state_hash, provider, expires_at, redirect_to) VALUES (?, ?, datetime('now', '+10 minutes'), ?)",
+    ).bind(stateHash, provider, redirectTo).run();
+    const callback = `${url.origin}/api/v1/auth/callback/${provider}`;
+    const authUrl = provider === 'github'
+      ? `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(callback)}&scope=read:user%20user:email&state=${state}`
+      : `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(callback)}&response_type=code&scope=openid%20email&state=${state}`;
+    const headers = baseHeaders(env, request.headers.get('Origin'));
+    headers.set('Location', authUrl);
+    headers.set('Set-Cookie', buildOAuthStateCookie(env, request, state, OAUTH_STATE_TTL_SEC));
+    headers.set('Cache-Control', 'no-store');
+    return new Response(null, { status: 302, headers });
+  }
+
+  const cbMatch = path.match(/^\/api\/v1\/auth\/callback\/(github|google)$/);
+  if (request.method === 'GET' && cbMatch) {
+    const clearStateCookie = buildOAuthStateCookie(env, request, '', 0);
+    if (hubMode === 'read_only') {
+      return jsonResp(
+        env,
+        request,
+        503,
+        { error: 'Community Hub is currently in read-only mode.', code: 'HUB_READ_ONLY', hubMode: 'read_only' },
+        { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+      );
+    }
+    const readiness = evaluatePublicReadiness(env);
+    if (!readiness.allReady) {
+      return jsonResp(
+        env,
+        request,
+        503,
+        {
+          error: 'Community Hub publishing/authentication is not fully configured.',
+          code: 'HUB_MISCONFIGURED',
+          hubMode: 'public',
+        },
+        { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+      );
     }
 
-    return jsonResp(env, request, 404, { error: 'Not found.' });
+    const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
+    const cbRl = await checkRateLimitWindow(env, `authcb:ip:${ipHash}`, MAX_AUTH_CALLBACKS_PER_HOUR, 3600);
+    if (!cbRl.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Too many OAuth callback attempts. Try again later.', code: 'RATE_LIMITED', retryAfterSec: cbRl.retryAfterSec },
+        { 'Set-Cookie': clearStateCookie, 'Retry-After': String(cbRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+
+    const provider = cbMatch[1] as 'github' | 'google';
+    const code = url.searchParams.get('code') || '';
+    const state = url.searchParams.get('state') || '';
+    if (!code || state.length < 24) {
+      return jsonResp(env, request, 400, { error: 'Invalid OAuth callback parameters.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+    }
+    const cookieState = readCookie(request, getOAuthStateCookieName(env, request)) || '';
+    if (!cookieState || !constantTimeEqual(cookieState, state)) {
+      return jsonResp(env, request, 400, { error: 'Missing or mismatched OAuth state cookie.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+    }
+    const stateHash = await sha256Hex(state);
+    const savedState = await env.DB.prepare(
+      "DELETE FROM oauth_states WHERE state_hash = ? AND provider = ? AND expires_at > datetime('now') RETURNING redirect_to",
+    ).bind(stateHash, provider).first<{ redirect_to: string | null }>();
+    if (!savedState) {
+      return jsonResp(env, request, 400, { error: 'Expired or invalid OAuth state.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+    }
+
+    const clientId = provider === 'github' ? env.GITHUB_CLIENT_ID : env.GOOGLE_CLIENT_ID;
+    const clientSecret = provider === 'github' ? env.GITHUB_CLIENT_SECRET : env.GOOGLE_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      return jsonResp(env, request, 503, { error: 'OAuth secrets not configured.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+    }
+    const callback = `${url.origin}/api/v1/auth/callback/${provider}`;
+
+    let providerSubject = '';
+    if (provider === 'github') {
+      const tokResp = await httpFetch('https://github.com/login/oauth/access_token', {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code, redirect_uri: callback }),
+      });
+      if (!tokResp.ok) {
+        return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+      const tok = (await tokResp.json()) as { access_token?: string };
+      if (!tok.access_token) {
+        return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+
+      const uResp = await httpFetch('https://api.github.com/user', {
+        headers: {
+          Authorization: `Bearer ${tok.access_token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'rmt-compose-hub',
+        },
+      });
+      if (!uResp.ok) {
+        return jsonResp(env, request, 401, { error: 'Could not read GitHub profile.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+      const gh = (await uResp.json()) as { id?: number | string; type?: string; created_at?: string };
+      if (gh.id === undefined || gh.id === null || String(gh.id).trim() === '') {
+        return jsonResp(env, request, 401, { error: 'Could not read GitHub profile.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+      if (gh.type && gh.type !== 'User') {
+        return jsonResp(
+          env,
+          request,
+          403,
+          { error: 'Only individual GitHub user accounts are permitted.', code: 'INVALID_ACCOUNT_TYPE' },
+          { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+        );
+      }
+      const minAgeDays = parseNonNegInt(env.MIN_GITHUB_ACCOUNT_AGE_DAYS, DEFAULT_MIN_GITHUB_ACCOUNT_AGE_DAYS);
+      const createdMs = typeof gh.created_at === 'string' ? Date.parse(gh.created_at) : NaN;
+      const ageMs = Date.now() - createdMs;
+      if (!Number.isFinite(createdMs) || ageMs < minAgeDays * 86_400_000) {
+        return jsonResp(
+          env,
+          request,
+          403,
+          { error: 'GitHub account does not meet the minimum account age requirement.', code: 'ACCOUNT_TOO_NEW' },
+          { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+        );
+      }
+
+      const emailsResp = await httpFetch('https://api.github.com/user/emails', {
+        headers: {
+          Authorization: `Bearer ${tok.access_token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'rmt-compose-hub',
+        },
+      });
+      if (!emailsResp.ok) {
+        return jsonResp(
+          env,
+          request,
+          403,
+          { error: 'A verified GitHub email address is required.', code: 'UNVERIFIED_EMAIL' },
+          { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+        );
+      }
+      const emailsJson: unknown = await emailsResp.json();
+      const hasVerifiedEmail =
+        Array.isArray(emailsJson) &&
+        emailsJson.some((entry) => Boolean(entry && typeof entry === 'object' && (entry as { verified?: unknown }).verified === true));
+      if (!hasVerifiedEmail) {
+        return jsonResp(
+          env,
+          request,
+          403,
+          { error: 'A verified GitHub email address is required.', code: 'UNVERIFIED_EMAIL' },
+          { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+        );
+      }
+      providerSubject = String(gh.id);
+    } else {
+      const tokResp = await httpFetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          code,
+          redirect_uri: callback,
+          grant_type: 'authorization_code',
+        }),
+      });
+      if (!tokResp.ok) {
+        return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+      const tok = (await tokResp.json()) as { access_token?: string };
+      if (!tok.access_token) {
+        return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+      const uResp = await httpFetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${tok.access_token}` },
+      });
+      if (!uResp.ok) {
+        return jsonResp(env, request, 401, { error: 'Could not read Google profile.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+      const gg = (await uResp.json()) as { sub?: string; email_verified?: unknown };
+      if (!gg.sub || typeof gg.sub !== 'string' || !gg.sub.trim()) {
+        return jsonResp(env, request, 401, { error: 'Could not read Google profile.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
+      }
+      if (gg.email_verified !== true) {
+        return jsonResp(
+          env,
+          request,
+          403,
+          { error: 'A verified Google email address is required.', code: 'UNVERIFIED_EMAIL' },
+          { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+        );
+      }
+      providerSubject = gg.sub.trim();
+    }
+
+    const subjectHmac = await computeSubjectHmac(env.SUBJECT_HMAC_SECRET!, provider, providerSubject);
+
+    // Check permanent keyed-HMAC tombstone first (enforces bans & pseudonym stability across account deletions)
+    let tombstone = await env.DB.prepare(
+      'SELECT subject_hmac, pseudonym, suspended FROM account_tombstones WHERE subject_hmac = ?',
+    ).bind(subjectHmac).first<{ subject_hmac: string; pseudonym: string; suspended: number }>();
+
+    if (tombstone && tombstone.suspended === 1) {
+      return jsonResp(
+        env,
+        request,
+        403,
+        { error: 'Account suspended.', code: 'ACCOUNT_SUSPENDED' },
+        { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+      );
+    }
+
+    let pseudonym = tombstone?.pseudonym ?? '';
+    if (!tombstone) {
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const candidate = deriveMusicalPseudonym(subjectHmac, attempt);
+        const handleTaken = await env.DB.prepare('SELECT 1 FROM users WHERE handle = ?')
+          .bind(candidate).first();
+        if (handleTaken) continue;
+        try {
+          await env.DB.prepare(
+            'INSERT INTO account_tombstones (subject_hmac, pseudonym) VALUES (?, ?)',
+          ).bind(subjectHmac, candidate).run();
+          pseudonym = candidate;
+          break;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (!/unique/i.test(msg)) throw e;
+          const raced = await env.DB.prepare(
+            'SELECT subject_hmac, pseudonym, suspended FROM account_tombstones WHERE subject_hmac = ?',
+          ).bind(subjectHmac).first<{ subject_hmac: string; pseudonym: string; suspended: number }>();
+          if (raced) {
+            if (raced.suspended === 1) {
+              return jsonResp(
+                env,
+                request,
+                403,
+                { error: 'Account suspended.', code: 'ACCOUNT_SUSPENDED' },
+                { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+              );
+            }
+            pseudonym = raced.pseudonym;
+            break;
+          }
+        }
+      }
+      if (!pseudonym) {
+        return jsonResp(
+          env,
+          request,
+          503,
+          { error: 'Could not allocate a unique pseudonym. Please retry.' },
+          { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+        );
+      }
+    }
+
+    const existing = await env.DB.prepare(
+      'SELECT id, handle, display_name, suspended, subject_hmac FROM users WHERE subject_hmac = ? OR (provider = ? AND provider_user_id IN (?, ?)) LIMIT 1',
+    ).bind(subjectHmac, provider, subjectHmac, providerSubject).first<{
+      id: string;
+      handle: string;
+      display_name: string;
+      suspended: number;
+      subject_hmac: string | null;
+    }>();
+
+    let userId: string;
+    if (existing) {
+      if (existing.suspended) {
+        await env.DB.prepare(
+          "UPDATE account_tombstones SET suspended = 1, suspend_reason = CASE WHEN suspend_reason = '' THEN 'legacy_suspended' ELSE suspend_reason END WHERE subject_hmac = ?",
+        ).bind(subjectHmac).run();
+        return jsonResp(
+          env,
+          request,
+          403,
+          { error: 'Account suspended.', code: 'ACCOUNT_SUSPENDED' },
+          { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' },
+        );
+      }
+      userId = existing.id;
+      if (
+        existing.subject_hmac !== subjectHmac ||
+        existing.handle !== pseudonym ||
+        existing.display_name !== pseudonym
+      ) {
+        await env.DB.prepare(
+          'UPDATE users SET subject_hmac = ?, provider_user_id = ?, handle = ?, display_name = ? WHERE id = ?',
+        ).bind(subjectHmac, subjectHmac, pseudonym, pseudonym, userId).run();
+      }
+    } else {
+      userId = crypto.randomUUID();
+      await env.DB.prepare(
+        'INSERT INTO users (id, provider, provider_user_id, handle, display_name, subject_hmac) VALUES (?, ?, ?, ?, ?, ?)',
+      ).bind(userId, provider, subjectHmac, pseudonym, pseudonym, subjectHmac).run();
+    }
+
+    await purgeExpiredRows(env);
+    const sessionRaw = randomTokenHex(32);
+    const sessionHash = await sha256Hex(sessionRaw);
+    const csrf = randomTokenHex(24);
+    await env.DB.prepare(
+      "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at) VALUES (?, ?, ?, datetime('now', '+14 days'))",
+    ).bind(sessionHash, userId, csrf).run();
+    const returnOrigin = resolveValidatedRedirectOrigin(env, savedState.redirect_to);
+    logEvent('user_signed_in', { userId, provider });
+    const headers = baseHeaders(env, request.headers.get('Origin'));
+    headers.set('Location', returnOrigin);
+    headers.set('Cache-Control', 'no-store');
+    headers.append('Set-Cookie', buildSessionCookie(env, request, sessionRaw, SESSION_TTL_SEC, returnOrigin));
+    headers.append('Set-Cookie', clearStateCookie);
+    return new Response(null, { status: 302, headers });
+  }
+
+  // ---- Current authenticated user & progressive quota snapshot ----
+  if (request.method === 'GET' && path === '/api/v1/auth/me') {
+    const user = await getAuthedUser(env, request);
+    if (!user) {
+      return jsonResp(env, request, 200, { user: null }, { 'Cache-Control': 'private, no-store' });
+    }
+    const quotaState = await computeUserQuotaState(env, user);
+    if (quotaState.tombstone?.suspended === 1) {
+      return jsonResp(env, request, 200, { user: null }, { 'Cache-Control': 'private, no-store' });
+    }
+    return jsonResp(
+      env,
+      request,
+      200,
+      {
+        user: {
+          id: user.id,
+          handle: user.handle,
+          pseudonym: user.handle,
+          displayName: user.handle,
+          role: user.role,
+          csrfToken: user.csrfToken,
+          createdAt: user.createdAt,
+          quota: {
+            dailyLimit: quotaState.dailyLimit,
+            dailyRemaining: quotaState.dailyRemaining,
+            activeCount: quotaState.activeCount,
+            maxActive: quotaState.maxActive,
+          },
+        },
+      },
+      { 'Cache-Control': 'private, no-store' },
+    );
+  }
+
+  // ---- Self-service account erasure (retains non-PII keyed-HMAC tombstone + 24h cooldown) ----
+  if (request.method === 'DELETE' && path === '/api/v1/auth/me') {
+    if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
+    const user = await getAuthedUser(env, request);
+    if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
+    if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
+
+    const verShas = await env.DB.prepare(
+      `SELECT DISTINCT mv.sha256 FROM module_versions mv
+       JOIN modules m ON m.id = mv.module_id
+       WHERE m.author_id = ?`,
+    ).bind(user.id).all<{ sha256: string }>();
+    const modShas = await env.DB.prepare(
+      'SELECT DISTINCT latest_sha256 AS sha256 FROM modules WHERE author_id = ?',
+    ).bind(user.id).all<{ sha256: string }>();
+    const shas = [...verShas.results, ...modShas.results].map((r) => r.sha256);
+
+    const stmts: D1Prepared[] = [];
+    if (user.subjectHmac) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO account_tombstones (subject_hmac, pseudonym, deleted_at, delete_count, cooldown_until)
+           VALUES (?, ?, datetime('now'), 1, datetime('now', '+24 hours'))
+           ON CONFLICT(subject_hmac) DO UPDATE SET
+             deleted_at = datetime('now'),
+             delete_count = account_tombstones.delete_count + 1,
+             cooldown_until = datetime('now', '+24 hours')`,
+        ).bind(user.subjectHmac, user.handle),
+      );
+    }
+    stmts.push(
+      env.DB.prepare('UPDATE blocked_hashes SET blocked_by = NULL WHERE blocked_by = ?').bind(user.id),
+      env.DB.prepare('UPDATE audit_log SET actor_id = NULL WHERE actor_id = ?').bind(user.id),
+      env.DB.prepare('UPDATE publish_consents SET user_id = NULL WHERE user_id = ?').bind(user.id),
+      env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id),
+    );
+    await execBatch(env.DB, stmts);
+    await gcOrphanedBlobs(env, shas);
+    logEvent('user_erased', { userId: user.id });
+    return jsonResp(env, request, 200, { ok: true }, {
+      'Set-Cookie': buildSessionCookie(env, request, '', 0),
+      'Cache-Control': 'no-store',
+    });
+  }
+
+  // ---- Sign out ----
+  if (request.method === 'POST' && path === '/api/v1/auth/logout') {
+    if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
+    const user = await getAuthedUser(env, request);
+    if (user && !verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
+    const raw = readCookie(request, getSessionCookieName(env, request));
+    if (raw) await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(await sha256Hex(raw)).run();
+    return jsonResp(env, request, 200, { ok: true }, {
+      'Set-Cookie': buildSessionCookie(env, request, '', 0),
+      'Cache-Control': 'no-store',
+    });
+  }
+
+  // ---- List authenticated author's own modules (includes author-private title & notes) ----
+  if (request.method === 'GET' && path === '/api/v1/my/modules') {
+    const user = await getAuthedUser(env, request);
+    if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
+    const rows = await env.DB.prepare(
+      `SELECT m.*,
+              (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv
+       FROM modules m
+       WHERE m.author_id = ? AND m.status != 'removed'
+       ORDER BY m.updated_at DESC, m.created_at DESC, m.id DESC
+       LIMIT 150`,
+    ).bind(user.id).all<Record<string, unknown>>();
+    const items = rows.results.map((r) => ({
+      id: r.id,
+      slug: r.slug,
+      kind: r.kind,
+      title: r.title,
+      description: Number(r.staff_verified ?? 0) === 1 ? String(r.description ?? '') : '',
+      privateTitle: String(r.private_title ?? ''),
+      privateNotes: String(r.private_notes ?? ''),
+      authorHandle: user.handle,
+      license: r.license,
+      status: r.status,
+      latestVersion: r.latest_version,
+      sha256: r.latest_sha256,
+      structureSha256: String(r.structure_sha256 ?? ''),
+      noteCount: r.note_count,
+      tuning: r.tuning ?? null,
+      tags: filterAllowedTagsCsv(r.tags_csv),
+      starsCount: r.stars_count,
+      pinsCount: r.pins_count,
+      stats: parseStatsJsonSafe(r.stats_json),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+    return jsonResp(env, request, 200, { items }, { 'Cache-Control': 'private, no-store' });
+  }
+
+  // ---- Author-only module withdraw / delete (kept active in read_only mode) ----
+  const delModMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})$/);
+  if (request.method === 'DELETE' && delModMatch) {
+    if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
+    const user = await getAuthedUser(env, request);
+    if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
+    if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
+    const mod = await env.DB.prepare('SELECT id, author_id, latest_sha256 FROM modules WHERE slug = ?')
+      .bind(delModMatch[1]).first<{ id: string; author_id: string; latest_sha256: string }>();
+    if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
+    if (mod.author_id !== user.id) return jsonResp(env, request, 403, { error: 'Only the author can delete this module.' });
+    const verShas = await env.DB.prepare('SELECT DISTINCT sha256 FROM module_versions WHERE module_id = ?')
+      .bind(mod.id).all<{ sha256: string }>();
+    await env.DB.prepare('DELETE FROM modules WHERE id = ? AND author_id = ?').bind(mod.id, user.id).run();
+    await gcOrphanedBlobs(env, [mod.latest_sha256, ...verShas.results.map((r) => r.sha256)]);
+    logEvent('module_deleted', { modId: mod.id, userId: user.id });
+    return jsonResp(env, request, 200, { ok: true, id: mod.id }, { 'Cache-Control': 'no-store' });
+  }
+
+  // ---- Browse published catalog (cursor keyset pagination + per-author diversity, zero free-form text) ----
+  if (request.method === 'GET' && path === '/api/v1/modules') {
+    const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
+    const listRl = await checkRateLimitWindow(env, `list:ip:${ipHash}`, MAX_LIST_READS_PER_HOUR, 3600);
+    if (!listRl.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Too many catalog requests. Try again later.', code: 'RATE_LIMITED', retryAfterSec: listRl.retryAfterSec },
+        { 'Retry-After': String(listRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+
+    const q = sanitizePlainText(url.searchParams.get('q') ?? '', 80);
+    const kindParam = (url.searchParams.get('kind') ?? '').trim();
+    const tagParam = (url.searchParams.get('tag') ?? '').trim().toLowerCase();
+    const sortParam = (url.searchParams.get('sort') ?? 'popular').trim();
+    const sort: 'newest' | 'popular' = sortParam === 'newest' ? 'newest' : 'popular';
+    const limit = clampIntQuery(url.searchParams.get('limit'), 24, 1, 60);
+    const rawCursor = url.searchParams.get('cursor');
+
+    let cursor: ModulesFeedCursor | null = null;
+    if (rawCursor !== null && rawCursor !== '') {
+      cursor = decodeModulesCursor(rawCursor, sort);
+      if (!cursor) {
+        return jsonResp(env, request, 400, { error: 'Invalid pagination cursor.', code: 'INVALID_CURSOR' });
+      }
+    }
+
+    const baseWhere: string[] = ["m.status = 'published'"];
+    const baseBinds: unknown[] = [];
+
+    if (kindParam && kindParam !== 'all') {
+      if (!isAllowedPublicKind(kindParam)) {
+        return jsonResp(env, request, 400, { error: 'Invalid module kind filter.', code: 'INVALID_KIND' });
+      }
+      baseWhere.push('m.kind = ?');
+      baseBinds.push(kindParam);
+    }
+
+    if (tagParam && tagParam !== 'all') {
+      if (!ALLOWED_PUBLIC_TAG_SET.has(tagParam)) {
+        return jsonResp(env, request, 400, { error: 'Invalid public tag filter.', code: 'INVALID_TAG' });
+      }
+      baseWhere.push('EXISTS (SELECT 1 FROM module_tags mt WHERE mt.module_id = m.id AND mt.tag = ?)');
+      baseBinds.push(tagParam);
+    }
+
+    if (q) {
+      const cleaned = q.replace(/[%_\\]/g, '').trim();
+      if (cleaned) {
+        baseWhere.push(
+          "(m.title LIKE ? OR COALESCE(m.tuning, '') LIKE ? OR u.handle LIKE ? OR EXISTS (SELECT 1 FROM module_tags mt WHERE mt.module_id = m.id AND mt.tag LIKE ?))",
+        );
+        const pat = `%${cleaned}%`;
+        baseBinds.push(pat, pat, pat, pat.toLowerCase());
+      }
+    }
+
+    const countWhereSql = baseWhere.join(' AND ');
+    const countRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS total FROM modules m JOIN users u ON u.id = m.author_id WHERE ${countWhereSql}`,
+    ).bind(...baseBinds).first<{ total: number }>();
+
+    const queryWhere = [...baseWhere];
+    const queryBinds = [...baseBinds];
+    if (cursor) {
+      if (sort === 'newest') {
+        queryWhere.push('(m.created_at < ? OR (m.created_at = ? AND m.id < ?))');
+        queryBinds.push(cursor.ts, cursor.ts, cursor.id);
+      } else {
+        queryWhere.push('(m.stars_count < ? OR (m.stars_count = ? AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))))');
+        queryBinds.push(cursor.st, cursor.st, cursor.ts, cursor.ts, cursor.id);
+      }
+    }
+
+    const orderBy = sort === 'newest'
+      ? 'm.created_at DESC, m.id DESC'
+      : 'm.stars_count DESC, m.created_at DESC, m.id DESC';
+    const scanLimit = Math.min(180, Math.max(65, limit * 6 + 1));
+
+    const scanRowsRes = await env.DB.prepare(
+      `SELECT m.*, u.handle AS author_handle,
+              (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv
+       FROM modules m
+       JOIN users u ON u.id = m.author_id
+       WHERE ${queryWhere.join(' AND ')}
+       ORDER BY ${orderBy}
+       LIMIT ?`,
+    ).bind(...queryBinds, scanLimit).all<Record<string, unknown>>();
+
+    const scanRows = scanRowsRes.results;
+    const selected: Array<Record<string, unknown>> = [];
+    const authorPageCounts = new Map<string, number>();
+    let lastInspectedIdx = -1;
+
+    for (let i = 0; i < scanRows.length; i++) {
+      if (selected.length >= limit) break;
+      lastInspectedIdx = i;
+      const authorId = String(scanRows[i].author_id ?? '');
+      const seenCount = authorPageCounts.get(authorId) ?? 0;
+      if (seenCount < MAX_PER_AUTHOR_PAGE) {
+        authorPageCounts.set(authorId, seenCount + 1);
+        selected.push(scanRows[i]);
+      }
+    }
+
+    const orderedPage = declusterPageByAuthor(selected);
+    const hasMore =
+      lastInspectedIdx >= 0 &&
+      (lastInspectedIdx < scanRows.length - 1 || scanRows.length === scanLimit);
+    const nextCursor = hasMore
+      ? encodeModulesCursor({
+          v: 1,
+          s: sort,
+          ts: String(scanRows[lastInspectedIdx].created_at ?? ''),
+          st: Number(scanRows[lastInspectedIdx].stars_count ?? 0),
+          id: String(scanRows[lastInspectedIdx].id ?? ''),
+        })
+      : null;
+
+    const viewer = await getAuthedUser(env, request);
+    const starredIds = new Set<string>();
+    if (viewer && orderedPage.length > 0) {
+      const ids = orderedPage.map((r) => String(r.id));
+      const placeholders = ids.map(() => '?').join(', ');
+      const starRows = await env.DB.prepare(
+        `SELECT module_id FROM stars WHERE user_id = ? AND module_id IN (${placeholders})`,
+      ).bind(viewer.id, ...ids).all<{ module_id: string }>();
+      for (const sr of starRows.results) starredIds.add(sr.module_id);
+    }
+
+    const items = orderedPage.map((r) => ({
+      id: r.id,
+      slug: r.slug,
+      kind: r.kind,
+      title: r.title,
+      description: Number(r.staff_verified ?? 0) === 1 ? String(r.description ?? '') : '',
+      authorHandle: r.author_handle,
+      license: r.license,
+      status: r.status,
+      latestVersion: r.latest_version,
+      sha256: r.latest_sha256,
+      structureSha256: String(r.structure_sha256 ?? ''),
+      noteCount: r.note_count,
+      tuning: r.tuning ?? null,
+      tags: filterAllowedTagsCsv(r.tags_csv),
+      starsCount: r.stars_count,
+      pinsCount: r.pins_count,
+      viewerStarred: viewer ? starredIds.has(String(r.id)) : false,
+      stats: parseStatsJsonSafe(r.stats_json),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+
+    const cacheControl = viewer ? 'private, no-store' : 'public, max-age=15, stale-while-revalidate=60';
+    return jsonResp(
+      env,
+      request,
+      200,
+      {
+        items,
+        nextCursor,
+        hasMore: nextCursor !== null,
+        total: Number(countRow?.total ?? items.length),
+      },
+      { 'Cache-Control': cacheControl },
+    );
+  }
+
+  // ---- Fetch canonical module version (never exposes privateTitle / privateNotes) ----
+  const verMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})\/(latest|v\/(\d+))$/);
+  if (request.method === 'GET' && verMatch) {
+    const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
+    const readRl = await checkRateLimitWindow(env, `read:ip:${ipHash}`, MAX_MODULE_READS_PER_HOUR, 3600);
+    if (!readRl.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Too many module requests. Try again later.', code: 'RATE_LIMITED', retryAfterSec: readRl.retryAfterSec },
+        { 'Retry-After': String(readRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+    const slug = verMatch[1];
+    const reqVer = verMatch[3] ? Number(verMatch[3]) : null;
+    const modRow = await env.DB.prepare(
+      `SELECT m.*, u.handle AS author_handle,
+              (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv
+       FROM modules m
+       JOIN users u ON u.id = m.author_id
+       WHERE m.slug = ?`,
+    ).bind(slug).first<Record<string, unknown>>();
+    if (!modRow || modRow.status === 'removed') {
+      return jsonResp(env, request, 404, { error: 'Module not found.' }, { 'Cache-Control': 'no-store' });
+    }
+
+    const viewer = await getAuthedUser(env, request);
+    if (modRow.status !== 'published') {
+      const isAuthor = Boolean(viewer && viewer.id === modRow.author_id);
+      if (!isAuthor) {
+        return jsonResp(env, request, 404, { error: 'Module not found.' }, { 'Cache-Control': 'no-store' });
+      }
+    }
+
+    const vNum = reqVer ?? Number(modRow.latest_version);
+    const vRow = await env.DB.prepare(
+      'SELECT r2_key, sha256 FROM module_versions WHERE module_id = ? AND version_num = ?',
+    ).bind(modRow.id, vNum).first<{ r2_key: string; sha256: string }>();
+    if (!vRow) return jsonResp(env, request, 404, { error: 'Version not found.' }, { 'Cache-Control': 'no-store' });
+
+    const blobText = await readCanonicalBlob(env, vRow.r2_key, vRow.sha256);
+    if (blobText === null) {
+      return jsonResp(env, request, 404, { error: 'Canonical score blob missing.' }, { 'Cache-Control': 'no-store' });
+    }
+
+    let cacheCtl = 'private, no-store';
+    if (modRow.status === 'published') {
+      if (reqVer !== null) {
+        cacheCtl = 'public, max-age=3600, stale-while-revalidate=86400';
+      } else if (!viewer) {
+        cacheCtl = 'public, max-age=30, stale-while-revalidate=120';
+      }
+    }
+
+    const modMeta = {
+      id: modRow.id,
+      slug: modRow.slug,
+      kind: modRow.kind,
+      title: modRow.title,
+      description: Number(modRow.staff_verified ?? 0) === 1 ? String(modRow.description ?? '') : '',
+      authorHandle: modRow.author_handle,
+      license: modRow.license,
+      status: modRow.status,
+      latestVersion: vNum,
+      sha256: vRow.sha256,
+      structureSha256: String(modRow.structure_sha256 ?? ''),
+      noteCount: modRow.note_count,
+      tuning: modRow.tuning ?? null,
+      tags: filterAllowedTagsCsv(modRow.tags_csv),
+      starsCount: modRow.stars_count,
+      pinsCount: modRow.pins_count,
+      stats: parseStatsJsonSafe(modRow.stats_json),
+      createdAt: modRow.created_at,
+      updatedAt: modRow.updated_at,
+    };
+    const h = baseHeaders(env, request.headers.get('Origin'));
+    h.set('Content-Type', 'application/json; charset=utf-8');
+    h.set('Cache-Control', cacheCtl);
+    return new Response(`{"module":${JSON.stringify(modMeta)},"score":${blobText}}`, { status: 200, headers: h });
+  }
+
+  // ---- Unsupervised CC0-1.0 canonical module publish ----
+  if (request.method === 'POST' && path === '/api/v1/modules') {
+    const blocked = requirePublicWriteMode();
+    if (blocked) return blocked;
+
+    if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
+    const user = await getAuthedUser(env, request);
+    if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
+    if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
+
+    const bodyRead = await readBoundedUtf8(request.body, PUBLIC_MAX_SCORE_BYTES + 32_768);
+    if (!bodyRead.ok) return jsonResp(env, request, 413, { error: bodyRead.error, code: 'PAYLOAD_TOO_LARGE' });
+    const payload = parseJsonObject(bodyRead.text, PUBLIC_MAX_SCORE_BYTES + 32_768);
+    if (!payload) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' });
+
+    const quotaState = await computeUserQuotaState(env, user);
+    if (quotaState.tombstone?.suspended === 1) {
+      return jsonResp(env, request, 403, { error: 'Account suspended.', code: 'ACCOUNT_SUSPENDED' });
+    }
+    if (quotaState.cooldownActive) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        {
+          error: 'Account cooldown active after recent account deletion. Please wait 24 hours before publishing.',
+          code: 'ACCOUNT_COOLDOWN',
+          retryAfterSec: quotaState.cooldownRetryAfterSec,
+        },
+        { 'Retry-After': String(quotaState.cooldownRetryAfterSec) },
+      );
+    }
+    if (quotaState.activeCount >= quotaState.maxActive) {
+      return jsonResp(env, request, 429, {
+        error: `Maximum active published modules (${quotaState.maxActive}) reached for your account tier.`,
+        code: 'QUOTA_ACTIVE_MAX',
+      });
+    }
+
+    // Peek global hourly circuit breaker and daily subject quota before spending a Turnstile subrequest
+    const globalMaxHour = parsePositiveInt(env.GLOBAL_MAX_UPLOADS_PER_HOUR, DEFAULT_GLOBAL_MAX_UPLOADS_PER_HOUR);
+    const globalPeek = await peekRateLimitWindow(env, 'global:publish:hour', 3600);
+    if (globalPeek.used >= globalMaxHour) {
+      return jsonResp(
+        env,
+        request,
+        503,
+        {
+          error: 'Global hourly upload limit reached; publishing temporarily paused.',
+          code: 'CIRCUIT_BREAKER',
+          retryAfterSec: globalPeek.retryAfterSec || 60,
+        },
+        { 'Retry-After': String(globalPeek.retryAfterSec || 60), 'Cache-Control': 'no-store' },
+      );
+    }
+    const sub24hPeek = await peekRateLimitWindow(env, `upload24h:sub:${quotaState.subjectKey}`, 86_400);
+    if (sub24hPeek.used >= quotaState.dailyLimit) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        {
+          error: `Daily upload limit (${quotaState.dailyLimit}/24h) reached for your account tier.`,
+          code: 'QUOTA_DAILY',
+          retryAfterSec: sub24hPeek.retryAfterSec || 60,
+        },
+        { 'Retry-After': String(sub24hPeek.retryAfterSec || 60) },
+      );
+    }
+
+    // Atomic per-IP and per-subject attempt rate limits before Turnstile subrequest
+    const maxPerHourIp = parsePositiveInt(env.MAX_UPLOADS_PER_HOUR, DEFAULT_MAX_UPLOADS_PER_HOUR);
+    const ip = request.headers.get('CF-Connecting-IP');
+    const ipHash = await hashIp(env, ip);
+
+    const ip1h = await checkRateLimitWindow(env, `upload1h:ip:${ipHash}`, maxPerHourIp, 3600);
+    if (!ip1h.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Hourly network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip1h.retryAfterSec },
+        { 'Retry-After': String(ip1h.retryAfterSec) },
+      );
+    }
+    const ip24h = await checkRateLimitWindow(env, `upload24h:ip:${ipHash}`, maxPerHourIp * 2, 86_400);
+    if (!ip24h.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Daily network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip24h.retryAfterSec },
+        { 'Retry-After': String(ip24h.retryAfterSec) },
+      );
+    }
+    const subAttempt1h = await checkRateLimitWindow(
+      env,
+      `upload_attempt1h:sub:${quotaState.subjectKey}`,
+      Math.max(12, maxPerHourIp * 3),
+      3600,
+    );
+    if (!subAttempt1h.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        {
+          error: 'Too many publish attempts this hour. Please wait before retrying.',
+          code: 'RATE_LIMITED',
+          retryAfterSec: subAttempt1h.retryAfterSec,
+        },
+        { 'Retry-After': String(subAttempt1h.retryAfterSec) },
+      );
+    }
+
+    const turnstileOk = await verifyTurnstile(
+      env,
+      typeof payload.turnstileToken === 'string' ? payload.turnstileToken : undefined,
+      ip,
+      httpFetch,
+    );
+    if (!turnstileOk) {
+      return jsonResp(env, request, 403, { error: 'Turnstile verification failed.', code: 'TURNSTILE_FAILED' });
+    }
+
+    await purgeExpiredRows(env);
+
+    if (!isAllowedPublicKind(payload.kind)) {
+      return jsonResp(env, request, 400, { error: 'Invalid module kind.' });
+    }
+    const kind = payload.kind;
+
+    if (payload.license !== PUBLIC_HUB_LICENSE) {
+      return jsonResp(env, request, 400, {
+        error: 'Unsupervised public uploads must use the CC0-1.0 public-domain dedication.',
+      });
+    }
+    if (payload.attestedCc0 !== true && payload.attestedOriginal !== true) {
+      return jsonResp(env, request, 400, {
+        error: 'CC0-1.0 public-domain dedication attestation is required.',
+      });
+    }
+    if (payload.consentVersion !== undefined && payload.consentVersion !== PUBLIC_HUB_CONSENT_VERSION) {
+      return jsonResp(env, request, 400, { error: 'Unsupported CC0-1.0 consent version.' });
+    }
+
+    const tagsRes = validatePublicTags(payload.tags ?? []);
+    if (!tagsRes.ok) {
+      return jsonResp(env, request, 400, { error: tagsRes.error });
+    }
+
+    if (!payload.score || typeof payload.score !== 'object' || Array.isArray(payload.score)) {
+      return jsonResp(env, request, 400, { error: 'Missing score object.' });
+    }
+
+    const privateTitle = sanitizePlainText(payload.privateTitle ?? payload.title, 80);
+    const privateNotes = sanitizePlainText(payload.privateNotes ?? payload.description, 500);
+
+    const validated = validateAndCanonicalizeScore(JSON.stringify(payload.score), { mode: 'public', kind });
+    if (!validated.ok) {
+      logEvent('upload_rejected', { userId: user.id, reason: validated.error });
+      return jsonResp(env, request, 400, { error: validated.error });
+    }
+
+    const digest = await sha256Hex(validated.canonicalJson);
+    const structureDigest = await computeStructureSha256(validated.structuralCanonical);
+
+    const banned = await env.DB.prepare(
+      'SELECT sha256 FROM blocked_hashes WHERE sha256 IN (?, ?) LIMIT 1',
+    ).bind(digest, structureDigest).first<{ sha256: string }>();
+    if (banned) {
+      return jsonResp(env, request, 403, { error: 'This score content has been blocked.', code: 'BLOCKED_HASH' });
+    }
+
+    const existingDup = await env.DB.prepare(
+      `SELECT slug FROM modules
+       WHERE (latest_sha256 = ? OR structure_sha256 = ?)
+         AND status IN ('published', 'quarantined')
+       LIMIT 1`,
+    ).bind(digest, structureDigest).first<{ slug: string }>();
+    if (existingDup) {
+      return jsonResp(env, request, 409, {
+        error: 'An identical or structurally equivalent score (same intervals and rhythm) is already published.',
+        code: 'DUPLICATE_SCORE',
+      });
+    }
+
+    // Charge atomic daily subject upload quota & global hourly circuit breaker only once
+    // payload validation, banned-hash checks, and deduplication succeed so malformed/duplicate
+    // requests cannot trip the global circuit breaker or burn a user's daily publish slots.
+    const sub24h = await checkRateLimitWindow(
+      env,
+      `upload24h:sub:${quotaState.subjectKey}`,
+      quotaState.dailyLimit,
+      86_400,
+    );
+    if (!sub24h.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        {
+          error: `Daily upload limit (${quotaState.dailyLimit}/24h) reached for your account tier.`,
+          code: 'QUOTA_DAILY',
+          retryAfterSec: sub24h.retryAfterSec,
+        },
+        { 'Retry-After': String(sub24h.retryAfterSec) },
+      );
+    }
+
+    const globalRl = await checkRateLimitWindow(env, 'global:publish:hour', globalMaxHour, 3600);
+    if (!globalRl.allowed) {
+      return jsonResp(
+        env,
+        request,
+        503,
+        {
+          error: 'Global hourly upload limit reached; publishing temporarily paused.',
+          code: 'CIRCUIT_BREAKER',
+          retryAfterSec: globalRl.retryAfterSec,
+        },
+        { 'Retry-After': String(globalRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+
+    const r2Key = `modules/sha256/${digest}.json`;
+    const stored = await writeCanonicalBlob(env, r2Key, digest, validated.canonicalJson, validated.byteLength);
+    if (!stored.ok) {
+      return jsonResp(env, request, stored.status, { error: stored.error, code: stored.code });
+    }
+
+    const modId = crypto.randomUUID();
+    const verId = crypto.randomUUID();
+    const consentId = crypto.randomUUID();
+    const statsJson = JSON.stringify(validated.stats);
+
+    let slug = '';
+    let insertedMod: { id: string; created_at: string; updated_at: string } | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      slug = makeOpaqueSlug();
+      try {
+        insertedMod = await env.DB.prepare(
+          `INSERT INTO modules (
+             id, slug, author_id, kind, title, description, private_title, private_notes,
+             license, status, latest_version, latest_sha256, structure_sha256,
+             note_count, tuning, stats_json, attested_original, staff_verified
+           )
+           SELECT ?, ?, ?, ?, ?, '', ?, ?, 'CC0-1.0', 'published', 1, ?, ?, ?, ?, ?, 1, 0
+           WHERE (SELECT COUNT(*) FROM modules WHERE author_id = ? AND status IN ('published', 'quarantined')) < ?
+             AND NOT EXISTS (
+               SELECT 1 FROM modules
+               WHERE (latest_sha256 = ? OR structure_sha256 = ?)
+                 AND status IN ('published', 'quarantined')
+             )
+           RETURNING id, created_at, updated_at`,
+        ).bind(
+          modId,
+          slug,
+          user.id,
+          kind,
+          validated.derivedTitle,
+          privateTitle,
+          privateNotes,
+          digest,
+          structureDigest,
+          validated.stats.noteCount,
+          validated.tuning,
+          statsJson,
+          user.id,
+          quotaState.maxActive,
+          digest,
+          structureDigest,
+        ).first<{ id: string; created_at: string; updated_at: string }>();
+        break;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!/unique/i.test(msg)) {
+          await gcOrphanedBlobs(env, [digest]);
+          throw e;
+        }
+      }
+    }
+
+    if (!insertedMod) {
+      await gcOrphanedBlobs(env, [digest]);
+      const racedDup = await env.DB.prepare(
+        `SELECT slug FROM modules
+         WHERE (latest_sha256 = ? OR structure_sha256 = ?)
+           AND status IN ('published', 'quarantined')
+         LIMIT 1`,
+      ).bind(digest, structureDigest).first<{ slug: string }>();
+      if (racedDup) {
+        return jsonResp(env, request, 409, {
+          error: 'An identical or structurally equivalent score (same intervals and rhythm) is already published.',
+          code: 'DUPLICATE_SCORE',
+        });
+      }
+      return jsonResp(env, request, 429, {
+        error: `Maximum active published modules (${quotaState.maxActive}) reached for your account tier.`,
+        code: 'QUOTA_ACTIVE_MAX',
+      });
+    }
+
+    const consentSubject = user.subjectHmac || (await sha256Hex(`legacy:${user.id}`));
+    const postInsertStmts: D1Prepared[] = [
+      env.DB.prepare(
+        `INSERT INTO module_versions (id, module_id, version_num, sha256, r2_key, byte_len, note_count, stats_json)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?)`,
+      ).bind(verId, modId, digest, r2Key, validated.byteLength, validated.stats.noteCount, statsJson),
+      env.DB.prepare(
+        `INSERT INTO publish_consents (id, user_id, subject_hmac, module_id, slug, sha256, structure_sha256, license, consent_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        consentId,
+        user.id,
+        consentSubject,
+        modId,
+        slug,
+        digest,
+        structureDigest,
+        PUBLIC_HUB_LICENSE,
+        PUBLIC_HUB_CONSENT_VERSION,
+      ),
+    ];
+    for (const tag of tagsRes.tags) {
+      postInsertStmts.push(
+        env.DB.prepare('INSERT OR IGNORE INTO module_tags (module_id, tag) VALUES (?, ?)').bind(modId, tag),
+      );
+    }
+    await execBatch(env.DB, postInsertStmts);
+
+    logEvent('upload_accepted', {
+      modId,
+      slug,
+      userId: user.id,
+      status: 'published',
+      notes: validated.stats.noteCount,
+      bytes: validated.byteLength,
+      storage: resolveBlobStorageConfig(env).backend,
+    });
+
+    return jsonResp(env, request, 201, {
+      module: {
+        id: modId,
+        slug,
+        kind,
+        title: validated.derivedTitle,
+        description: '',
+        authorHandle: user.handle,
+        license: PUBLIC_HUB_LICENSE,
+        status: 'published',
+        latestVersion: 1,
+        sha256: digest,
+        structureSha256: structureDigest,
+        noteCount: validated.stats.noteCount,
+        tuning: validated.tuning,
+        tags: tagsRes.tags,
+        starsCount: 0,
+        pinsCount: 0,
+        stats: validated.stats,
+        createdAt: insertedMod.created_at,
+        updatedAt: insertedMod.updated_at,
+      },
+    });
+  }
+
+  // ---- Star toggle (requires public mode) ----
+  const starMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})\/star$/);
+  if (request.method === 'POST' && starMatch) {
+    if (hubMode === 'read_only') {
+      return jsonResp(
+        env,
+        request,
+        503,
+        { error: 'Community Hub is currently in read-only mode.', code: 'HUB_READ_ONLY', hubMode: 'read_only' },
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const blocked = requirePublicWriteMode();
+    if (blocked) return blocked;
+
+    if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
+    const user = await getAuthedUser(env, request);
+    if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
+    if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
+
+    if (user.subjectHmac) {
+      const tomb = await env.DB.prepare('SELECT suspended FROM account_tombstones WHERE subject_hmac = ?')
+        .bind(user.subjectHmac).first<{ suspended: number }>();
+      if (tomb?.suspended === 1) {
+        return jsonResp(env, request, 403, { error: 'Account suspended.', code: 'ACCOUNT_SUSPENDED' });
+      }
+    }
+
+    const subjectKey = user.subjectHmac || user.id;
+    const starRl = await checkRateLimitWindow(env, `star:sub:${subjectKey}`, MAX_STARS_PER_HOUR, 3600);
+    if (!starRl.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Hourly star rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: starRl.retryAfterSec },
+        { 'Retry-After': String(starRl.retryAfterSec) },
+      );
+    }
+    const mod = await env.DB.prepare("SELECT id FROM modules WHERE slug = ? AND status = 'published'")
+      .bind(starMatch[1]).first<{ id: string }>();
+    if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
+    const exists = await env.DB.prepare('SELECT 1 FROM stars WHERE user_id = ? AND module_id = ?')
+      .bind(user.id, mod.id).first();
+    let starred: boolean;
+    if (exists) {
+      await env.DB.prepare('DELETE FROM stars WHERE user_id = ? AND module_id = ?').bind(user.id, mod.id).run();
+      starred = false;
+    } else {
+      await env.DB.prepare('INSERT OR IGNORE INTO stars (user_id, module_id) VALUES (?, ?)').bind(user.id, mod.id).run();
+      starred = true;
+    }
+    await env.DB.prepare('UPDATE modules SET stars_count = (SELECT COUNT(*) FROM stars WHERE module_id = ?) WHERE id = ?')
+      .bind(mod.id, mod.id).run();
+    const countRow = await env.DB.prepare('SELECT COUNT(*) AS c FROM stars WHERE module_id = ?')
+      .bind(mod.id).first<{ c: number }>();
+    return jsonResp(env, request, 200, { starred, starsCount: Number(countRow?.c ?? 0) });
+  }
+
+  // ---- Grief-proof 5-enum report & distinct-subject/distinct-IP auto-quarantine ----
+  const repMatch = path.match(/^\/api\/v1\/modules\/([a-z0-9-]{2,64})\/report$/);
+  if (request.method === 'POST' && repMatch) {
+    if (hubMode === 'read_only') {
+      return jsonResp(
+        env,
+        request,
+        503,
+        { error: 'Community Hub is currently in read-only mode.', code: 'HUB_READ_ONLY', hubMode: 'read_only' },
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const blocked = requirePublicWriteMode();
+    if (blocked) return blocked;
+
+    if (!checkSameOrigin(env, request)) return jsonResp(env, request, 403, { error: 'Invalid origin.' });
+    const user = await getAuthedUser(env, request);
+    if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
+    if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
+
+    const body = await readBoundedUtf8(request.body, 8_192);
+    if (!body.ok) return jsonResp(env, request, 413, { error: body.error });
+    const data = parseJsonObject(body.text, 8_192);
+    if (!data) return jsonResp(env, request, 400, { error: 'Malformed JSON body.' });
+    if (!isAllowedReportReason(data.reason)) {
+      return jsonResp(env, request, 400, { error: 'Invalid report reason.' });
+    }
+    const reason = data.reason;
+
+    const tombstone = user.subjectHmac
+      ? await env.DB.prepare('SELECT * FROM account_tombstones WHERE subject_hmac = ?')
+          .bind(user.subjectHmac).first<TombstoneRow>()
+      : null;
+    if (tombstone?.suspended === 1) {
+      return jsonResp(env, request, 403, { error: 'Account suspended.', code: 'ACCOUNT_SUSPENDED' });
+    }
+
+    const mod = await env.DB.prepare(
+      `SELECT m.id, m.author_id, u.subject_hmac AS author_subject_hmac
+       FROM modules m
+       LEFT JOIN users u ON u.id = m.author_id
+       WHERE m.slug = ? AND m.status = 'published'`,
+    ).bind(repMatch[1]).first<{ id: string; author_id: string; author_subject_hmac: string | null }>();
+    if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
+
+    if (
+      mod.author_id === user.id ||
+      (user.subjectHmac && mod.author_subject_hmac && user.subjectHmac === mod.author_subject_hmac)
+    ) {
+      return jsonResp(env, request, 400, { error: 'Cannot report your own module.' });
+    }
+
+    const subjectKey = user.subjectHmac || user.id;
+    const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
+
+    const rep1hSub = await checkRateLimitWindow(env, `report1h:sub:${subjectKey}`, MAX_REPORTS_PER_HOUR_SUB, 3600);
+    if (!rep1hSub.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Hourly report rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: rep1hSub.retryAfterSec },
+        { 'Retry-After': String(rep1hSub.retryAfterSec) },
+      );
+    }
+    const rep24hSub = await checkRateLimitWindow(env, `report24h:sub:${subjectKey}`, MAX_REPORTS_PER_DAY_SUB, 86_400);
+    if (!rep24hSub.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Daily report rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: rep24hSub.retryAfterSec },
+        { 'Retry-After': String(rep24hSub.retryAfterSec) },
+      );
+    }
+    const rep1hIp = await checkRateLimitWindow(env, `report1h:ip:${ipHash}`, MAX_REPORTS_PER_HOUR_IP, 3600);
+    if (!rep1hIp.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Hourly network report rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: rep1hIp.retryAfterSec },
+        { 'Retry-After': String(rep1hIp.retryAfterSec) },
+      );
+    }
+
+    const reporterSubject = user.subjectHmac || `uid:${user.id}`;
+    const existingRep = await env.DB.prepare(
+      `SELECT id FROM reports
+       WHERE module_id = ?
+         AND (reporter_id = ? OR (reporter_subject_hmac != '' AND reporter_subject_hmac = ?))
+       LIMIT 1`,
+    ).bind(mod.id, user.id, reporterSubject).first<{ id: string }>();
+    if (existingRep) {
+      return jsonResp(env, request, 409, { error: 'You have already reported this module.', code: 'ALREADY_REPORTED' });
+    }
+
+    // Compute reporter_weight (1 only for privileged roles OR clean accounts >= MIN_REPORTER_AGE_HOURS)
+    const isPrivileged = user.role === 'trusted' || user.role === 'moderator' || user.role === 'admin';
+    const strikes = Number(tombstone?.quarantine_strikes ?? 0);
+    let originMs: number;
+    if (tombstone) {
+      const firstMs = parseSqliteUtcMs(tombstone.first_seen_at);
+      const delMs = parseSqliteUtcMs(tombstone.deleted_at);
+      originMs = Number.isFinite(delMs)
+        ? (Number.isFinite(firstMs) ? Math.max(firstMs, delMs) : delMs)
+        : firstMs;
+    } else {
+      originMs = parseSqliteUtcMs(user.createdAt);
+    }
+    const accountAgeHours = Number.isFinite(originMs) ? Math.max(0, (Date.now() - originMs) / 3_600_000) : 0;
+    const minReporterAgeHours = parseNonNegInt(env.MIN_REPORTER_AGE_HOURS, DEFAULT_MIN_REPORTER_AGE_HOURS);
+    const reporterWeight = isPrivileged || (accountAgeHours >= minReporterAgeHours && strikes === 0) ? 1 : 0;
+
+    const rid = crypto.randomUUID();
+    try {
+      await env.DB.prepare(
+        `INSERT INTO reports (
+           id, module_id, reporter_id, reason, details, status,
+           reporter_subject_hmac, reporter_ip_hash, reporter_weight
+         )
+         VALUES (?, ?, ?, ?, '', 'open', ?, ?, ?)`,
+      ).bind(rid, mod.id, user.id, reason, reporterSubject, ipHash, reporterWeight).run();
+    } catch (e) {
+      if (/unique/i.test(e instanceof Error ? e.message : String(e))) {
+        return jsonResp(env, request, 409, { error: 'You have already reported this module.', code: 'ALREADY_REPORTED' });
+      }
+      throw e;
+    }
+
+    let quarantined = false;
+    if (reporterWeight >= 1) {
+      const threshold = parsePositiveInt(env.QUARANTINE_DISTINCT_REPORTERS, DEFAULT_QUARANTINE_DISTINCT_REPORTERS);
+      const maxQuarGlobal = parsePositiveInt(env.MAX_QUARANTINED_GLOBAL, DEFAULT_MAX_QUARANTINED_GLOBAL);
+      const tally = await env.DB.prepare(
+        `SELECT COUNT(DISTINCT reporter_subject_hmac) AS rep_cnt,
+                COUNT(DISTINCT reporter_ip_hash) AS ip_cnt
+         FROM reports
+         WHERE module_id = ?
+           AND status = 'open'
+           AND reporter_weight >= 1
+           AND reporter_subject_hmac != ''
+           AND reporter_ip_hash != ''`,
+      ).bind(mod.id).first<{ rep_cnt: number; ip_cnt: number }>();
+
+      if (Number(tally?.rep_cnt ?? 0) >= threshold && Number(tally?.ip_cnt ?? 0) >= threshold) {
+        const transitioned = await env.DB.prepare(
+          `UPDATE modules
+           SET status = 'quarantined',
+               quarantined_at = datetime('now'),
+               quarantine_reason = 'auto_report_threshold',
+               updated_at = datetime('now')
+           WHERE id = ?
+             AND status = 'published'
+             AND (SELECT COUNT(*) FROM modules WHERE status = 'quarantined') < ?
+           RETURNING id`,
+        ).bind(mod.id, maxQuarGlobal).first<{ id: string }>();
+        quarantined = Boolean(transitioned);
+      }
+    }
+
+    await env.DB.prepare(
+      'INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json) VALUES (?, ?, ?, ?, ?, ?)',
+    ).bind(
+      crypto.randomUUID(),
+      user.id,
+      quarantined ? 'report_auto_quarantined' : 'report_created',
+      'module',
+      mod.id,
+      JSON.stringify({ reason, weight: reporterWeight, quarantined }),
+    ).run();
+
+    logEvent('report_created', { reportId: rid, moduleId: mod.id, userId: user.id, reason, weight: reporterWeight, quarantined });
+    return jsonResp(env, request, 201, { ok: true, reportId: rid, quarantined });
+  }
+
+  return jsonResp(env, request, 404, { error: 'Not found.' });
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, _ctx?: unknown, fetchImpl?: typeof fetch): Promise<Response> {
     try {
-      return await handleRequest(request, env);
+      return await handleRequest(request, env, fetchImpl ? { fetchImpl } : undefined);
     } catch (err) {
       logEvent('unhandled_error', { errorType: err instanceof Error ? err.name : 'UnknownError' });
       return jsonResp(env, request, 500, { error: 'Internal server error.' });
     }
   },
   async scheduled(_controller: unknown, env: Env): Promise<void> {
-    await purgeExpiredRows(env);
+    await runScheduledGc(env);
   },
 };

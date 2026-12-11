@@ -4,7 +4,6 @@
  */
 import { initLibraryBrowserAndPins } from './library/browser-modal.ts';
 import { initCommunityPublishAndSandbox } from './library/publish-modal.ts';
-import { remoteLibraryClient } from './library/remote-client.ts';
 import { initQuickComposer } from './editor/quick-composer.ts';
 import { initCommandPalette } from './editor/transforms-palette.ts';
 import { initVoicesAndLanes } from './editor/voices-and-lanes.ts';
@@ -26,9 +25,7 @@ export function initV3Features(): void {
   if (initialized) return;
   initialized = true;
   initLibraryBrowserAndPins();
-  if (remoteLibraryClient.isConfigured()) {
-    initCommunityPublishAndSandbox();
-  }
+  initCommunityPublishAndSandbox();
   initQuickComposer();
   initCommandPalette();
   initVoicesAndLanes();
@@ -39,6 +36,10 @@ export function initV3Features(): void {
   document.getElementById('openLibraryMenuBtn')?.addEventListener('click', () => {
     closeMainMenu();
     eventBus.emit('library:openBrowser', {});
+  });
+  document.getElementById('openPublishMenuBtn')?.addEventListener('click', () => {
+    closeMainMenu();
+    eventBus.emit('hub:openPublish');
   });
   document.getElementById('openMixerMenuBtn')?.addEventListener('click', () => {
     closeMainMenu();

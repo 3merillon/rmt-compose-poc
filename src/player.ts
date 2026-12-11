@@ -55,9 +55,17 @@ import {
     type OverflowResolution,
 } from './module-placement.ts';
 import { promptDropOverflow, updateDropGhost, dismissDropOverflowPopover } from './ui/drop-overflow-popover.ts';
+import { bindModalStack } from './ui/modal-stack.ts';
 import { registerPlayerBridge, type SandboxState } from './store/player-bridge.ts';
 import { sanitizeMixState } from './audio/mix-sanitize.ts';
-import { inspectJsonSafety, checkScoreExactBudget, evaluateScoreInWorker, HUB_MAX_BYTES, HUB_MAX_DEPTH } from './library/remote-client.ts';
+import {
+  inspectJsonSafety,
+  checkScoreExactBudget,
+  evaluateScoreInWorker,
+  runModuleSafetyPreflight,
+  HUB_MAX_BYTES,
+  HUB_MAX_DEPTH,
+} from './library/remote-client.ts';
 
 // Legacy __evalExpr removed - binary evaluation is now the sole evaluation path
 
@@ -2672,6 +2680,10 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
     }
 
     function handleOctaveChange(noteId: number, direction: 'up' | 'down') {
+        if (sandboxState) {
+            notify('Sandbox preview is read-only — Copy into My Workspace to edit.', 'info', 2600);
+            return;
+        }
         const note = myModule.getNoteById(parseInt(String(noteId), 10));
         if (!note) {
             console.error(`Note with ID ${noteId} not found`);
@@ -2890,6 +2902,11 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
             }
             
             if (isPlaying && !isPaused && !isFadingOut) {
+                if (sandboxState && sandboxPlayStartedAtMs !== null && performance.now() - sandboxPlayStartedAtMs >= SANDBOX_HARD_STOP_MAX_MS) {
+                    stop(true);
+                    notify('Sandbox preview auto-stopped after 185s safety limit.', 'info', 3000);
+                    return;
+                }
                 // Score time, through the engine's time map: at a live tempo the
                 // playhead moves with the sound, and a rate change does not jump it.
                 const elapsed = playbackPosition() ?? (audioContext.currentTime - currentTime + totalPausedTime);
@@ -3174,6 +3191,10 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
 
     // Group action: copy the selection into the module library's Custom section.
     function copySelectionToModules() {
+        if (sandboxState) {
+            notify('Sandbox preview is read-only — Copy into My Workspace first.', 'info', 2600);
+            return;
+        }
         try {
             const data = buildModuleFromSelection(myModule, multiSelection);
             if (!data) return;
@@ -3353,6 +3374,51 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
         return playTranspose.offset;
     }
 
+    const SANDBOX_PLAYBACK_GAIN_SCALE = 0.6; // ~-4.44 dB conservative preview attenuation
+    const SANDBOX_HARD_STOP_MAX_MS = 185_000;
+    let nominalMasterVolume = domCache.volumeSlider ? (parseFloat(domCache.volumeSlider.value) || 1) : 1;
+    let sandboxAutoStopTimer: ReturnType<typeof setTimeout> | null = null;
+    let sandboxPlayStartedAtMs: number | null = null;
+
+    function clearSandboxAutoStopTimer() {
+        if (sandboxAutoStopTimer !== null) {
+            clearTimeout(sandboxAutoStopTimer);
+            sandboxAutoStopTimer = null;
+        }
+        sandboxPlayStartedAtMs = null;
+    }
+
+    function armSandboxAutoStopTimer(moduleEndSec: number, looping: boolean) {
+        if (!sandboxState) {
+            clearSandboxAutoStopTimer();
+            return;
+        }
+        if (sandboxAutoStopTimer !== null) {
+            clearTimeout(sandboxAutoStopTimer);
+            sandboxAutoStopTimer = null;
+        }
+        const nowMs = performance.now();
+        if (sandboxPlayStartedAtMs === null) sandboxPlayStartedAtMs = nowMs;
+        const elapsedMs = Math.max(0, nowMs - sandboxPlayStartedAtMs);
+        const remainingMaxMs = Math.max(250, SANDBOX_HARD_STOP_MAX_MS - elapsedMs);
+        const rate = Math.max(0.25, audioEngine.rate || 1);
+        const moduleDurationSec = Math.max(0.25, (Number.isFinite(moduleEndSec) ? moduleEndSec : 0) / rate);
+        const singlePassBudgetMs = Math.min(SANDBOX_HARD_STOP_MAX_MS, Math.max(1000, Math.ceil((moduleDurationSec + 3) * 1000)));
+        const delayMs = looping ? remainingMaxMs : Math.min(remainingMaxMs, singlePassBudgetMs);
+        sandboxAutoStopTimer = setTimeout(() => {
+            sandboxAutoStopTimer = null;
+            if (!sandboxState || !isPlaying) return;
+            stop(true);
+            notify('Sandbox preview auto-stopped (safety duration limit).', 'info', 3000);
+        }, delayMs);
+    }
+
+    function applyEffectiveMasterVolume() {
+        const safeVol = Number.isFinite(nominalMasterVolume) ? Math.max(0, Math.min(1, nominalMasterVolume)) : 1;
+        const gainScale = sandboxState ? SANDBOX_PLAYBACK_GAIN_SCALE : 1;
+        audioEngine.setVolume(safeVol * gainScale);
+    }
+
     function play(fromTime: number | null = null) {
         // A restart or a seek mid-loop continues in the key being heard.
         if (isPlaying) loopPassOffset = currentPass();
@@ -3361,8 +3427,10 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
         } else {
             // Tails still ringing from the playback that reached its end: a new
             // play cuts them (with the declick fade), as Stop does.
+            clearSandboxAutoStopTimer();
             try { audioEngine.stopAll(); } catch {}
         }
+        applyEffectiveMasterVolume();
         if (fromTime === null) {
             fromTime = playheadTime;
         }
@@ -3393,6 +3461,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                     : null;
 
                 playTranspose = repeatTranspose(loopPassOffset);
+                applyEffectiveMasterVolume();
                 const baseStartTime = audioEngine.play(preparedNotes, { initialVolume: INITIAL_VOLUME, loop, transpose: playTranspose });
                 shownPass = -1;
                 if (playTranspose) showPass(playTranspose.offset); else if (getDisplayTransposition().factor) resetPasses();
@@ -3414,6 +3483,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                 if (isLoopEnabled && loopPeriod === 0) isLoopEnabled = false;
                 isLoopDisarming = false;
                 loopEndAudioTime = null;
+                armSandboxAutoStopTimer(Math.max(0.25, endTime - fromTime), loopPeriod > 0);
 
                 domCache.ppElement.classList.remove('loading');
                 updatePlayIcon();
@@ -3425,6 +3495,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
 
     function pause() {
         if (!isPlaying || isPaused) return;
+        clearSandboxAutoStopTimer();
         const request = ++playbackRequest;
         isPaused = true;
         isFadingOut = true;
@@ -3470,6 +3541,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
      */
     function stop(resetPlayhead = true, ringOut = false) {
         ++playbackRequest;
+        clearSandboxAutoStopTimer();
         // Above the early-out below: a real stop must disarm the mode even when the
         // transport is already parked at 0, or the Stop button stops being an escape
         // hatch out of loop mode. resetPlayhead === false means a seek or play()'s own
@@ -3573,6 +3645,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                     loopPeriod = endTime;
                     isLoopDisarming = false;
                     loopEndAudioTime = null;
+                    armSandboxAutoStopTimer(endTime, true);
                 }
             }).catch(() => {});
             return;
@@ -3589,6 +3662,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
             if (endsAt != null) {
                 loopEndAudioTime = endsAt;
                 isLoopDisarming = true;
+                armSandboxAutoStopTimer(Math.max(0.25, endsAt - audioContext.currentTime), false);
                 // loopPeriod stays set: the final pass may have begun mid-module and
                 // the playhead still has to wrap it.
                 return;
@@ -3600,7 +3674,10 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
     }
 
     function setVolume(value: number) {
-        audioEngine.setVolume(value);
+        if (Number.isFinite(value)) {
+            nominalMasterVolume = Math.max(0, Math.min(1, value));
+        }
+        applyEffectiveMasterVolume();
         return;
     }
 
@@ -4107,14 +4184,22 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
         if (domCache.loadFromFileItem) {
             domCache.loadFromFileItem.addEventListener('click', (e) => {
                 e.stopPropagation();
-                domCache.loadModuleInput.click();
                 hideLoadDropdown();
+                if (sandboxState) {
+                    notify('Sandbox preview is read-only — Return to My Piece or Copy into My Workspace first.', 'info', 2800);
+                    return;
+                }
+                domCache.loadModuleInput.click();
             });
         }
         if (domCache.resetDefaultModuleItem) {
             domCache.resetDefaultModuleItem.addEventListener('click', (e) => {
                 e.stopPropagation();
                 hideLoadDropdown();
+                if (sandboxState) {
+                    notify('Sandbox preview is read-only — Return to My Piece or Copy into My Workspace first.', 'info', 2800);
+                    return;
+                }
                 showResetDefaultModuleConfirmation();
             });
         }
@@ -4132,19 +4217,25 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
 
     if (domCache.reorderModuleBtn) {
         domCache.reorderModuleBtn.addEventListener('click', function() {
+            if (sandboxState) {
+                notify('Sandbox preview is read-only — Copy into My Workspace to edit.', 'info', 2600);
+                return;
+            }
             showConfirm('Reorder the current module? This will reindex notes. Proceed?', 'Yes, Reorder', () => reorderCurrentModule());
         });
     } else {
         console.error('Reorder Module button not found!');
     }
 
-    // Generic confirm overlay using existing modal styles
+    // Generic confirm overlay using existing modal styles + accessible modal stack
     function showConfirm(message: string, yesLabel: string, onYes: () => void) {
         try {
             const overlay = document.createElement('div');
             overlay.className = 'delete-confirm-overlay';
             const modal = document.createElement('div');
             modal.className = 'delete-confirm-modal';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
             const p = document.createElement('p');
             p.textContent = message || 'Are you sure?';
             const btns = document.createElement('div');
@@ -4153,22 +4244,33 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
             yes.textContent = yesLabel || 'Yes';
             const cancel = document.createElement('button');
             cancel.textContent = 'Cancel';
-            yes.addEventListener('click', () => {
-                try { if (typeof onYes === 'function') onYes(); } catch {}
+            let unbindStack: (() => void) | null = null;
+            const closeOverlay = () => {
+                unbindStack?.();
+                unbindStack = null;
                 if (overlay.parentNode) document.body.removeChild(overlay);
+            };
+            yes.addEventListener('click', () => {
+                closeOverlay();
+                try { if (typeof onYes === 'function') onYes(); } catch {}
             });
-            cancel.addEventListener('click', () => { if (overlay.parentNode) document.body.removeChild(overlay); });
-            overlay.addEventListener('click', (e) => { if (e.target === overlay) { if (overlay.parentNode) document.body.removeChild(overlay); } });
+            cancel.addEventListener('click', closeOverlay);
+            overlay.addEventListener('click', (e) => { if (e.target === overlay) closeOverlay(); });
             btns.appendChild(yes);
             btns.appendChild(cancel);
             modal.appendChild(p);
             modal.appendChild(btns);
             overlay.appendChild(modal);
             document.body.appendChild(overlay);
+            unbindStack = bindModalStack(overlay, closeOverlay);
         } catch (e) {}
     }
 
     function showResetDefaultModuleConfirmation() {
+        if (sandboxState) {
+            notify('Sandbox preview is read-only — Return to My Piece or Copy into My Workspace first.', 'info', 2800);
+            return;
+        }
         showConfirm(
             'This will reset the workspace to the default module. This action can be undone/redone via History. Proceed?',
             'Yes, Reset',
@@ -4178,21 +4280,12 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
 
     async function resetDefaultModule() {
         if (sandboxState) {
-            const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and reset your workspace to the default module?`);
-            if (!ok) return;
+            notify('Sandbox preview is read-only — Return to My Piece or Copy into My Workspace first.', 'info', 2800);
+            return;
         }
-        const confirmedSandbox = sandboxState;
         try {
             const newModule = await Module.loadFromJSON('modules/defaultModule.json');
-            if (sandboxState && sandboxState !== confirmedSandbox) {
-                const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and reset your workspace to the default module?`);
-                if (!ok) return;
-            }
-            if (sandboxState) {
-                sandboxState = null;
-                sandboxSourceJson = null;
-                try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
-            }
+            if (sandboxState) return;
             if (isPlaying || isPaused) {
                 stop(true);
             }
@@ -4365,10 +4458,9 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
     function loadModule(file: File) {
         try {
             if (sandboxState) {
-                const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and replace your workspace with "${file.name}"?`);
-                if (!ok) return;
+                notify('Sandbox preview is read-only — Return to My Piece or Copy into My Workspace first.', 'info', 2800);
+                return;
             }
-            const confirmedSandbox = sandboxState;
             // SECURITY: Enforce file size limit to prevent DoS (src/limits.js)
             const MAX_MODULE_SIZE = MAX_MODULE_BYTES;
             if (file.size > MAX_MODULE_SIZE) {
@@ -4378,6 +4470,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
             }
 
             file.text().then((fileContent) => {
+                if (sandboxState) return;
                 // SECURITY: Pre-parse nesting depth and forbidden-key check before JSON.parse.
                 const safety = inspectJsonSafety(fileContent, MAX_MODULE_SIZE, 32);
                 if (!safety.ok) {
@@ -4395,15 +4488,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                 }
 
                 Module.loadFromJSON(moduleData).then(newModule => {
-                    if (sandboxState && sandboxState !== confirmedSandbox) {
-                        const ok = typeof window === 'undefined' || window.confirm(`Exit sandbox preview of "${sandboxState.title}" and replace your workspace with "${file.name}"?`);
-                        if (!ok) return;
-                    }
-                    if (sandboxState) {
-                        sandboxState = null;
-                        sandboxSourceJson = null;
-                        try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
-                    }
+                    if (sandboxState) return;
                     if (isPlaying || isPaused) {
                         stop(true);
                     }
@@ -5526,28 +5611,48 @@ function captureSnapshot(label = 'Change', tracked: boolean | number[] = false) 
   eventBus.emit('history:capture', { label, ...snap });
 }
 
-// Persist snapshot on page unload to guarantee persistence without tab switching
+// Persist snapshot on page unload/hide to guarantee persistence without tab switching.
+// Strictly skipped while previewing in read-only Sandbox Preview.
 try {
-  window.addEventListener('beforeunload', () => {
+  const persistOnLeave = (ctx: string) => {
     if (sandboxState) return;
     try {
       const text = liveModuleText();
-      if (text != null) saveModuleTextNow(text, 'beforeunload');
+      if (text != null) saveModuleTextNow(text, ctx);
     } catch (e) {
-      console.error('[RMT] Autosave failed (beforeunload):', e);
+      console.error(`[RMT] Autosave failed (${ctx}):`, e);
     }
-  });
+  };
+  window.addEventListener('pagehide', () => persistOnLeave('pagehide'));
+  window.addEventListener('beforeunload', () => persistOnLeave('beforeunload'));
 } catch {}
 
 // Wire Undo/Redo buttons
 const undoBtn = document.querySelector<HTMLButtonElement>('#undoBtn');
 const redoBtn = document.querySelector<HTMLButtonElement>('#redoBtn');
-if (undoBtn) undoBtn.addEventListener('click', () => { if (sandboxState) return; try { eventBus.emit('history:undo'); } catch {} });
-if (redoBtn) redoBtn.addEventListener('click', () => { if (sandboxState) return; try { eventBus.emit('history:redo'); } catch {} });
+let lastHistoryFlags = { canUndo: false, canRedo: false };
+function syncUndoRedoButtons() {
+  const blocked = sandboxState !== null;
+  if (undoBtn) undoBtn.disabled = blocked || !lastHistoryFlags.canUndo;
+  if (redoBtn) redoBtn.disabled = blocked || !lastHistoryFlags.canRedo;
+}
+if (undoBtn) undoBtn.addEventListener('click', () => {
+  if (sandboxState) {
+    notify('Sandbox preview is read-only — Copy into My Workspace to edit.', 'info', 2400);
+    return;
+  }
+  try { eventBus.emit('history:undo'); } catch {}
+});
+if (redoBtn) redoBtn.addEventListener('click', () => {
+  if (sandboxState) {
+    notify('Sandbox preview is read-only — Copy into My Workspace to edit.', 'info', 2400);
+    return;
+  }
+  try { eventBus.emit('history:redo'); } catch {}
+});
 
 // Keyboard shortcuts: Ctrl/Cmd+Z (Undo), Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y (Redo)
 document.addEventListener('keydown', (e) => {
-  if (sandboxState) return;
   const el = e.target instanceof HTMLElement ? e.target : null;
   const tag = (el && el.tagName) ? el.tagName.toLowerCase() : '';
   const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || (el && el.isContentEditable);
@@ -5555,6 +5660,13 @@ document.addEventListener('keydown', (e) => {
   const isMeta = e.ctrlKey || e.metaKey;
   if (!isMeta) return;
   const key = (e.key || '').toLowerCase();
+  if (sandboxState) {
+    if (key === 'z' || key === 'y') {
+      e.preventDefault();
+      notify('Sandbox preview is read-only — Copy into My Workspace to edit.', 'info', 2400);
+    }
+    return;
+  }
   if (key === 'z' && e.shiftKey) {
     e.preventDefault();
     try { eventBus.emit('history:redo'); } catch {}
@@ -5570,8 +5682,8 @@ document.addEventListener('keydown', (e) => {
 // Update buttons when stacks change
 try {
   eventBus.on('history:stackChanged', ({ canUndo, canRedo }) => {
-    if (undoBtn) undoBtn.disabled = !canUndo;
-    if (redoBtn) redoBtn.disabled = !canRedo;
+    lastHistoryFlags = { canUndo, canRedo };
+    syncUndoRedoButtons();
   });
 } catch {}
 
@@ -5648,10 +5760,48 @@ try {
 } catch {}
 
 // === RMT v3 Runtime Bridge & Read-Only Sandbox Loader ===
-const SANDBOX_BACKUP_KEY = 'rmt:v3:sandboxBackup';
 let sandboxState: SandboxState | null = null;
 let sandboxSourceJson: string | null = null;
 let loadSeq = 0;
+
+function confirmCopySandboxModal(title: string): Promise<boolean> {
+  if (typeof document === 'undefined') return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'rmt-modal-backdrop open';
+    overlay.innerHTML = `
+      <section class="rmt-modal-card" role="dialog" aria-modal="true" aria-label="Copy into My Workspace?">
+        <div class="rmt-modal-head">
+          <h3>Copy into My Workspace?</h3>
+          <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
+        </div>
+        <div class="rmt-modal-body">
+          <p style="margin:0;line-height:1.45">Replace your current workspace piece with an editable copy of <strong>${escapeHtml(title)}</strong>? Undo remains available for this session.</p>
+        </div>
+        <div class="rmt-modal-foot">
+          <button type="button" class="rmt-btn-sec" data-close>Cancel</button>
+          <button type="button" class="rmt-btn-accent" data-confirm="copy">Copy into My Workspace</button>
+        </div>
+      </section>
+    `;
+    let settled = false;
+    let unbindStack: (() => void) | null = null;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      unbindStack?.();
+      unbindStack = null;
+      overlay.remove();
+      resolve(ok);
+    };
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay || (ev.target as HTMLElement).closest('[data-close]')) finish(false);
+    });
+    overlay.querySelector('[data-confirm="copy"]')?.addEventListener('click', () => finish(true));
+    document.body.appendChild(overlay);
+    unbindStack = bindModalStack(overlay, () => finish(false));
+  });
+}
 let anchorPickReq: {
   sourceNoteId: number;
   variable: 'frequency' | 'startTime' | 'endToStart' | 'duration';
@@ -5696,15 +5846,14 @@ async function loadScoreObjectInternal(
   const seq = ++loadSeq;
   try { dismissDropOverflowPopover(); } catch {}
   try { eventBus.emit('player:requestPause'); } catch {}
+  const wasInSandbox = sandboxState !== null;
   let nextSandboxState: SandboxState | null = null;
   let nextSandboxSourceJson: string | null = null;
   if (sandbox) {
     if (!sandboxState) {
       const prevSnap = moduleSnapshot(myModule);
       const savedWorkspaceJson = prevSnap.snapshotStr ?? JSON.stringify(prevSnap.snapshot);
-      // Flush the user's real piece immediately before attempting to load the preview.
-      try { saveModuleTextNow(savedWorkspaceJson, 'pre-sandbox'); } catch {}
-      try { sessionStorage.setItem(SANDBOX_BACKUP_KEY, savedWorkspaceJson); } catch {}
+      // Hold user workspace strictly in memory — zero IndexedDB/sessionStorage/localStorage writes!
       nextSandboxState = { ...sandbox, savedWorkspaceJson };
     } else {
       // Opening a second preview keeps the original workspace backup while refreshing banner metadata.
@@ -5715,21 +5864,25 @@ async function loadScoreObjectInternal(
   const newModule = await Module.loadFromJSON(score as Parameters<typeof Module.loadFromJSON>[0]);
   if (seq !== loadSeq) return;
   if (isRecord(score)) {
-    const ext = newModule as unknown as { mix?: unknown; meta?: unknown; anchors?: unknown };
+    const ext = newModule as unknown as { mix?: unknown; anchors?: unknown };
     if (score.mix !== undefined) {
       const cleanMix = sanitizeMixState(score.mix);
       if (cleanMix) ext.mix = cleanMix;
     }
-    if (score.meta !== undefined) ext.meta = score.meta;
+    // Never copy untrusted `score.meta` onto runtime Module instances.
     if (score.anchors !== undefined) ext.anchors = score.anchors;
   }
   // Commit sandbox transition only after Module.loadFromJSON succeeds so a failed load
   // cannot clear sandboxState or let a preview overwrite the saved piece.
+  if (isPlaying || isPaused) {
+    stop(true);
+  } else {
+    clearSandboxAutoStopTimer();
+  }
   sandboxState = nextSandboxState;
   sandboxSourceJson = nextSandboxSourceJson;
-  if (!sandbox) {
-    try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
-  }
+  applyEffectiveMasterVolume();
+  syncUndoRedoButtons();
   try { clearSelection(); } catch {}
   try { cleanupCurrentModule(); } catch {}
   myModule = newModule;
@@ -5750,8 +5903,16 @@ async function loadScoreObjectInternal(
   if (!sandbox && !skipSnapshot) {
     try { captureSnapshot(label); } catch {}
   }
-  try { eventBus.emit('score:mutated', { reason: 'module:loaded' }); } catch {}
-  notify(sandbox ? `Previewing "${sandbox.title}" (read-only sandbox)` : `Loaded: ${label}`, 'success');
+  const mutatedReason = sandbox
+    ? 'sandbox:enter'
+    : (wasInSandbox ? (skipSnapshot ? 'sandbox:return' : 'sandbox-copy') : 'module:loaded');
+  try { eventBus.emit('score:mutated', { reason: mutatedReason }); } catch {}
+  notify(
+    sandbox
+      ? `Previewing "${sandbox.title}" (read-only sandbox)`
+      : (wasInSandbox && skipSnapshot ? 'Returned to your workspace piece' : `Loaded: ${label}`),
+    'success',
+  );
 }
 
 eventBus.on('player:loadScoreObject', ({ score, label, sandbox }) => {
@@ -5853,27 +6014,47 @@ registerPlayerBridge({
     const prev = sandboxState;
     if (!prev) return;
     if (keepCopy) {
-      const ok = typeof window === 'undefined' || window.confirm(`Replace your current workspace piece with a copy of "${prev.title}"? (Undo will remain available during this session.)`);
-      if (!ok) return;
+      const ok = await confirmCopySandboxModal(prev.title);
+      if (!ok || sandboxState !== prev) return;
       const sourceText = sandboxSourceJson ?? (() => {
         const snap = moduleSnapshot(myModule);
         return snap.snapshotStr ?? JSON.stringify(snap.snapshot);
       })();
-      const parsedSource: unknown = JSON.parse(sourceText);
-      const cleanModule = await Module.loadFromJSON(parsedSource as Parameters<typeof Module.loadFromJSON>[0]);
+      let parsedSource: unknown;
+      try {
+        parsedSource = JSON.parse(sourceText);
+      } catch {
+        notify('Could not parse community module JSON.', 'error');
+        return;
+      }
+      const check = await runModuleSafetyPreflight(parsedSource, { mode: 'public' });
       if (sandboxState !== prev) return;
-      if (isRecord(parsedSource)) {
-        const ext = cleanModule as unknown as { mix?: unknown; meta?: unknown; anchors?: unknown };
-        if (parsedSource.mix !== undefined) {
-          const cleanMix = sanitizeMixState(parsedSource.mix);
-          if (cleanMix) ext.mix = cleanMix;
-        }
-        if (parsedSource.meta !== undefined) ext.meta = parsedSource.meta;
-        if (parsedSource.anchors !== undefined) ext.anchors = parsedSource.anchors;
+      if (!check.ok || !check.canonicalScore) {
+        notify(`Blocked unsafe community module: ${check.errors[0] ?? 'Safety preflight failed.'}`, 'error', 4500);
+        return;
+      }
+      const canonical = check.canonicalScore;
+      const cleanModule = await Module.loadFromJSON(canonical);
+      if (sandboxState !== prev) return;
+      const ext = cleanModule as unknown as { mix?: unknown; anchors?: unknown };
+      if (canonical.mix !== undefined) {
+        const cleanMix = sanitizeMixState(canonical.mix);
+        if (cleanMix) ext.mix = cleanMix;
+      }
+      if (canonical.anchors !== undefined) ext.anchors = canonical.anchors;
+
+      if (isPlaying || isPaused) {
+        stop(true);
+      } else {
+        clearSandboxAutoStopTimer();
       }
       sandboxState = null;
       sandboxSourceJson = null;
-      try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
+      applyEffectiveMasterVolume();
+      syncUndoRedoButtons();
+      if (prev.savedWorkspaceJson) {
+        try { eventBus.emit('history:seedIfEmpty', { label: 'Initial', snapshotStr: prev.savedWorkspaceJson }); } catch {}
+      }
       try { clearSelection(); } catch {}
       try { cleanupCurrentModule(); } catch {}
       myModule = cleanModule;
@@ -5891,18 +6072,13 @@ registerPlayerBridge({
       } catch {}
       updateVisualNotes(evaluatedNotes);
       createMeasureBars();
-      saveModuleTextNow(sourceText, 'sandbox-copy');
-      captureSnapshot(`Copy ${prev.title}`);
-      notify(`Copied "${prev.title}" into your workspace`, 'success');
       eventBus.emit('score:mutated', { reason: 'sandbox-copy' });
+      captureSnapshot('Copy community module');
+      const savedText = liveModuleText();
+      if (savedText != null) saveModuleTextNow(savedText, 'sandbox-copy');
+      notify(`Copied "${prev.title}" into your workspace`, 'success');
     } else {
-      let savedJson = prev.savedWorkspaceJson;
-      try {
-        const stored = sessionStorage.getItem(SANDBOX_BACKUP_KEY);
-        if (!savedJson && stored) savedJson = stored;
-      } catch {}
-      await loadScoreObjectInternal(JSON.parse(savedJson), 'Previous workspace', undefined, true);
-      saveModuleTextNow(savedJson, 'sandbox-exit');
+      await loadScoreObjectInternal(JSON.parse(prev.savedWorkspaceJson), 'Previous workspace', undefined, true);
     }
   },
   getScaleFactors: () => ({ x: xScaleFactor, y: yScaleFactor }),

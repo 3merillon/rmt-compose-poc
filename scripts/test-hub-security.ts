@@ -1,57 +1,202 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   MAX_UPLOAD_BYTES,
+  PUBLIC_HUB_CONSENT_VERSION,
+  PUBLIC_HUB_LICENSE,
+  computeStructureSha256,
   readBoundedUtf8,
   sanitizePlainText,
+  sha256Hex,
   validateAndCanonicalizeScore,
 } from '../worker/src/validator.ts';
-import { checkScoreExactBudget } from '../src/library/remote-client.ts';
+import {
+  checkScoreExactBudget,
+  runModuleSafetyPreflight,
+  runPublicHubPreflight,
+} from '../src/library/remote-client.ts';
 import { Module } from '../src/module.ts';
 import workerApp, {
   buildSessionCookie,
   getAllowedOrigins,
   getExpectedTurnstileHostnames,
+  runScheduledGc,
   verifyTurnstile,
+  type D1DatabaseLike,
+  type D1Prepared,
   type Env as WorkerEnv,
 } from '../worker/src/index.ts';
-import { runModuleSafetyPreflight } from '../src/library/remote-client.ts';
+import { runHubAdminCli } from './hub-admin.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
+
+// Structural types for Node 22.5+/24+ built-in `node:sqlite` (`@types/node` is pinned to 20.x).
+type SqliteBindValue = null | number | bigint | string | Uint8Array;
+interface SqliteStatementSync {
+  get: (...params: SqliteBindValue[]) => Record<string, unknown> | undefined;
+  all: (...params: SqliteBindValue[]) => Array<Record<string, unknown>>;
+  run: (...params: SqliteBindValue[]) => { changes: number | bigint; lastInsertRowid: number | bigint };
+}
+interface SqliteDatabaseSync {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatementSync;
+  close: () => void;
+}
+const requireNode = createRequire(import.meta.url);
+const { DatabaseSync } = requireNode('node:sqlite') as {
+  DatabaseSync: new (location: string) => SqliteDatabaseSync;
+};
+
+const MIGRATION_FILES = [
+  '0001_init.sql',
+  '0002_module_blobs.sql',
+  '0003_audit_hardening.sql',
+  '0004_unattended_hardening.sql',
+  '0005_unsupervised_hub.sql',
+] as const;
+
+function toSqliteBind(val: unknown): SqliteBindValue {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return val ? 1 : 0;
+  if (typeof val === 'number' || typeof val === 'bigint' || typeof val === 'string') return val;
+  if (val instanceof Uint8Array) return val;
+  return String(val);
+}
+
+function createSqliteD1Adapter(
+  db: SqliteDatabaseSync,
+  sqlLog?: string[],
+): D1DatabaseLike {
+  const wrapPrepared = (sql: string, bound: SqliteBindValue[] = []): D1Prepared => ({
+    bind: (...values: unknown[]) => wrapPrepared(sql, values.map(toSqliteBind)),
+    first: async <T = Record<string, unknown>>() => {
+      sqlLog?.push(sql);
+      const row = db.prepare(sql).get(...bound);
+      return (row as T | undefined) ?? null;
+    },
+    all: async <T = Record<string, unknown>>() => {
+      sqlLog?.push(sql);
+      const rows = db.prepare(sql).all(...bound);
+      return { results: rows as T[] };
+    },
+    run: async () => {
+      sqlLog?.push(sql);
+      db.prepare(sql).run(...bound);
+      return { success: true };
+    },
+  });
+
+  return {
+    prepare: (sql: string) => wrapPrepared(sql),
+    batch: async (statements: D1Prepared[]) => {
+      const out: unknown[] = [];
+      db.exec('SAVEPOINT d1_batch_sp');
+      try {
+        for (const stmt of statements) {
+          out.push(await stmt.run());
+        }
+        db.exec('RELEASE SAVEPOINT d1_batch_sp');
+      } catch (err) {
+        db.exec('ROLLBACK TO SAVEPOINT d1_batch_sp');
+        db.exec('RELEASE SAVEPOINT d1_batch_sp');
+        throw err;
+      }
+      return out;
+    },
+  };
+}
+
+function applyMigrations(db: SqliteDatabaseSync, count: number = MIGRATION_FILES.length): void {
+  for (let i = 0; i < count; i++) {
+    const sql = readFileSync(join(root, 'worker/migrations', MIGRATION_FILES[i]), 'utf8');
+    db.exec(sql);
+  }
+}
+
+function makeDistinctPublicScore(seed: number, extra?: Record<string, unknown>): Record<string, unknown> {
+  const ratios = [
+    ['5/4', '3/2', '15/8'],
+    ['6/5', '3/2', '9/5'],
+    ['9/8', '4/3', '3/2'],
+    ['7/6', '7/5', '7/4'],
+    ['9/8', '5/4', '11/8'],
+    ['10/9', '4/3', '16/9'],
+  ] as const;
+  const r = ratios[seed % ratios.length];
+  const stepA = 0.28 + (seed % 5) * 0.07;
+  const stepB = 0.31 + ((seed >> 1) % 4) * 0.09;
+  const stepC = 0.36 + ((seed >> 2) % 5) * 0.08;
+  const durA = (0.24 + (seed % 3) * 0.11).toFixed(3);
+  const durB = (0.29 + ((seed + 1) % 4) * 0.13).toFixed(3);
+  const durC = (0.34 + ((seed + 2) % 3) * 0.15).toFixed(3);
+  const durD = (0.42 + (seed % 4) * 0.12).toFixed(3);
+  const t1 = stepA.toFixed(3);
+  const t2 = (stepA + stepB).toFixed(3);
+  const t3 = (stepA + stepB + stepC).toFixed(3);
+  return {
+    baseNote: {
+      frequency: String(220 + (seed % 11) * 7),
+      startTime: '0',
+      duration: '1/2',
+      instrument: 'piano',
+    },
+    notes: [
+      { id: 1, startTime: '0', duration: durA, frequency: 'base.f' },
+      { id: 2, startTime: t1, duration: durB, frequency: `base.f * (${r[0]})` },
+      { id: 3, startTime: t2, duration: durC, frequency: `base.f * (${r[1]})` },
+      { id: 4, startTime: t3, duration: durD, frequency: `base.f * (${r[2]})` },
+    ],
+    ...(extra ?? {}),
+  };
+}
+
+const TEST_HMAC_FIXTURE = 'test-subject-hmac-fixture-key-0000000001';
+const TEST_IP_SALT_FIXTURE = 'test-ip-hash-salt-fixture-key-0000000002';
+const TEST_ADMIN_BEARER_FIXTURE = 'test-admin-bearer-fixture-key-0000000003';
+const TEST_TURNSTILE_SITE_KEY = '1x00000000000000000000AA';
+const TEST_TURNSTILE_VERIFY_KEY = 'test-turnstile-verify-fixture-key';
 
 console.log('Community Hub adversarial security test suite');
 
 // 1. Valid canonical piece passes and strips unknown keys / comments / raw color formats
 {
-  const input = JSON.stringify({
+  const publicInput = JSON.stringify({
     baseNote: { frequency: ' 263 ', startTime: '0', duration: '1/2', color: '#00ff88', evilScript: '<script>alert(1)</script>' },
     notes: [
-      { id: 1, startTime: 'base.startTime', duration: 'base.duration * 2', frequency: '(3/2) * base.frequency', color: 'rgba(10, 20, 30, 0.5)', onclick: 'alert(1)' },
+      { id: 1, startTime: 'base.startTime', duration: 'base.duration * 2', frequency: 'base.frequency', color: '#112233' },
+      { id: 2, startTime: '[1].t + [1].d', duration: 'base.duration * 2', frequency: '(3/2) * base.frequency', color: 'rgba(10, 20, 30, 0.5)', onclick: 'alert(1)' },
     ],
     injectedTopLevel: true,
   });
-  const res = validateAndCanonicalizeScore(input);
-  assert.equal(res.ok, true);
+  const res = validateAndCanonicalizeScore(publicInput);
+  assert.equal(res.ok, true, res.ok ? '' : res.error);
   if (res.ok) {
     assert.ok(!res.canonicalJson.includes('evilScript'));
     assert.ok(!res.canonicalJson.includes('onclick'));
     assert.ok(!res.canonicalJson.includes('injectedTopLevel'));
     assert.ok(res.canonicalJson.includes('(3/2) * base.f'));
     assert.ok(res.canonicalJson.includes('rgba(0,255,136,1)'));
-    assert.equal(res.stats.soundingCount, 1);
+    assert.equal(res.stats.soundingCount, 2);
     assert.equal(res.stats.maxPolyphony, 1);
   }
+  const permSingle = validateAndCanonicalizeScore(JSON.stringify({
+    baseNote: { frequency: '263', startTime: '0', duration: '1/2' },
+    notes: [{ id: 1, startTime: 'base.startTime', duration: 'base.duration * 2', frequency: '(3/2) * base.frequency' }],
+  }), { mode: 'permissive' });
+  assert.equal(permSingle.ok, true);
   console.log('  ✓ 1. strips unknown keys & re-serializes expressions & colors canonically');
 }
 
 // 2. Rejects prototype pollution keys (__proto__, constructor, prototype)
 for (const key of ['__proto__', 'constructor', 'prototype']) {
   const payload = `{"baseNote":{"frequency":"263"},"notes":[],"${key}":{"polluted":true}}`;
-  assert.equal(validateAndCanonicalizeScore(payload).ok, false, `Must reject ${key}`);
+  assert.equal(validateAndCanonicalizeScore(payload).ok, false, `Must reject ${key} (public)`);
+  assert.equal(validateAndCanonicalizeScore(payload, { mode: 'permissive' }).ok, false, `Must reject ${key} (permissive)`);
 }
 console.log('  ✓ 2. blocks __proto__, constructor, and prototype pollution payloads');
 
@@ -65,16 +210,28 @@ for (const expr of [
   'javascript:alert(1)',
   '[1].f; alert(1)',
 ]) {
-  const payload = JSON.stringify({ baseNote: { frequency: '263', startTime: '0', duration: '1' }, notes: [{ id: 1, frequency: expr, startTime: '0', duration: '1' }] });
+  const payload = JSON.stringify({
+    baseNote: { frequency: '263', startTime: '0', duration: '1' },
+    notes: [
+      { id: 1, frequency: expr, startTime: '0', duration: '1' },
+      { id: 2, frequency: '394.5', startTime: '1', duration: '1' },
+    ],
+  });
   assert.equal(validateAndCanonicalizeScore(payload).ok, false, `Edge must reject expr: ${expr}`);
+  assert.equal(validateAndCanonicalizeScore(payload, { mode: 'permissive' }).ok, false, `Permissive edge must reject expr: ${expr}`);
   const clientRes = await runModuleSafetyPreflight(payload);
   assert.equal(clientRes.ok, false, `Client preflight must reject expr: ${expr}`);
+  const pubClientRes = await runPublicHubPreflight(payload);
+  assert.equal(pubClientRes.ok, false, `Public client preflight must reject expr: ${expr}`);
 }
 // Malicious CSS color string is discarded instead of passed through
 {
   const res = validateAndCanonicalizeScore(JSON.stringify({
     baseNote: { frequency: '263', startTime: '0', duration: '1' },
-    notes: [{ id: 1, frequency: '263', startTime: '0', duration: '1', color: 'red; background:url(javascript:alert(1))' }],
+    notes: [
+      { id: 1, frequency: '263', startTime: '0', duration: '1', color: 'red; background:url(javascript:alert(1))' },
+      { id: 2, frequency: '263 * (5/4)', startTime: '1', duration: '1' },
+    ],
   }));
   assert.equal(res.ok, true);
   if (res.ok) assert.ok(!res.canonicalJson.includes('javascript:'));
@@ -84,26 +241,25 @@ console.log('  ✓ 3. rejects XSS/JS injection across edge + client and drops fo
 // 4. Rejects JSON nesting bomb (> depth 16)
 {
   const deep = '{"a":'.repeat(24) + '1' + '}'.repeat(24);
-  const res = validateAndCanonicalizeScore(deep);
-  assert.equal(res.ok, false);
+  assert.equal(validateAndCanonicalizeScore(deep).ok, false);
+  assert.equal(validateAndCanonicalizeScore(deep, { mode: 'permissive' }).ok, false);
   console.log('  ✓ 4. blocks deeply nested JSON bomb');
 }
 
 // 5. Rejects fuel-exhaustion expression DoS & huge exponent blowup
 {
   const longChain = '1 + '.repeat(400) + '1';
-  assert.equal(validateAndCanonicalizeScore(JSON.stringify({
-    baseNote: { frequency: '263', startTime: '0', duration: '1' },
-    notes: [{ id: 1, frequency: longChain, startTime: '0', duration: '1' }],
-  })).ok, false);
-  assert.equal(validateAndCanonicalizeScore(JSON.stringify({
-    baseNote: { frequency: '263', startTime: '0', duration: '1' },
-    notes: [{ id: 1, frequency: '2^99999', startTime: '0', duration: '1' }],
-  })).ok, false);
-  assert.equal(validateAndCanonicalizeScore(JSON.stringify({
-    baseNote: { frequency: '263', startTime: '0', duration: '1' },
-    notes: [{ id: 1, frequency: '1/0', startTime: '0', duration: '1' }],
-  })).ok, false);
+  for (const badFreq of [longChain, '2^99999', '1/0']) {
+    const p = JSON.stringify({
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, frequency: badFreq, startTime: '0', duration: '1' },
+        { id: 2, frequency: '330', startTime: '1', duration: '1' },
+      ],
+    });
+    assert.equal(validateAndCanonicalizeScore(p).ok, false);
+    assert.equal(validateAndCanonicalizeScore(p, { mode: 'permissive' }).ok, false);
+  }
   console.log('  ✓ 5. stops fuel exhaustion, exponent overflow, and division by zero');
 }
 
@@ -150,7 +306,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
 // 9. Accepts real shipped canon.json cleanly
 {
   const canon = readFileSync(join(root, 'public/modules/custom/canon.json'), 'utf8');
-  const res = validateAndCanonicalizeScore(canon);
+  const res = validateAndCanonicalizeScore(canon, { mode: 'public', kind: 'piece' });
   assert.equal(res.ok, true, `canon.json should pass edge validator: ${res.ok ? '' : res.error}`);
   if (res.ok) console.log(`  ✓ 9. shipped canon.json verified (${res.stats.soundingCount} sounding notes, max polyphony ${res.stats.maxPolyphony})`);
 }
@@ -195,39 +351,42 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   console.log('  ✓ 11. session cookies set SameSite and Secure safely per deployment topology');
 }
 
-// 12. Turnstile verifier is fail-closed, validates action & hostname, strips localhost in prod
+// 12. Turnstile verifier is 100% fail-closed (even when TURNSTILE_SECRET is empty), validates action & hostname, strips localhost in prod
 {
   const baseEnv = {
-    TURNSTILE_SECRET: 'dummy-test-value',
+    TURNSTILE_SECRET: TEST_TURNSTILE_VERIFY_KEY,
+    TURNSTILE_SITE_KEY: TEST_TURNSTILE_SITE_KEY,
     TURNSTILE_HOSTNAMES: 'rmt.world,www.rmt.world,localhost',
     ALLOWED_ORIGIN: 'https://rmt.world',
     ALLOW_LOCAL_DEV_ORIGIN: 'false',
   };
   assert.equal(getExpectedTurnstileHostnames(baseEnv).has('localhost'), false);
-  assert.equal(await verifyTurnstile({ ...baseEnv, TURNSTILE_SECRET: '' }, undefined, null), true);
+  assert.equal(await verifyTurnstile({ ...baseEnv, TURNSTILE_SECRET: '' }, 'ok-tok', null), false);
+  assert.equal(await verifyTurnstile({ ...baseEnv, TURNSTILE_SITE_KEY: '' }, 'ok-tok', null), false);
   assert.equal(await verifyTurnstile(baseEnv, '', null), false);
   assert.equal(await verifyTurnstile(baseEnv, 'x'.repeat(2049), null), false);
 
-  const mockFetch = (payload: unknown): typeof fetch => async () => new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  const mockFetch = (payload: unknown): typeof fetch => async () =>
+    new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
   assert.equal(await verifyTurnstile(baseEnv, 'ok-tok', '1.2.3.4', mockFetch({ success: true, action: 'publish_module', hostname: 'rmt.world' })), true);
   assert.equal(await verifyTurnstile(baseEnv, 'ok-tok', '1.2.3.4', mockFetch({ success: true, action: 'wrong_action', hostname: 'rmt.world' })), false);
   assert.equal(await verifyTurnstile(baseEnv, 'ok-tok', '1.2.3.4', mockFetch({ success: true, action: 'publish_module', hostname: 'evil.example' })), false);
   assert.equal(await verifyTurnstile(baseEnv, 'ok-tok', '1.2.3.4', mockFetch({ success: true, action: 'publish_module', hostname: 'localhost' })), false);
   const throwingFetch: typeof fetch = async () => { throw new Error('network down'); };
   assert.equal(await verifyTurnstile(baseEnv, 'ok-tok', '1.2.3.4', throwingFetch), false);
-  console.log('  ✓ 12. Turnstile verifier fails closed on bad token, wrong action, untrusted host, or network error');
+  console.log('  ✓ 12. Turnstile verifier fails closed on missing key, bad token, wrong action, untrusted host, or network error');
 }
 
-// 13. Health response advertises storage fallback & provider availability; malformed JSON on /report returns 400 (not 500)
+// 13. Health response advertises storage fallback, readiness & provider availability; malformed JSON returns 400 (not 500)
 {
-  const adminRow = { id: 'u1', handle: 'mod', display_name: 'Mod', role: 'admin', suspended: 0, csrf_token: 'csrf-token-1234567890' };
+  const adminRow = { id: 'u1', handle: 'amber-comma-1234', display_name: 'amber-comma-1234', role: 'admin', suspended: 0, csrf_token: 'csrf-token-1234567890' };
   const fakeDb: WorkerEnv['DB'] = {
     prepare: (sql: string) => {
       const stmt: ReturnType<WorkerEnv['DB']['prepare']> = {
         bind: () => stmt,
         first: async <T,>() => {
           if (sql.includes('FROM sessions')) return adminRow as unknown as T;
-          if (sql.includes('RETURNING count')) return { count: 1 } as unknown as T;
+          if (sql.includes('RETURNING count')) return { count: 1, window_start: Math.floor(Date.now() / 1000) } as unknown as T;
           return null;
         },
         all: async <T,>() => ({ results: [] as T[] }),
@@ -236,38 +395,52 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
       return stmt;
     },
   };
-  const env: WorkerEnv = {
+  const readyEnv: WorkerEnv = {
     DB: fakeDb,
-    PUBLIC_HUB_ENABLED: 'true',
+    HUB_MODE: 'public',
     ALLOWED_ORIGIN: 'https://rmt.world',
     PUBLIC_APP_URL: 'https://rmt.world',
-    MAX_UPLOADS_PER_HOUR: '10',
-    TRUST_APPROVAL_THRESHOLD: '3',
+    TURNSTILE_SITE_KEY: TEST_TURNSTILE_SITE_KEY,
+    TURNSTILE_SECRET: TEST_TURNSTILE_VERIFY_KEY,
+    SUBJECT_HMAC_SECRET: TEST_HMAC_FIXTURE,
+    ADMIN_API_TOKEN: TEST_ADMIN_BEARER_FIXTURE,
   };
-  const healthResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), env);
+  const healthResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), readyEnv);
   assert.equal(healthResp.status, 200);
-  const health = (await healthResp.json()) as { ok: boolean; hubEnabled: boolean; storage: string; providers: { github: boolean; google: boolean }; turnstileSiteKey: string | null };
+  const health = (await healthResp.json()) as {
+    ok: boolean;
+    hubEnabled: boolean;
+    hubMode: string;
+    storage: string;
+    providers: { github: boolean; google: boolean };
+    turnstileSiteKey: string | null;
+  };
   assert.equal(health.ok, true);
   assert.equal(health.hubEnabled, true);
+  assert.equal(health.hubMode, 'public');
   assert.equal(health.storage, 'd1');
   assert.equal(health.providers.github, false);
-  assert.equal(health.turnstileSiteKey, null);
+  assert.equal(health.turnstileSiteKey, TEST_TURNSTILE_SITE_KEY);
 
-  // Fail-closed kill switch when PUBLIC_HUB_ENABLED is unset or 'false'
-  for (const flag of [undefined, 'false']) {
-    const disabledEnv: WorkerEnv = { ...env, PUBLIC_HUB_ENABLED: flag };
+  // Fail-closed kill switch when HUB_MODE is 'off' or legacy PUBLIC_HUB_ENABLED is unset/'false'
+  for (const disabledEnv of [
+    { ...readyEnv, HUB_MODE: 'off' },
+    { ...readyEnv, HUB_MODE: undefined, PUBLIC_HUB_ENABLED: undefined },
+    { ...readyEnv, HUB_MODE: undefined, PUBLIC_HUB_ENABLED: 'false' },
+  ]) {
     const hGet = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), disabledEnv);
     assert.equal(hGet.status, 200);
-    const hJson = (await hGet.json()) as { ok: boolean; hubEnabled: boolean };
+    const hJson = (await hGet.json()) as { ok: boolean; hubEnabled: boolean; hubMode: string };
     assert.equal(hJson.ok, true);
     assert.equal(hJson.hubEnabled, false);
+    assert.equal(hJson.hubMode, 'off');
     const hHead = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health', { method: 'HEAD' }), disabledEnv);
     assert.equal(hHead.status, 200);
     const modResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules'), disabledEnv);
     assert.equal(modResp.status, 503);
   }
 
-  const badReport = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules/demo-mod/report', {
+  const badReport = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules/m-bcdfghjkmnpqrstv/report', {
     method: 'POST',
     headers: {
       Origin: 'https://rmt.world',
@@ -276,20 +449,18 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
       'Content-Type': 'application/json',
     },
     body: '{not valid json',
-  }), env);
+  }), readyEnv);
   assert.equal(badReport.status, 400);
 
-  const badDecision = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/mod/modules/12345678-aaaa/decision', {
+  const badAdminTakedown = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/admin/modules/m-bcdfghjkmnpqrstv/takedown', {
     method: 'POST',
     headers: {
-      Origin: 'https://rmt.world',
-      Cookie: '__Host-rmt_hub_session=' + 'a'.repeat(64),
-      'X-CSRF-Token': adminRow.csrf_token,
+      Authorization: `Bearer ${TEST_ADMIN_BEARER_FIXTURE}`,
       'Content-Type': 'application/json',
     },
     body: '[1,2,3]',
-  }), env);
-  assert.equal(badDecision.status, 400);
+  }), readyEnv);
+  assert.equal(badAdminTakedown.status, 400);
   console.log('  ✓ 13. /health exposes capability flags and malformed JSON returns HTTP 400 (never 500)');
 }
 
@@ -297,11 +468,14 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
 {
   const bomb = {
     baseNote: { frequency: '263', startTime: '0', duration: '1/2' },
-    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f * (10001/10000)^16000' }],
+    notes: [
+      { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f * (10001/10000)^16000' },
+      { id: 2, startTime: '1', duration: 'base.d', frequency: 'base.f * (3/2)' },
+    ],
   };
   const t0 = performance.now();
   const edgeRes = validateAndCanonicalizeScore(JSON.stringify(bomb));
-  const clientRes = await runModuleSafetyPreflight(bomb);
+  const clientRes = await runPublicHubPreflight(bomb);
   const elapsedMs = performance.now() - t0;
   assert.equal(edgeRes.ok, false, 'Edge must reject BigInt bomb');
   assert.equal(clientRes.ok, false, 'Client preflight must reject BigInt bomb');
@@ -315,14 +489,14 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
     baseNote: { frequency: '263', startTime: '0', duration: '1/2' },
     notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: expr }],
   });
-  assert.equal(validateAndCanonicalizeScore(wrap('.5 * 200')).ok, false, 'Leading dot .5 must be rejected');
-  assert.equal(validateAndCanonicalizeScore(wrap('5. * 20')).ok, false, 'Trailing dot 5. must be rejected');
-  assert.equal(validateAndCanonicalizeScore(wrap('base.f * (3/2) # fifth')).ok, true, '# line comment must be accepted');
-  assert.equal(validateAndCanonicalizeScore(wrap('~-3 + 223')).ok, true, '~-3 approximate literal must be accepted');
-  const cube = validateAndCanonicalizeScore(wrap('(-8)^(1/3) + 222'));
+  assert.equal(validateAndCanonicalizeScore(wrap('.5 * 200'), { mode: 'permissive' }).ok, false, 'Leading dot .5 must be rejected');
+  assert.equal(validateAndCanonicalizeScore(wrap('5. * 20'), { mode: 'permissive' }).ok, false, 'Trailing dot 5. must be rejected');
+  assert.equal(validateAndCanonicalizeScore(wrap('base.f * (3/2) # fifth'), { mode: 'permissive' }).ok, true, '# line comment must be accepted and stripped');
+  assert.equal(validateAndCanonicalizeScore(wrap('~-3 + 223'), { mode: 'permissive' }).ok, true, '~-3 approximate literal must be accepted');
+  const cube = validateAndCanonicalizeScore(wrap('(-8)^(1/3) + 222'), { mode: 'permissive' });
   assert.equal(cube.ok, true, '(-8)^(1/3) odd root must be accepted');
   if (cube.ok) assert.equal(cube.stats.minHz, 220);
-  const prec = validateAndCanonicalizeScore(wrap('-2^2 + 104'));
+  const prec = validateAndCanonicalizeScore(wrap('-2^2 + 104'), { mode: 'permissive' });
   assert.equal(prec.ok, true, '-2^2 + 104 must parse');
   if (prec.ok) assert.equal(prec.stats.minHz, 100, '-2^2 + 104 must equal 100 Hz (not 108)');
   console.log('  ✓ 15. Worker expression grammar matches client DSL (.5, 5., #, ~-3, odd roots, unary - vs ^)');
@@ -332,30 +506,36 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
 {
   const a = validateAndCanonicalizeScore(JSON.stringify({
     baseNote: { frequency: '263', startTime: '0', duration: '1' },
-    notes: [{ id: 1, startTime: 'base.t', duration: '1', frequency: 'base.f * (3/2)', color: 'hsla(120, 100%, 50%, 0.5)' }],
-    instrumentRule: 'start-time-v1',
-    anchors: { landOnNoteId: 1, resolvesToBase: true },
-    mix: { preset: 'hall', reverbWet: 0.4, masterCeilingDb: 99, bogus: '<script>' },
+    notes: [
+      { id: 1, startTime: 'base.t', duration: '1', frequency: 'base.f' },
+      { id: 2, startTime: '1', duration: '1', frequency: 'base.f * (3/2)', color: 'hsla(120, 100%, 50%, 0.5)' },
+    ],
+    instrumentRule: 'start-time',
+    anchors: { landOnNoteId: 2, resolvesToBase: true },
+    mix: { preset: 'classical-hall', irPreset: 'hall', reverbWet: 0.4, masterCeilingDb: 99, bogus: '<script>' },
   }));
   const b = validateAndCanonicalizeScore(JSON.stringify({
     baseNote: { frequency: '263', startTime: '0', duration: '1/1' },
-    notes: [{ id: 1, startTime: 'base.t', duration: '(2/2)', frequency: 'base.f * (6/4)', color: 'rgba(0, 255, 0, 0.5)' }],
-    instrumentRule: 'start-time-v1',
-    anchors: { landOnNoteId: 1, resolvesToBase: true },
-    mix: { preset: 'hall', reverbWet: 0.4, masterCeilingDb: -0.1 },
+    notes: [
+      { id: 1, startTime: 'base.t', duration: '1/1', frequency: 'base.f * (1/1)' },
+      { id: 2, startTime: '1/1', duration: '(2/2)', frequency: 'base.f * (6/4)', color: 'rgba(0, 255, 0, 0.5)' },
+    ],
+    instrumentRule: 'start-time',
+    anchors: { landOnNoteId: 2, resolvesToBase: true },
+    mix: { preset: 'classical-hall', irPreset: 'hall', reverbWet: 0.4, masterCeilingDb: -0.5 },
   }));
   assert.equal(a.ok && b.ok, true);
   if (a.ok && b.ok) {
     assert.equal(a.canonicalJson, b.canonicalJson, 'Equivalent ratios & hsla/rgba colors must canonicalize identically');
     const parsed = JSON.parse(a.canonicalJson) as { mix: { masterCeilingDb: number; bogus?: unknown }; anchors: { landOnNoteId: number } };
-    assert.equal(parsed.mix.masterCeilingDb, -0.1);
+    assert.equal(parsed.mix.masterCeilingDb, -0.5);
     assert.equal(parsed.mix.bogus, undefined);
-    assert.equal(parsed.anchors.landOnNoteId, 1);
+    assert.equal(parsed.anchors.landOnNoteId, 2);
   }
   console.log('  ✓ 16. canonical reduction (1/1 === 1), hsla normalization, and whitelisted clamped anchors/mix verified');
 }
 
-// 17. H3 atomic rate-limit SQL, M1 OAuth state cookie binding, M3 bad query params + 6000-deep JSON with CORS, half-configured Turnstile
+// 17. H3 atomic rate-limit SQL, M1 OAuth state cookie binding, M3 query clamping with zero OFFSET, 6000-deep JSON CORS, half-configured Turnstile
 {
   const executedSql: string[] = [];
   const boundArgs: unknown[][] = [];
@@ -366,8 +546,8 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
         bind: (...args: unknown[]) => { boundArgs.push(args); return stmt; },
         first: async <T,>() => {
           if (sql.includes('FROM sessions')) return { id: 'u1', handle: 'mod', display_name: 'Mod', role: 'user', suspended: 0, csrf_token: 'csrf-token-1234567890' } as unknown as T;
-          if (sql.includes('RETURNING count')) return { count: 1 } as unknown as T;
-          if (sql.includes('COUNT(*)')) return { total: 0 } as unknown as T;
+          if (sql.includes('RETURNING count')) return { count: 1, window_start: Math.floor(Date.now() / 1000) } as unknown as T;
+          if (sql.includes('COUNT(*)')) return { total: 0, active_cnt: 0, pub_cnt: 0, quar_cnt: 0 } as unknown as T;
           return null;
         },
         all: async <T,>() => ({ results: [] as T[] }),
@@ -378,11 +558,12 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   };
   const env: WorkerEnv = {
     DB: fakeDb,
-    PUBLIC_HUB_ENABLED: 'true',
+    HUB_MODE: 'public',
     ALLOWED_ORIGIN: 'https://rmt.world',
     PUBLIC_APP_URL: 'https://rmt.world',
-    MAX_UPLOADS_PER_HOUR: '10',
-    TRUST_APPROVAL_THRESHOLD: '3',
+    TURNSTILE_SITE_KEY: TEST_TURNSTILE_SITE_KEY,
+    TURNSTILE_SECRET: TEST_TURNSTILE_VERIFY_KEY,
+    SUBJECT_HMAC_SECRET: TEST_HMAC_FIXTURE,
     GITHUB_CLIENT_ID: 'cid',
     GITHUB_CLIENT_SECRET: 'csec',
   };
@@ -398,12 +579,12 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   // H3: single atomic INSERT ... ON CONFLICT DO UPDATE ... RETURNING count
   assert.ok(executedSql.some((s) => /INSERT INTO rate_limits[\s\S]*ON CONFLICT\(bucket_key\) DO UPDATE[\s\S]*RETURNING count/i.test(s)), 'Expected atomic rate-limit upsert');
 
-  // M3: non-integer / infinite limit & offset clamped to safe integers
-  const listResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules?limit=1.5&offset=Infinity', { headers: { Origin: 'https://rmt.world' } }), env);
+  // M3: non-integer limit clamped to safe integer and SQL uses keyset pagination without OFFSET
+  const listResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules?limit=1.5', { headers: { Origin: 'https://rmt.world' } }), env);
   assert.equal(listResp.status, 200);
   assert.equal(listResp.headers.get('Access-Control-Allow-Origin'), 'https://rmt.world');
-  const limitBind = boundArgs.find((a) => a.length === 2 && a[0] === 1 && a[1] === 0);
-  assert.ok(limitBind, 'Expected limit=1.5, offset=Infinity to clamp to (1, 0)');
+  assert.ok(!executedSql.some((s) => /\bOFFSET\b/i.test(s)), 'Catalog pagination must not use SQL OFFSET');
+  assert.ok(boundArgs.some((a) => a.includes(65)), 'Expected limit=1.5 to clamp to 1 -> scanLimit 65');
 
   // M3: 6000-deep JSON payload rejected cleanly with 400 + CORS headers (no stack overflow)
   const deepBody = '{"score":' + '['.repeat(6000) + ']'.repeat(6000) + '}';
@@ -420,27 +601,34 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   assert.equal(deepResp.status, 400);
   assert.equal(deepResp.headers.get('Access-Control-Allow-Origin'), 'https://rmt.world');
 
-  // OPTIONS advertises Access-Control-Max-Age
-  const optResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules', { method: 'OPTIONS', headers: { Origin: 'https://rmt.world' } }), env);
+  // OPTIONS advertises Access-Control-Max-Age and POST/DELETE even in HUB_MODE='off'
+  const optResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules', { method: 'OPTIONS', headers: { Origin: 'https://rmt.world' } }), { ...env, HUB_MODE: 'off' });
   assert.equal(optResp.status, 204);
   assert.equal(optResp.headers.get('Access-Control-Max-Age'), '86400');
+  assert.equal(optResp.headers.get('Access-Control-Expose-Headers'), 'Retry-After');
+  assert.ok((optResp.headers.get('Access-Control-Allow-Methods') || '').includes('POST'));
 
   // Half-configured Turnstile returns 503 on /health
-  const halfHealth = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), { ...env, TURNSTILE_SECRET: 'dummy-test-value', TURNSTILE_SITE_KEY: '' });
+  const halfHealth = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), { ...env, TURNSTILE_SITE_KEY: '' });
   assert.equal(halfHealth.status, 503);
   assert.equal(halfHealth.headers.get('Strict-Transport-Security'), 'max-age=31536000; includeSubDomains');
   console.log('  ✓ 17. H3 atomic rate-limit, M1 OAuth cookie binding, M3 clamping/deep-JSON CORS, Max-Age, HSTS, and Turnstile half-config verified');
 }
 
-// 18. Round-2 H2 irrational exact-budget bypasses rejected instantaneously in both Worker and client
+// 18. Round-2/3 H2 irrational exact-budget bypasses rejected instantaneously in both Worker and client
 {
-  const makeScore = (notes: Array<{ id: number; frequency: string }>) => ({
-    baseNote: { startTime: '0', duration: '1', frequency: '263' },
-    notes: notes.map((n) => ({ id: n.id, startTime: 'base.t', duration: 'base.d', frequency: n.frequency })),
+  const makeScore = (notes: Array<{ id: number; frequency: string; startTime?: string }>) => ({
+    baseNote: { startTime: '0', duration: '1/10', frequency: '263' },
+    notes: notes.map((n, idx) => ({
+      id: n.id,
+      startTime: n.startTime ?? String(idx * 0.12),
+      duration: 'base.d',
+      frequency: n.frequency,
+    })),
   });
   const hostile = [
-    makeScore([{ id: 1, frequency: 'base.f * (((10001/10000)^(1/2))^146)^146' }]),
-    makeScore([{ id: 1, frequency: 'base.f * ((((10001/10000)^(1/2))^146)^146)^2' }]),
+    makeScore([{ id: 1, frequency: 'base.f * (((10001/10000)^(1/2))^146)^146' }, { id: 2, frequency: 'base.f * (3/2)' }]),
+    makeScore([{ id: 1, frequency: 'base.f * ((((10001/10000)^(1/2))^146)^146)^2' }, { id: 2, frequency: 'base.f * (3/2)' }]),
     makeScore([
       { id: 1, frequency: '1 + 2^(1/2)/1000000' },
       { id: 2, frequency: '[1].f^8' },
@@ -448,34 +636,32 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
       { id: 4, frequency: '[3].f^8' },
       { id: 5, frequency: '[4].f^8' },
     ]),
-    makeScore([{ id: 1, frequency: 'base.f * 2^(1/999983) * 2^(1/999979) * 2^(1/999961) * 2^(1/999959)' }]),
-    makeScore([{ id: 1, frequency: '(((((((2)^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2)' }]),
-    // Round-3 H2 shapes A, A-big, D, B, B2, C, C2
-    makeScore([{ id: 1, frequency: 'base.f * ((10001/10000)^(1/2))^(1180591620717411324740 - 1180591620717411303424)' }]),
-    makeScore([{ id: 1, frequency: 'base.f * ((10001/10000)^(1/2))^(1180591620717411368960 - 1180591620717411303424)' }]),
+    makeScore([{ id: 1, frequency: 'base.f * 2^(1/999983) * 2^(1/999979) * 2^(1/999961) * 2^(1/999959)' }, { id: 2, frequency: 'base.f * (3/2)' }]),
+    makeScore([{ id: 1, frequency: '(((((((2)^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2)' }, { id: 2, frequency: 'base.f * (3/2)' }]),
+    makeScore([{ id: 1, frequency: 'base.f * ((10001/10000)^(1/2))^(1180591620717411324740 - 1180591620717411303424)' }, { id: 2, frequency: 'base.f * (3/2)' }]),
+    makeScore([{ id: 1, frequency: 'base.f * ((10001/10000)^(1/2))^(1180591620717411368960 - 1180591620717411303424)' }, { id: 2, frequency: 'base.f * (3/2)' }]),
     makeScore([
       { id: 1, frequency: '(10001/10000)^((2^(1/2))^2 * 1000/2)' },
       { id: 2, frequency: '[1].f^((2^(1/2))^2 * 8/2)' },
       { id: 3, frequency: '[2].f^((2^(1/2))^2 * 8/2)' },
     ]),
-    makeScore([{ id: 1, frequency: 'base.f * (7^356/5^430)^(1023/1024)' }]),
+    makeScore([{ id: 1, frequency: 'base.f * (7^356/5^430)^(1023/1024)' }, { id: 2, frequency: 'base.f * (3/2)' }]),
     makeScore(Array.from({ length: 20 }, (_, i) => ({
       id: i + 1,
       frequency: 'base.f * ' + Array.from({ length: 5 }, () => '127^(65535/65536)').join(' * '),
     }))),
-    makeScore([{ id: 1, frequency: 'base.f * 127^(4095/4096)' }]),
-    makeScore([{
-      id: 1,
-      frequency: 'base.f / (' + Array.from({ length: 12 }, (_, i) => `2^(${2 * i + 1}/12)`).join(' + ') + ' - 1)',
-    }]),
-    makeScore([{ id: 1, frequency: '100000000000 * (2^(1/16383) - 2^(1/16384))' }]),
-    // C-3: repeated near-cancelling 14-term 2^(k/31) radical sum & large absN > 1200
+    makeScore([{ id: 1, frequency: 'base.f * 127^(4095/4096)' }, { id: 2, frequency: 'base.f * (3/2)' }]),
+    makeScore([
+      { id: 1, frequency: 'base.f / (' + Array.from({ length: 12 }, (_, i) => `2^(${2 * i + 1}/12)`).join(' + ') + ' - 1)' },
+      { id: 2, frequency: 'base.f * (3/2)' },
+    ]),
+    makeScore([{ id: 1, frequency: '100000000000 * (2^(1/16383) - 2^(1/16384))' }, { id: 2, frequency: 'base.f * (3/2)' }]),
     makeScore(Array.from({ length: 50 }, (_, i) => ({
       id: i + 1,
       frequency: '263 + (' + Array.from({ length: 14 }, (__, k) => `2^(${k + 1}/31)`).join(' + ')
         + ') - (' + Array.from({ length: 14 }, (__, k) => `2^(${k + 1}/31)`).join(' + ') + ')',
     }))),
-    makeScore([{ id: 1, frequency: 'base.f * (2^(2045/2) / 2^(2045/2))' }]),
+    makeScore([{ id: 1, frequency: 'base.f * (2^(2045/2) / 2^(2045/2))' }, { id: 2, frequency: 'base.f * (3/2)' }]),
   ];
   const t0 = performance.now();
   for (const [idx, s] of hostile.entries()) {
@@ -486,23 +672,30 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   }
   assert.ok(performance.now() - t0 < 500, 'Hostile H2 checks should reject in well under 500 ms');
 
-  // Positive: 500-note chained 12-TET melody (oscillating to stay inside the 100 kHz ceiling), 20 nested parens, and 70-term sum pass both validators
+  // Positive: 500-note chained 12-TET melody (spaced at 0.1s -> 10 onsets/s, <= 512 notes), 20 nested parens, and 70-term sum pass both validators
   const melody = makeScore(
     Array.from({ length: 500 }, (_, i) => ({
       id: i + 1,
+      startTime: (i * 0.1).toFixed(2),
       frequency: i === 0 ? 'base.f * 2^(1/12)' : `[${i}].f * 2^(${i % 2 === 1 ? '-1' : '1'}/12)`,
     })),
   );
-  assert.equal(validateAndCanonicalizeScore(JSON.stringify(melody)).ok, true, '500-note 12-TET melody should pass Worker');
+  assert.equal(validateAndCanonicalizeScore(JSON.stringify(melody)).ok, true, '500-note 12-TET melody should pass Worker (public)');
   assert.equal(checkScoreExactBudget(melody).ok, true, '500-note 12-TET melody should pass client');
 
   const parensExpr = '('.repeat(20) + '5/4' + ')'.repeat(20);
-  const parensScore = makeScore([{ id: 1, frequency: `base.f * ${parensExpr}` }]);
+  const parensScore = makeScore([
+    { id: 1, startTime: '0', frequency: 'base.f' },
+    { id: 2, startTime: '0.3', frequency: `base.f * ${parensExpr}` },
+  ]);
   assert.equal(validateAndCanonicalizeScore(JSON.stringify(parensScore)).ok, true, '20 nested parens should pass Worker');
   assert.equal(checkScoreExactBudget(parensScore).ok, true, '20 nested parens should pass client');
 
   const sum70 = Array.from({ length: 70 }, () => '1').join(' + ');
-  const sumScore = makeScore([{ id: 1, frequency: sum70 }]);
+  const sumScore = makeScore([
+    { id: 1, startTime: '0', frequency: sum70 },
+    { id: 2, startTime: '0.3', frequency: 'base.f' },
+  ]);
   assert.equal(validateAndCanonicalizeScore(JSON.stringify(sumScore)).ok, true, '70-term sum should pass Worker');
   assert.equal(checkScoreExactBudget(sumScore).ok, true, '70-term sum should pass client');
 
@@ -510,9 +703,12 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   const variants = ['base.f * 5/4', 'base.f * 10/8', 'base.f * (5/4)', 'base.f * (10/8)', 'base.f * 1.25', 'base.f * (1 * (5/4))', 'base.f * ((5/4) / 1)', 'base.f * --(5/4)'];
   const canons = new Set<string>();
   for (const expr of variants) {
-    const r = validateAndCanonicalizeScore(JSON.stringify(makeScore([{ id: 1, frequency: expr }])));
+    const r = validateAndCanonicalizeScore(JSON.stringify(makeScore([
+      { id: 1, startTime: '0', frequency: 'base.f' },
+      { id: 2, startTime: '0.3', frequency: expr },
+    ])));
     assert.equal(r.ok, true, `Variant failed: ${expr}`);
-    canons.add(r.canonicalJson);
+    if (r.ok) canons.add(r.canonicalJson);
   }
   assert.equal(canons.size, 1, `Expected all trivial variants to share one canonical form, got ${[...canons].join(' | ')}`);
 
@@ -561,31 +757,1528 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   console.log('  ✓ 18. H2 irrational bypasses blocked, 12-TET/paren/sum parity verified, trivial M4 folds hashed equally, Module serializes mix/anchors/v3Meta');
 }
 
-// 19. C-2 forbidden instrument names rejected/stripped & H-3 client canonicalization strips # comments
+// 19. C-2 forbidden instrument names rejected/stripped & H-3 client canonicalization strips # comments in both local and public modes
 {
   for (const badInst of ['__proto__', 'constructor', 'prototype']) {
     const score = {
       baseNote: { startTime: '0', duration: '1', frequency: '263', instrument: badInst },
-      notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f', instrument: badInst }],
+      notes: [
+        { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f', instrument: badInst },
+        { id: 2, startTime: '1', duration: 'base.d', frequency: 'base.f * (3/2)' },
+      ],
     };
     const srv = validateAndCanonicalizeScore(JSON.stringify(score));
-    if (srv.ok) {
-      assert.ok(!srv.canonicalJson.includes(`"${badInst}"`), `Worker must strip forbidden instrument ${badInst}`);
-    }
-    const cli = await runModuleSafetyPreflight(score);
-    if (cli.ok) {
-      assert.ok(!(cli.canonicalJson ?? '').includes(`"${badInst}"`), `Client preflight must strip forbidden instrument ${badInst}`);
-    }
+    assert.equal(srv.ok, false, `Worker must reject forbidden instrument ${badInst}`);
+    const cli = await runPublicHubPreflight(score);
+    assert.equal(cli.ok, false, `Client public preflight must reject forbidden instrument ${badInst}`);
   }
-  const withComment = await runModuleSafetyPreflight({
+  const commentScore = {
     baseNote: { startTime: '0', duration: '1', frequency: '263' },
-    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f * (3/2) # secret comment' }],
-  });
-  assert.equal(withComment.ok, true);
-  if (withComment.ok) {
-    assert.ok(!(withComment.canonicalJson ?? '').includes('secret comment'), 'Client canonicalization must strip # comments');
-  }
-  console.log('  ✓ 19. C-2 forbidden instruments blocked/stripped and H-3 client canonicalization strips # comments');
+    notes: [
+      { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f # first comment' },
+      { id: 2, startTime: '1', duration: 'base.d', frequency: 'base.f * (3/2) # secret comment' },
+    ],
+  };
+  const localCheck = await runModuleSafetyPreflight(commentScore);
+  assert.equal(localCheck.ok, true);
+  assert.ok(!(localCheck.canonicalJson ?? '').includes('secret comment'), 'Local canonicalization must strip # comments');
+
+  const pubCheckNoCanonFlag = await runModuleSafetyPreflight(commentScore, { mode: 'public', canonicalizeExpressions: false });
+  assert.equal(pubCheckNoCanonFlag.ok, true);
+  assert.ok(!(pubCheckNoCanonFlag.canonicalJson ?? '').includes('secret comment'), 'Public preflight must ALWAYS strip # comments even when canonicalizeExpressions=false');
+  console.log('  ✓ 19. C-2 forbidden instruments rejected and H-3 client canonicalization always strips # comments');
 }
 
-console.log('\nAll community hub security tests passed.');
+// 20. node:sqlite Migration Replay (`0001_init.sql` -> `0005_unsupervised_hub.sql`) on fresh AND populated legacy DB
+{
+  // 20a. Fresh DB replay
+  const freshDb = new DatabaseSync(':memory:');
+  applyMigrations(freshDb, 5);
+  assert.deepEqual(freshDb.prepare('PRAGMA foreign_key_check').all(), []);
+  const tables = new Set(
+    freshDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => String(r.name)),
+  );
+  for (const expectedTable of [
+    'users',
+    'sessions',
+    'oauth_states',
+    'modules',
+    'module_versions',
+    'module_blobs',
+    'module_tags',
+    'stars',
+    'reports',
+    'blocked_hashes',
+    'rate_limits',
+    'audit_log',
+    'account_tombstones',
+    'publish_consents',
+  ]) {
+    assert.ok(tables.has(expectedTable), `Missing expected table ${expectedTable} after 0005`);
+  }
+  freshDb.close();
+
+  // 20b. Pre-populated legacy DB at 0004 -> upgrade to 0005
+  const legacyDb = new DatabaseSync(':memory:');
+  applyMigrations(legacyDb, 4);
+  legacyDb.exec(`
+    INSERT INTO users (id, provider, provider_user_id, handle, display_name, role)
+    VALUES
+      ('u-author', 'github', 'gh-101', 'legacy-author', 'Legacy Author', 'user'),
+      ('u-rep1',   'github', 'gh-102', 'legacy-rep1',   'Rep One',       'user'),
+      ('u-rep2',   'google', 'gg-103', 'legacy-rep2',   'Rep Two',       'user'),
+      ('u-mod',    'github', 'gh-104', 'legacy-mod',    'Legacy Mod',    'moderator');
+
+    INSERT INTO modules (id, slug, author_id, kind, title, description, license, status, latest_version, latest_sha256, note_count, tuning, stats_json, stars_count, pins_count, attested_original)
+    VALUES
+      ('m-pub',  'legacy-pub-piece',     'u-author', 'piece',  'Legacy Free Title',   '<script>legacy-public-desc</script> https://seo-spam.example', 'CC0-1.0',   'published',      1, 'sha-pub-1',  4, '5-limit', '{"noteCount":4,"soundingCount":4,"maxPolyphony":1,"durationSec":2}', 1, 0, 1),
+      ('m-pend', 'legacy-pending-piece', 'u-author', 'module', 'Pending Free Title',  'Unreviewed free-form text https://pending-spam.example',       'CC-BY-4.0', 'pending_review', 1, 'sha-pend-1', 4, '5-limit', '{"noteCount":4,"soundingCount":4,"maxPolyphony":1,"durationSec":2}', 0, 0, 1);
+
+    INSERT INTO module_blobs (sha256, canonical_json, byte_len)
+    VALUES ('sha-pub-1', '{"baseNote":{"startTime":"0","duration":"1","frequency":"263"},"notes":[{"id":1,"startTime":"0","duration":"0.5","frequency":"263"},{"id":2,"startTime":"0.5","duration":"0.5","frequency":"394.5"}]}', 196);
+
+    INSERT INTO module_versions (id, module_id, version_num, sha256, r2_key, byte_len, note_count, stats_json)
+    VALUES ('mv-1', 'm-pub', 1, 'sha-pub-1', 'modules/sha256/sha-pub-1.json', 196, 2, '{}');
+
+    INSERT INTO module_tags (module_id, tag)
+    VALUES ('m-pub', '5-limit'), ('m-pub', 'unallowlisted-legacy-seo-tag');
+
+    INSERT INTO stars (user_id, module_id) VALUES ('u-rep1', 'm-pub');
+
+    INSERT INTO reports (id, module_id, reporter_id, reason, details, status, created_at)
+    VALUES
+      ('rep-closed-dup', 'm-pub',  'u-rep1', 'spam',             'old dismissed free-form report details', 'dismissed', '2026-01-01 00:00:00'),
+      ('rep-open-dmca',  'm-pub',  'u-rep1', 'copyright_dmca',   '<img onerror=alert(1)> dmca free text',   'open',      '2026-01-02 00:00:00'),
+      ('rep-abuse',      'm-pub',  'u-rep2', 'abusive_metadata', 'hostile metadata details',                'open',      '2026-01-03 00:00:00'),
+      ('rep-dos',        'm-pend', 'u-rep1', 'performance_dos',  'cpu spike free-form text',                'open',      '2026-01-04 00:00:00'),
+      ('rep-spam',       'm-pend', 'u-rep2', 'spam',             'spam link details',                       'resolved',  '2026-01-05 00:00:00');
+
+    INSERT INTO blocked_hashes (sha256, reason, blocked_by)
+    VALUES ('sha-banned-legacy', 'legacy_ban', 'u-mod');
+
+    INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json)
+    VALUES ('aud-1', 'u-mod', 'ban_hash', 'module', 'm-pend', '{"legacy":true}');
+  `);
+
+  const sql0005 = readFileSync(join(root, 'worker/migrations/0005_unsupervised_hub.sql'), 'utf8');
+  legacyDb.exec(sql0005);
+
+  assert.deepEqual(legacyDb.prepare('PRAGMA foreign_key_check').all(), [], 'PRAGMA foreign_key_check must be empty after legacy migration');
+
+  const migratedMods = legacyDb.prepare('SELECT id, description, private_title, private_notes, status, staff_verified FROM modules ORDER BY id').all();
+  assert.equal(migratedMods.length, 2);
+  for (const m of migratedMods) {
+    assert.equal(m.description, '', 'Public modules.description must be scrubbed on legacy rows');
+    assert.equal(m.staff_verified, 0);
+  }
+  const pubMod = migratedMods.find((m) => m.id === 'm-pub')!;
+  assert.ok(String(pubMod.private_notes).includes('legacy-public-desc'), 'Legacy description preserved only in private_notes');
+
+  const migratedReps = legacyDb.prepare('SELECT id, reason, details, status FROM reports ORDER BY id').all();
+  // `rep-closed-dup` and `rep-open-dmca` shared (m-pub, u-rep1); open report wins dedup!
+  assert.equal(migratedReps.length, 4);
+  for (const r of migratedReps) {
+    assert.equal(r.details, '', 'Free-form report details must be scrubbed to empty string');
+  }
+  const byId = new Map(migratedReps.map((r) => [String(r.id), String(r.reason)]));
+  assert.equal(byId.get('rep-open-dmca'), 'copyright');
+  assert.equal(byId.get('rep-abuse'), 'abusive-pattern');
+  assert.equal(byId.get('rep-dos'), 'audio-hazard');
+  assert.equal(byId.get('rep-spam'), 'spam-duplicate');
+
+  const bh = legacyDb.prepare('SELECT sha256, hash_kind FROM blocked_hashes').get()!;
+  assert.equal(bh.hash_kind, 'sha256');
+
+  // Verify Worker catalog hides `pending_review` row, strips unallowlisted legacy tag, and exposes zero free-form descriptions
+  const legEnv: WorkerEnv = {
+    DB: createSqliteD1Adapter(legacyDb),
+    HUB_MODE: 'read_only',
+    ALLOWED_ORIGIN: 'https://rmt.world',
+    PUBLIC_APP_URL: 'https://rmt.world',
+  };
+  const catResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules'), legEnv);
+  assert.equal(catResp.status, 200);
+  const catText = await catResp.text();
+  assert.ok(!catText.includes('Legacy Free Title'));
+  assert.ok(!catText.includes('legacy-public-desc'));
+  assert.ok(!catText.includes('seo-spam.example'));
+  assert.ok(!catText.includes('legacy-pending-piece'));
+  assert.ok(!catText.includes('unallowlisted-legacy-seo-tag'));
+  const pendGet = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules/legacy-pending-piece/latest'), legEnv);
+  assert.equal(pendGet.status, 404);
+  legacyDb.close();
+  console.log('  ✓ 20. node:sqlite 0001..0005 migration replay verified on fresh + legacy populated DB (FK clean, free-form text scrubbed)');
+}
+
+// Helper harness for full-stack Worker + node:sqlite adversarial integration tests (Tests 21..27)
+interface HarnessSession {
+  cookie: string;
+  csrfToken: string;
+  userId: string;
+  pseudonym: string;
+}
+
+function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
+  const sqlite = new DatabaseSync(':memory:');
+  applyMigrations(sqlite, 5);
+  const sqlLog: string[] = [];
+  const d1 = createSqliteD1Adapter(sqlite, sqlLog);
+
+  const env: WorkerEnv = {
+    DB: d1,
+    HUB_MODE: 'public',
+    BLOB_STORAGE_MODE: 'd1',
+    ALLOWED_ORIGIN: 'https://rmt.world',
+    PUBLIC_APP_URL: 'https://rmt.world',
+    TURNSTILE_SITE_KEY: TEST_TURNSTILE_SITE_KEY,
+    TURNSTILE_SECRET: TEST_TURNSTILE_VERIFY_KEY,
+    TURNSTILE_HOSTNAMES: 'rmt.world',
+    SUBJECT_HMAC_SECRET: TEST_HMAC_FIXTURE,
+    IP_HASH_SECRET: TEST_IP_SALT_FIXTURE,
+    ADMIN_API_TOKEN: TEST_ADMIN_BEARER_FIXTURE,
+    GITHUB_CLIENT_ID: 'gh-client-id',
+    GITHUB_CLIENT_SECRET: 'gh-client-secret-fixture',
+    GOOGLE_CLIENT_ID: 'gg-client-id',
+    GOOGLE_CLIENT_SECRET: 'gg-client-secret-fixture',
+    ...envOverrides,
+  };
+
+  let oauthProfile = {
+    githubId: 9001001,
+    githubType: 'User',
+    githubCreatedAt: '2020-01-01T00:00:00Z',
+    githubLogin: 'evil-login-pii',
+    githubName: '<script>Evil RealName PII</script>',
+    githubEmail: 'secret.pii@evil.example',
+    githubEmailVerified: true,
+    githubAvatar: 'https://evil.example/avatar.png',
+    googleSub: 'google-sub-555001',
+    googleEmail: 'google.pii@evil.example',
+    googleEmailVerified: true,
+  };
+
+  const mockExternalFetch: typeof fetch = async (input) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (u === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
+      return new Response(
+        JSON.stringify({ success: true, action: 'publish_module', hostname: 'rmt.world' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (u === 'https://github.com/login/oauth/access_token') {
+      return new Response(JSON.stringify({ access_token: 'gh-tok-fixture' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u === 'https://api.github.com/user') {
+      return new Response(
+        JSON.stringify({
+          id: oauthProfile.githubId,
+          type: oauthProfile.githubType,
+          created_at: oauthProfile.githubCreatedAt,
+          login: oauthProfile.githubLogin,
+          name: oauthProfile.githubName,
+          email: oauthProfile.githubEmail,
+          avatar_url: oauthProfile.githubAvatar,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (u === 'https://api.github.com/user/emails') {
+      return new Response(
+        JSON.stringify([{ email: oauthProfile.githubEmail, primary: true, verified: oauthProfile.githubEmailVerified }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (u === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({ access_token: 'gg-tok-fixture' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u === 'https://www.googleapis.com/oauth2/v3/userinfo') {
+      return new Response(
+        JSON.stringify({
+          sub: oauthProfile.googleSub,
+          email: oauthProfile.googleEmail,
+          email_verified: oauthProfile.googleEmailVerified,
+          name: 'Google Real Name PII',
+          picture: 'https://evil.example/google.png',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    throw new Error(`Unexpected external fetch in test: ${u}`);
+  };
+
+  const call = (req: Request, customEnv: WorkerEnv = env) =>
+    workerApp.fetch(req, customEnv, undefined, mockExternalFetch);
+
+  const extractCookiePair = (resp: Response, cookiePrefix: string): string => {
+    const getSetCookie = (resp.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+    const list = typeof getSetCookie === 'function'
+      ? getSetCookie.call(resp.headers)
+      : (resp.headers.get('Set-Cookie') ?? '').split(/,(?=\s*[A-Za-z0-9_-]+=)/);
+    for (const entry of list) {
+      const first = entry.trim().split(';')[0] ?? '';
+      if (first.startsWith(`${cookiePrefix}=`)) return first;
+    }
+    return '';
+  };
+
+  const signInOAuth = async (
+    provider: 'github' | 'google',
+    ip = '198.51.100.10',
+  ): Promise<{ status: number; session?: HarnessSession; body?: Record<string, unknown>; callbackResp: Response; startResp: Response }> => {
+    const startResp = await call(
+      new Request(`https://hub.rmt.world/api/v1/auth/${provider}?redirect_to=${encodeURIComponent('https://rmt.world')}`, {
+        headers: { 'CF-Connecting-IP': ip },
+      }),
+    );
+    assert.equal(startResp.status, 302);
+    const stateCookie = extractCookiePair(startResp, '__Host-rmt_hub_oauth_state');
+    const loc = new URL(startResp.headers.get('Location')!);
+    const state = loc.searchParams.get('state')!;
+    const callbackResp = await call(
+      new Request(`https://hub.rmt.world/api/v1/auth/callback/${provider}?code=ok-code&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: stateCookie, 'CF-Connecting-IP': ip },
+      }),
+    );
+    if (callbackResp.status !== 302) {
+      const body = (await callbackResp.json()) as Record<string, unknown>;
+      return { status: callbackResp.status, body, callbackResp, startResp };
+    }
+    const sessionCookie = extractCookiePair(callbackResp, '__Host-rmt_hub_session');
+    assert.ok(sessionCookie.startsWith('__Host-rmt_hub_session='), 'Expected __Host-rmt_hub_session cookie');
+    const meResp = await call(
+      new Request('https://hub.rmt.world/api/v1/auth/me', {
+        headers: { Origin: 'https://rmt.world', Cookie: sessionCookie, 'CF-Connecting-IP': ip },
+      }),
+    );
+    assert.equal(meResp.status, 200);
+    const meJson = (await meResp.json()) as { user: { id: string; handle: string; csrfToken: string } };
+    assert.ok(meJson.user);
+    return {
+      status: 302,
+      startResp,
+      callbackResp,
+      session: {
+        cookie: sessionCookie,
+        csrfToken: meJson.user.csrfToken,
+        userId: meJson.user.id,
+        pseudonym: meJson.user.handle,
+      },
+    };
+  };
+
+  return {
+    sqlite,
+    sqlLog,
+    env,
+    call,
+    signInOAuth,
+    setOAuthProfile: (patch: Partial<typeof oauthProfile>) => {
+      oauthProfile = { ...oauthProfile, ...patch };
+    },
+  };
+}
+
+// 21. Zero-Free-Form-Text, Anti-SEO (`X-Robots-Tag`), Vowel-Free Slug & Zero-PII Guarantees
+{
+  const h = createWorkerSqliteHarness();
+  const authA = await h.signInOAuth('github', '198.51.100.11');
+  assert.equal(authA.status, 302);
+  const userA = authA.session!;
+  assert.match(userA.pseudonym, /^[a-z]+-[a-z]+-\d{4}$/);
+
+  h.setOAuthProfile({ githubId: 9001002, githubLogin: 'second-user-pii', githubEmail: 'second@evil.example' });
+  const authB = await h.signInOAuth('github', '198.51.100.12');
+  const userB = authB.session!;
+
+  // Unknown / custom SF2 instrument must be rejected outright
+  const badInstResp = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: userA.cookie,
+      'X-CSRF-Token': userA.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.11',
+    },
+    body: JSON.stringify({
+      kind: 'chord',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: {
+        baseNote: { frequency: '263', startTime: '0', duration: '1', instrument: 'sf2-custom-pack' },
+        notes: [
+          { id: 1, startTime: '0', duration: '0.5', frequency: 'base.f' },
+          { id: 2, startTime: '0.5', duration: '0.5', frequency: 'base.f * (5/4)' },
+        ],
+      },
+    }),
+  }));
+  assert.equal(badInstResp.status, 400);
+
+  // Attempt every smuggling channel simultaneously on a valid score
+  const smuggleScore = {
+    baseNote: {
+      frequency: '264 # https://comment-smuggle.example <script>commentXss</script>',
+      startTime: '0',
+      duration: '1/2',
+      instrument: 'piano',
+      lyrics: 'https://seo-lyrics.example',
+    },
+    notes: [
+      {
+        id: 1,
+        startTime: '0 # hidden-note-comment',
+        duration: '1/2',
+        frequency: 'base.f',
+        voice: '<svg onload=voiceXss()>SopranoLead https://voice.example',
+        customMeta: '<script>noteMetaXss()</script>',
+      },
+      {
+        id: 2,
+        startTime: '1/2',
+        duration: '1/2',
+        frequency: 'base.f * (5/4)',
+        voice: '<img src=x onerror=voice2Xss()>AltoPart',
+      },
+      {
+        id: 3,
+        startTime: '1',
+        duration: '1/2',
+        frequency: 'base.f * (3/2)',
+        voice: '<svg onload=voiceXss()>SopranoLead https://voice.example',
+      },
+    ],
+    meta: { title: 'Injected Meta Title', url: 'https://meta-seo.example' },
+    mix: {
+      preset: '<script>badMixPreset</script>',
+      irPreset: 'evil-custom-ir',
+      reverbWet: 0.3,
+      bogusField: 'https://mix-spam.example',
+      channels: {
+        piano: {
+          gain: 0.9,
+          synthPreset: '<script>badSynthPreset</script>',
+          injectedChanText: 'evil-chan-text',
+        },
+        'custom-sf2-evil': {
+          gain: 1.0,
+          synthPreset: 'leak',
+        },
+      },
+    },
+  };
+
+  const pubResp = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: userA.cookie,
+      'X-CSRF-Token': userA.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.11',
+    },
+    body: JSON.stringify({
+      slug: 'vanity-seo-buy-cheap-watches',
+      kind: 'chord',
+      tags: ['5-limit', 'triad'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      title: '<script>publicTitleXss()</script> https://phish-title.example',
+      description: '<img src=x onerror=publicDescXss()>\u202Ehttps://phish-desc.example',
+      privateTitle: 'Private\u202ESketch<script>privTitleTag</script>',
+      privateNotes: 'Private\u202ENotes https://author-only-private.example',
+      turnstileToken: 'tok-ok',
+      score: smuggleScore,
+    }),
+  }));
+  assert.equal(pubResp.status, 201);
+  const pubJson = (await pubResp.json()) as { module: { slug: string; title: string; description: string } };
+  const slug = pubJson.module.slug;
+  assert.match(slug, /^m-[0-9bcdfghjkmnpqrstvwxz]{16}$/, `Slug must be opaque vowel-free 16-char: got ${slug}`);
+
+  // Smuggle free-form report.details
+  const repResp = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${slug}/report`, {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: userB.cookie,
+      'X-CSRF-Token': userB.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.12',
+    },
+    body: JSON.stringify({
+      reason: 'other',
+      details: '<script>reportDetailsXss()</script> https://report-seo.example',
+    }),
+  }));
+  assert.equal(repResp.status, 201);
+
+  const listResp = await h.call(new Request('https://hub.rmt.world/api/v1/modules', { headers: { Origin: 'https://rmt.world' } }));
+  const latestResp = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${slug}/latest`, { headers: { Origin: 'https://rmt.world' } }));
+  const v1Resp = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${slug}/v/1`, { headers: { Origin: 'https://rmt.world' } }));
+  assert.equal(listResp.status, 200);
+  assert.equal(latestResp.status, 200);
+  assert.equal(v1Resp.status, 200);
+
+  const listText = await listResp.text();
+  const latestText = await latestResp.text();
+  const v1Text = await v1Resp.text();
+  const blobRow = h.sqlite.prepare('SELECT canonical_json FROM module_blobs LIMIT 1').get()!;
+  const storedBlob = String(blobRow.canonical_json);
+
+  const forbiddenNeedles = [
+    'vanity-seo',
+    'publicTitleXss',
+    'phish-title.example',
+    'publicDescXss',
+    'phish-desc.example',
+    'privTitleTag',
+    'PrivateSketch',
+    'author-only-private.example',
+    'comment-smuggle.example',
+    'commentXss',
+    'hidden-note-comment',
+    'seo-lyrics.example',
+    'voiceXss',
+    'voice2Xss',
+    'SopranoLead',
+    'AltoPart',
+    'voice.example',
+    'noteMetaXss',
+    'Injected Meta Title',
+    'meta-seo.example',
+    'badMixPreset',
+    'evil-custom-ir',
+    'mix-spam.example',
+    'badSynthPreset',
+    'injectedChanText',
+    'custom-sf2-evil',
+    'evil-login-pii',
+    'Evil RealName PII',
+    'secret.pii@evil.example',
+    'avatar.png',
+    '9001001',
+    'reportDetailsXss',
+    'report-seo.example',
+    '\u202E',
+  ];
+  for (const needle of forbiddenNeedles) {
+    assert.ok(!listText.includes(needle), `GET /modules leaked "${needle}"`);
+    assert.ok(!latestText.includes(needle), `GET /modules/:slug/latest leaked "${needle}"`);
+    assert.ok(!v1Text.includes(needle), `GET /modules/:slug/v/1 leaked "${needle}"`);
+    assert.ok(!storedBlob.includes(needle), `Stored canonical score blob leaked "${needle}"`);
+  }
+
+  // Verify neutral voice slot mapping ('v1', 'v2', 'v1') and stripped synthPreset in stored canonical JSON
+  const parsedBlob = JSON.parse(storedBlob) as {
+    notes: Array<{ voice?: string }>;
+    mix?: { preset?: string; irPreset?: string; channels?: Record<string, Record<string, unknown>> };
+  };
+  assert.deepEqual(parsedBlob.notes.map((n) => n.voice), ['v1', 'v2', 'v1']);
+  assert.equal(parsedBlob.mix?.preset, undefined);
+  assert.equal(parsedBlob.mix?.irPreset, undefined);
+  assert.equal(parsedBlob.mix?.channels?.['custom-sf2-evil'], undefined);
+  assert.equal(parsedBlob.mix?.channels?.piano?.synthPreset, undefined);
+
+  // Verify zero OAuth PII anywhere in SQLite tables
+  const allUsersDump = JSON.stringify(h.sqlite.prepare('SELECT * FROM users').all());
+  const allTombsDump = JSON.stringify(h.sqlite.prepare('SELECT * FROM account_tombstones').all());
+  const allReportsDump = JSON.stringify(h.sqlite.prepare('SELECT * FROM reports').all());
+  for (const pii of ['evil-login-pii', 'Evil RealName PII', 'secret.pii@evil.example', 'avatar.png', '9001001', 'reportDetailsXss']) {
+    assert.ok(!allUsersDump.includes(pii), `users table leaked PII "${pii}"`);
+    assert.ok(!allTombsDump.includes(pii), `account_tombstones leaked PII "${pii}"`);
+    assert.ok(!allReportsDump.includes(pii), `reports table leaked "${pii}"`);
+  }
+
+  // privateTitle & privateNotes appear ONLY in authenticated author GET /api/v1/my/modules (with bidi stripped)
+  const unauthMine = await h.call(new Request('https://hub.rmt.world/api/v1/my/modules'));
+  assert.equal(unauthMine.status, 401);
+  const otherMine = await h.call(new Request('https://hub.rmt.world/api/v1/my/modules', { headers: { Cookie: userB.cookie } }));
+  assert.equal(otherMine.status, 200);
+  assert.equal(((await otherMine.json()) as { items: unknown[] }).items.length, 0);
+
+  const authorMine = await h.call(new Request('https://hub.rmt.world/api/v1/my/modules', { headers: { Cookie: userA.cookie } }));
+  assert.equal(authorMine.status, 200);
+  const authorMineJson = (await authorMine.json()) as { items: Array<{ privateTitle: string; privateNotes: string }> };
+  assert.equal(authorMineJson.items.length, 1);
+  assert.ok(!authorMineJson.items[0].privateTitle.includes('\u202E'));
+  assert.ok(authorMineJson.items[0].privateTitle.includes('PrivateSketch'));
+  assert.ok(authorMineJson.items[0].privateNotes.includes('author-only-private.example'));
+
+  // X-Robots-Tag: noindex, nofollow, noarchive on EVERY response type
+  const optCheck = await h.call(new Request('https://hub.rmt.world/api/v1/modules', { method: 'OPTIONS', headers: { Origin: 'https://rmt.world' } }));
+  const healthCheck = await h.call(new Request('https://hub.rmt.world/api/v1/health'));
+  const notFoundCheck = await h.call(new Request('https://hub.rmt.world/api/v1/modules/m-0000000000000000/latest'));
+  for (const [label, resp] of [
+    ['OPTIONS', optCheck],
+    ['/health', healthCheck],
+    ['GET /modules', listResp],
+    ['GET /latest', latestResp],
+    ['404 error', notFoundCheck],
+    ['401 error', unauthMine],
+    ['OAuth 302 start', authA.startResp],
+    ['OAuth 302 callback', authA.callbackResp],
+  ] as const) {
+    assert.equal(resp.headers.get('X-Robots-Tag'), 'noindex, nofollow, noarchive', `Missing X-Robots-Tag on ${label}`);
+  }
+  h.sqlite.close();
+  console.log('  ✓ 21. zero-free-form-text, vowel-free opaque slugs, zero-PII DB, author-only private fields & X-Robots-Tag verified');
+}
+
+// 22. Acoustic, Density, Anti-Raster & Lockstep Parity (`worker/src/validator.ts` <-> `src/library/remote-client.ts`)
+{
+  const invalidCases: Array<[string, Record<string, unknown>]> = [
+    ['< 27.5 Hz infrasound', {
+      baseNote: { frequency: '220', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.4', frequency: '20' },
+        { id: 2, startTime: '0.5', duration: '0.4', frequency: '220' },
+      ],
+    }],
+    ['> 8000 Hz ear-bleed', {
+      baseNote: { frequency: '440', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.4', frequency: '440' },
+        { id: 2, startTime: '0.5', duration: '0.4', frequency: '8500' },
+      ],
+    }],
+    ['amplitude > 1', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.4', frequency: '263', amplitude: '1.25' },
+        { id: 2, startTime: '0.5', duration: '0.4', frequency: '394.5' },
+      ],
+    }],
+    ['negative startTime', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '-0.1', duration: '0.4', frequency: '263' },
+        { id: 2, startTime: '0.5', duration: '0.4', frequency: '394.5' },
+      ],
+    }],
+    ['note duration < 0.02s', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.01', frequency: '263' },
+        { id: 2, startTime: '0.5', duration: '0.4', frequency: '394.5' },
+      ],
+    }],
+    ['total duration < 0.25s', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.08', frequency: '263' },
+        { id: 2, startTime: '0.09', duration: '0.08', frequency: '394.5' },
+      ],
+    }],
+    ['total duration > 180s', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '1', frequency: '263' },
+        { id: 2, startTime: '175', duration: '6', frequency: '394.5' },
+      ],
+    }],
+    ['< 2 sounding notes (1 audible + silent junk)', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.5', frequency: '263', amplitude: '0.8' },
+        { id: 2, startTime: '0.5', duration: '0.5', frequency: '394.5', amplitude: '0.001' },
+      ],
+    }],
+    ['collapsed single (onset, pitch) stack', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.5', frequency: '263' },
+        { id: 2, startTime: '0', duration: '0.5', frequency: '263' },
+        { id: 3, startTime: '0', duration: '0.5', frequency: '263' },
+      ],
+    }],
+    ['single-pitch >= 8-note click spam', {
+      baseNote: { frequency: '440', startTime: '0', duration: '1' },
+      notes: Array.from({ length: 8 }, (_, i) => ({
+        id: i + 1,
+        startTime: (i * 0.25).toFixed(2),
+        duration: '0.1',
+        frequency: '440',
+      })),
+    }],
+    ['> 16 simultaneous polyphony', {
+      baseNote: { frequency: '110', startTime: '0', duration: '1' },
+      notes: Array.from({ length: 17 }, (_, i) => ({
+        id: i + 1,
+        startTime: (i * 0.01).toFixed(3),
+        duration: '1',
+        frequency: String(110 + i * 25),
+      })),
+    }],
+    ['> 512 notes', {
+      baseNote: { frequency: '220', startTime: '0', duration: '1' },
+      notes: Array.from({ length: 513 }, (_, i) => ({
+        id: i + 1,
+        startTime: (i * 0.2).toFixed(2),
+        duration: '0.1',
+        frequency: i % 2 === 0 ? '220' : '330',
+      })),
+    }],
+    ['> 16 onsets within 100ms', {
+      baseNote: { frequency: '220', startTime: '0', duration: '1' },
+      notes: Array.from({ length: 17 }, (_, i) => ({
+        id: i + 1,
+        startTime: (i * 0.005).toFixed(4),
+        duration: '0.02',
+        frequency: String(220 + (i % 5) * 30),
+      })).concat([{ id: 18, startTime: '0.4', duration: '0.2', frequency: '330' }]),
+    }],
+    ['> 32 onsets within 1s', {
+      baseNote: { frequency: '220', startTime: '0', duration: '1' },
+      notes: Array.from({ length: 33 }, (_, i) => ({
+        id: i + 1,
+        startTime: (i * 0.028).toFixed(4),
+        duration: '0.022',
+        frequency: String(220 + (i % 6) * 35),
+      })),
+    }],
+    ['pitch span maxHz/minHz > 128', {
+      baseNote: { frequency: '220', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.5', frequency: '30' },
+        { id: 2, startTime: '0.6', duration: '0.5', frequency: '4000' },
+      ],
+    }],
+    ['baseNote.repeat < 0.25', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1', repeat: '1/5' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.5', frequency: '263' },
+        { id: 2, startTime: '0.5', duration: '0.5', frequency: '394.5' },
+      ],
+    }],
+    ['baseNote.repeat > 4.0', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1', repeat: '9/2' },
+      notes: [
+        { id: 1, startTime: '0', duration: '0.5', frequency: '263' },
+        { id: 2, startTime: '0.5', duration: '0.5', frequency: '394.5' },
+      ],
+    }],
+    ['2D piano-roll dot-matrix glyph banner (7x10)', {
+      baseNote: { frequency: '220', startTime: '0', duration: '1' },
+      notes: (() => {
+        const out: Array<Record<string, unknown>> = [];
+        let id = 1;
+        for (let col = 0; col < 10; col++) {
+          for (let row = 0; row < 7; row++) {
+            if ((col + row * 2) % 2 === 0 || row === 0 || row === 6) {
+              out.push({
+                id: id++,
+                startTime: (col * 0.16).toFixed(3),
+                duration: '0.05',
+                frequency: `220 * 2^(${row}/12)`,
+              });
+            }
+          }
+        }
+        return out;
+      })(),
+    }],
+    ['2D piano-roll checkerboard bitmap lattice (6x8)', {
+      baseNote: { frequency: '220', startTime: '0', duration: '1' },
+      notes: (() => {
+        const out: Array<Record<string, unknown>> = [];
+        let id = 1;
+        for (let col = 0; col < 8; col++) {
+          for (let row = 0; row < 6; row++) {
+            if ((col + row) % 2 === 0) {
+              out.push({
+                id: id++,
+                startTime: (col * 0.18).toFixed(3),
+                duration: '0.07',
+                frequency: `220 * 2^(${row * 2}/12)`,
+              });
+            }
+          }
+        }
+        return out;
+      })(),
+    }],
+    ['measure note with out-of-bounds extraneous expression', {
+      baseNote: { frequency: '263', startTime: '0', duration: '1' },
+      notes: [
+        { id: 1, measure: true, startTime: '0', duration: '1', frequency: '250000' },
+        { id: 2, startTime: '0', duration: '0.5', frequency: '263' },
+        { id: 3, startTime: '0.5', duration: '0.5', frequency: '394.5' },
+      ],
+    }],
+  ];
+
+  for (const [label, score] of invalidCases) {
+    const edge = validateAndCanonicalizeScore(JSON.stringify(score), { mode: 'public', kind: 'module' });
+    const cli = await runPublicHubPreflight(score, 'module');
+    assert.equal(edge.ok, false, `Edge validator must reject: ${label}`);
+    assert.equal(cli.ok, false, `Client public preflight must reject: ${label}`);
+  }
+
+  // Shipped musical pieces lockstep parity
+  const shippedFixtures: ReadonlyArray<readonly [string, 'piece' | 'chord' | 'scale']> = [
+    ['public/modules/custom/canon.json', 'piece'],
+    ['public/modules/custom/silent night.json', 'piece'],
+    ['public/modules/melodies/amazing-grace.json', 'piece'],
+    ['public/modules/chords/harm7.json', 'chord'],
+    ['public/modules/scale-systems/BP-13.json', 'scale'],
+    ['public/modules/scale-systems/TET-12.json', 'scale'],
+  ];
+  for (const [relPath, kind] of shippedFixtures) {
+    const raw = readFileSync(join(root, relPath), 'utf8');
+    const edge = validateAndCanonicalizeScore(raw, { mode: 'public', kind });
+    const cli = await runPublicHubPreflight(raw, kind);
+    assert.equal(edge.ok, true, `Edge failed on ${relPath}: ${edge.ok ? '' : edge.error}`);
+    assert.equal(cli.ok, true, `Client failed on ${relPath}: ${cli.errors.join('; ')}`);
+    if (edge.ok && cli.ok) {
+      const edgeSha = await sha256Hex(edge.canonicalJson);
+      const edgeStructSha = await computeStructureSha256(edge.structuralCanonical);
+      assert.equal(cli.canonicalJson, edge.canonicalJson, `canonicalJson mismatch on ${relPath}`);
+      assert.equal(cli.sha256, edgeSha, `sha256 mismatch on ${relPath}`);
+      assert.equal(cli.derivedTitle, edge.derivedTitle, `derivedTitle mismatch on ${relPath}`);
+      assert.equal(cli.tuning, edge.tuning, `tuning mismatch on ${relPath}`);
+      assert.equal(cli.structureSha256, edgeStructSha, `structureSha256 mismatch on ${relPath}`);
+    }
+  }
+  console.log('  ✓ 22. acoustic, density, anti-raster bounds & byte-for-byte edge/client lockstep parity verified');
+}
+
+// 23. Dual Exact + Structural Dedup (`409 DUPLICATE_SCORE` across transposition, tempo-scaling, time-offset, ID permutation & recolor)
+{
+  const h = createWorkerSqliteHarness({ MAX_UPLOADS_PER_HOUR: '30' });
+  const user = (await h.signInOAuth('github', '198.51.100.20')).session!;
+  // Make user veteran so daily quota doesn't stop our 8 dedup probes
+  h.sqlite.prepare("UPDATE users SET role = 'trusted' WHERE id = ?").run(user.userId);
+
+  const basePiece = {
+    baseNote: { frequency: '264', startTime: '0', duration: '1/2', instrument: 'piano' },
+    notes: [
+      { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f', color: '#ff0000' },
+      { id: 2, startTime: 'base.t + base.d', duration: 'base.d', frequency: 'base.f * (5/4)', color: '#00ff00' },
+      { id: 3, startTime: 'base.t + base.d * 2', duration: 'base.d * (3/2)', frequency: 'base.f * (3/2)', color: '#0000ff' },
+      { id: 4, startTime: 'base.t + base.d * (7/2)', duration: 'base.d * 2', frequency: 'base.f * 2', color: '#ffff00' },
+    ],
+  };
+
+  const publish = (score: unknown) =>
+    h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: user.cookie,
+        'X-CSRF-Token': user.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.20',
+      },
+      body: JSON.stringify({
+        kind: 'progression',
+        tags: ['5-limit'],
+        license: PUBLIC_HUB_LICENSE,
+        consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+        attestedCc0: true,
+        turnstileToken: 'tok-ok',
+        score,
+      }),
+    }));
+
+  const first = await publish(basePiece);
+  assert.equal(first.status, 201);
+
+  const duplicateVariants: Array<[string, Record<string, unknown>]> = [
+    ['exact duplicate', basePiece],
+    ['transposed +1 Hz', { ...basePiece, baseNote: { ...basePiece.baseNote, frequency: '265' } }],
+    ['transposed x1.5', { ...basePiece, baseNote: { ...basePiece.baseNote, frequency: '264 * (3/2)' } }],
+    ['irrational transposition * 2^(5/12)', { ...basePiece, baseNote: { ...basePiece.baseNote, frequency: '264 * 2^(5/12)' } }],
+    ['tempo-scaled base.d * 0.75', { ...basePiece, baseNote: { ...basePiece.baseNote, duration: '(1/2) * (3/4)' } }],
+    ['time-offset +5s', { ...basePiece, baseNote: { ...basePiece.baseNote, startTime: '5' } }],
+    ['permuted note IDs + reordered + recolored + different instrument', {
+      baseNote: { frequency: '300', startTime: '2', duration: '2/5', instrument: 'organ' },
+      notes: [
+        { id: 40, startTime: 'base.t + base.d * (7/2)', duration: 'base.d * 2', frequency: 'base.f * 2', color: '#123456', voice: 'B' },
+        { id: 20, startTime: 'base.t + base.d', duration: 'base.d', frequency: 'base.f * (5/4)', color: '#654321', voice: 'A' },
+        { id: 30, startTime: 'base.t + base.d * 2', duration: 'base.d * (3/2)', frequency: 'base.f * (3/2)', color: '#abcdef', voice: 'A' },
+        { id: 10, startTime: 'base.t', duration: 'base.d', frequency: 'base.f', color: '#fedcba', voice: 'B' },
+      ],
+    }],
+  ];
+
+  for (const [label, variant] of duplicateVariants) {
+    const resp = await publish(variant);
+    assert.equal(resp.status, 409, `Expected 409 DUPLICATE_SCORE for ${label}, got ${resp.status}`);
+    const body = (await resp.json()) as { code?: string };
+    assert.equal(body.code, 'DUPLICATE_SCORE', `Expected DUPLICATE_SCORE code for ${label}`);
+  }
+  h.sqlite.close();
+  console.log('  ✓ 23. dual sha256 + structure_sha256 dedup blocks transpositions, tempo scales, offsets, ID permutations & recolors');
+}
+
+// 24. OAuth Sybil Resistance & Account Erasure Tombstone (pseudonym stability, 24h cooldown, rolling quota & ban persistence)
+{
+  const h = createWorkerSqliteHarness();
+
+  // Unverified GitHub email -> 403
+  h.setOAuthProfile({ githubId: 1001, githubEmailVerified: false, githubCreatedAt: '2020-01-01T00:00:00Z', githubType: 'User' });
+  const unvGh = await h.signInOAuth('github', '198.51.100.31');
+  assert.equal(unvGh.status, 403);
+  assert.equal(unvGh.body?.code, 'UNVERIFIED_EMAIL');
+
+  // Unverified Google email -> 403
+  h.setOAuthProfile({ googleSub: 'gg-unv', googleEmailVerified: false });
+  const unvGg = await h.signInOAuth('google', '198.51.100.32');
+  assert.equal(unvGg.status, 403);
+  assert.equal(unvGg.body?.code, 'UNVERIFIED_EMAIL');
+
+  // < 14-day-old GitHub account -> 403
+  const fiveDaysAgoIso = new Date(Date.now() - 5 * 86_400_000).toISOString();
+  h.setOAuthProfile({ githubId: 1002, githubEmailVerified: true, githubCreatedAt: fiveDaysAgoIso, githubType: 'User' });
+  const youngGh = await h.signInOAuth('github', '198.51.100.33');
+  assert.equal(youngGh.status, 403);
+  assert.equal(youngGh.body?.code, 'ACCOUNT_TOO_NEW');
+
+  // Non-User GitHub account (Organization) -> 403
+  h.setOAuthProfile({ githubId: 1003, githubEmailVerified: true, githubCreatedAt: '2020-01-01T00:00:00Z', githubType: 'Organization' });
+  const orgGh = await h.signInOAuth('github', '198.51.100.34');
+  assert.equal(orgGh.status, 403);
+  assert.equal(orgGh.body?.code, 'INVALID_ACCOUNT_TYPE');
+
+  // Valid user signs in, publishes 1 of 2 daily modules, deletes account, and re-signs-in
+  h.setOAuthProfile({ githubId: 777001, githubEmailVerified: true, githubCreatedAt: '2019-06-01T00:00:00Z', githubType: 'User' });
+  const firstLogin = await h.signInOAuth('github', '198.51.100.35');
+  assert.equal(firstLogin.status, 302);
+  const s1 = firstLogin.session!;
+
+  const pub1 = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: s1.cookie,
+      'X-CSRF-Token': s1.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.35',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(1),
+    }),
+  }));
+  assert.equal(pub1.status, 201);
+
+  const delResp = await h.call(new Request('https://hub.rmt.world/api/v1/auth/me', {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: s1.cookie,
+      'X-CSRF-Token': s1.csrfToken,
+      'CF-Connecting-IP': '198.51.100.35',
+    },
+  }));
+  assert.equal(delResp.status, 200);
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS c FROM modules').get()!.c, 0, 'Deleted user modules must be erased');
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS c FROM module_blobs').get()!.c, 0, 'Orphaned blobs must be GCd on account deletion');
+
+  // Re-sign-in with exact same GitHub account
+  const secondLogin = await h.signInOAuth('github', '198.51.100.35');
+  assert.equal(secondLogin.status, 302);
+  const s2 = secondLogin.session!;
+  assert.equal(s2.pseudonym, s1.pseudonym, 'Musical pseudonym must remain deterministic across account deletion');
+
+  // Verify rolling 24h upload quota was NOT reset by deleting the account!
+  const me2Resp = await h.call(new Request('https://hub.rmt.world/api/v1/auth/me', { headers: { Cookie: s2.cookie } }));
+  const me2 = (await me2Resp.json()) as { user: { quota: { dailyLimit: number; dailyRemaining: number } } };
+  assert.equal(me2.user.quota.dailyLimit, 2);
+  assert.equal(me2.user.quota.dailyRemaining, 1, 'Rolling 24h upload quota must persist across account deletion');
+
+  // 24h publish cooldown enforced (429 ACCOUNT_COOLDOWN)
+  const cooldownPub = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: s2.cookie,
+      'X-CSRF-Token': s2.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.35',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(2),
+    }),
+  }));
+  assert.equal(cooldownPub.status, 429);
+  assert.equal(((await cooldownPub.json()) as { code: string }).code, 'ACCOUNT_COOLDOWN');
+
+  // Fast-forward cooldown_until -> only 1 daily upload remains (2nd succeeds, 3rd hits 429 QUOTA_DAILY!)
+  h.sqlite.prepare("UPDATE account_tombstones SET cooldown_until = datetime('now', '-1 minute')").run();
+  const pub2 = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: s2.cookie,
+      'X-CSRF-Token': s2.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.35',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(2),
+    }),
+  }));
+  assert.equal(pub2.status, 201);
+
+  const pub3 = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: s2.cookie,
+      'X-CSRF-Token': s2.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.35',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(3),
+    }),
+  }));
+  assert.equal(pub3.status, 429);
+  assert.equal(((await pub3.json()) as { code: string }).code, 'QUOTA_DAILY');
+
+  // Suspend user via admin endpoint, then delete user row (or test re-sign-in): tombstone blocks re-signup with 403!
+  const suspResp = await h.call(new Request(`https://hub.rmt.world/api/v1/admin/users/${encodeURIComponent(s2.pseudonym)}/suspend`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${TEST_ADMIN_BEARER_FIXTURE}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason: 'ban_evasion_test' }),
+  }));
+  assert.equal(suspResp.status, 200);
+  h.sqlite.prepare('DELETE FROM users WHERE id = ?').run(s2.userId);
+
+  const bannedReSignup = await h.signInOAuth('github', '198.51.100.36');
+  assert.equal(bannedReSignup.status, 403);
+  assert.equal(bannedReSignup.body?.code, 'ACCOUNT_SUSPENDED');
+  h.sqlite.close();
+  console.log('  ✓ 24. OAuth Sybil gates & account-deletion tombstones (pseudonym, 24h cooldown, quota & ban persistence) verified');
+}
+
+// 25. Active Cap (`10`), IP Cap, Global Hourly Circuit Breaker (`503 CIRCUIT_BREAKER`), & `D1_TOTAL_BLOB_MAX_BYTES` (`503 STORAGE_CAP_REACHED`)
+{
+  // 25a. Active cap (10 for new tier) & IP-hash hourly cap
+  const hCap = createWorkerSqliteHarness({ MAX_UPLOADS_PER_HOUR: '2', GLOBAL_MAX_UPLOADS_PER_HOUR: '50' });
+  const u1 = (await hCap.signInOAuth('github', '198.51.100.40')).session!;
+  hCap.setOAuthProfile({ githubId: 9002002 });
+  const u2 = (await hCap.signInOAuth('github', '198.51.100.40')).session!;
+
+  // IP cap = 2/hr across accounts sharing 198.51.100.40
+  for (const [idx, sess] of [[10, u1], [11, u2]] as const) {
+    const r = await hCap.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: sess.cookie,
+        'X-CSRF-Token': sess.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.40',
+      },
+      body: JSON.stringify({
+        kind: 'module',
+        tags: [],
+        license: PUBLIC_HUB_LICENSE,
+        consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+        attestedCc0: true,
+        turnstileToken: 'tok-ok',
+        score: makeDistinctPublicScore(idx),
+      }),
+    }));
+    assert.equal(r.status, 201);
+  }
+  const ipBlocked = await hCap.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: u2.cookie,
+      'X-CSRF-Token': u2.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.40',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: [],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(12),
+    }),
+  }));
+  assert.equal(ipBlocked.status, 429);
+  assert.equal(((await ipBlocked.json()) as { code: string }).code, 'RATE_LIMITED');
+
+  // Seed u1 up to 10 active modules and verify 11th from fresh IP hits 429 QUOTA_ACTIVE_MAX
+  for (let k = 0; k < 9; k++) {
+    hCap.sqlite.prepare(
+      `INSERT INTO modules (id, slug, author_id, kind, title, license, status, latest_version, latest_sha256, structure_sha256, note_count, stats_json)
+       VALUES (?, ?, ?, 'module', 'Seeded', 'CC0-1.0', 'published', 1, ?, ?, 4, '{}')`,
+    ).run(`seed-m-${k}`, `m-seed00000000000${k}`, u1.userId, `sha-seed-${k}`, `str-seed-${k}`);
+  }
+  const activeCapResp = await hCap.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: u1.cookie,
+      'X-CSRF-Token': u1.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.41',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: [],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(13),
+    }),
+  }));
+  assert.equal(activeCapResp.status, 429);
+  assert.equal(((await activeCapResp.json()) as { code: string }).code, 'QUOTA_ACTIVE_MAX');
+  hCap.sqlite.close();
+
+  // 25b. Global hourly circuit breaker (`503 CIRCUIT_BREAKER`) — invalid 400s must NOT trip it, valid uploads past cap MUST trip it
+  const hCb = createWorkerSqliteHarness({ GLOBAL_MAX_UPLOADS_PER_HOUR: '2', MAX_UPLOADS_PER_HOUR: '20' });
+  const cbUser = (await hCb.signInOAuth('github', '198.51.100.42')).session!;
+  hCb.sqlite.prepare("UPDATE users SET role = 'trusted' WHERE id = ?").run(cbUser.userId);
+
+  for (let bad = 0; bad < 3; bad++) {
+    const badR = await hCb.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: cbUser.cookie,
+        'X-CSRF-Token': cbUser.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.42',
+      },
+      body: JSON.stringify({
+        kind: 'invalid-kind',
+        tags: [],
+        license: PUBLIC_HUB_LICENSE,
+        attestedCc0: true,
+        turnstileToken: 'tok-ok',
+        score: makeDistinctPublicScore(20 + bad),
+      }),
+    }));
+    assert.equal(badR.status, 400);
+  }
+
+  for (const idx of [25, 26]) {
+    const okR = await hCb.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: cbUser.cookie,
+        'X-CSRF-Token': cbUser.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.42',
+      },
+      body: JSON.stringify({
+        kind: 'module',
+        tags: [],
+        license: PUBLIC_HUB_LICENSE,
+        consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+        attestedCc0: true,
+        turnstileToken: 'tok-ok',
+        score: makeDistinctPublicScore(idx),
+      }),
+    }));
+    assert.equal(okR.status, 201);
+  }
+  const tripped = await hCb.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: cbUser.cookie,
+      'X-CSRF-Token': cbUser.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.43',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: [],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(27),
+    }),
+  }));
+  assert.equal(tripped.status, 503);
+  assert.equal(((await tripped.json()) as { code: string }).code, 'CIRCUIT_BREAKER');
+  hCb.sqlite.close();
+
+  // 25c. D1_TOTAL_BLOB_MAX_BYTES storage cap (`503 STORAGE_CAP_REACHED`, leaving D1 uncorrupted)
+  const hStore = createWorkerSqliteHarness({ D1_TOTAL_BLOB_MAX_BYTES: '420' });
+  const stUser = (await hStore.signInOAuth('github', '198.51.100.44')).session!;
+  const st1 = await hStore.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: stUser.cookie,
+      'X-CSRF-Token': stUser.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.44',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: [],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(31),
+    }),
+  }));
+  assert.equal(st1.status, 201);
+
+  const st2 = await hStore.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: stUser.cookie,
+      'X-CSRF-Token': stUser.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.44',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: [],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(32),
+    }),
+  }));
+  assert.equal(st2.status, 503);
+  assert.equal(((await st2.json()) as { code: string }).code, 'STORAGE_CAP_REACHED');
+  assert.equal(hStore.sqlite.prepare('SELECT COUNT(*) AS c FROM modules').get()!.c, 1);
+  assert.equal(hStore.sqlite.prepare('SELECT COUNT(*) AS c FROM module_versions').get()!.c, 1);
+  assert.equal(hStore.sqlite.prepare('SELECT COUNT(*) AS c FROM module_blobs').get()!.c, 1);
+  assert.deepEqual(hStore.sqlite.prepare('PRAGMA foreign_key_check').all(), []);
+  hStore.sqlite.close();
+  console.log('  ✓ 25. daily/active/IP quotas, anti-DoS circuit breaker (503 CIRCUIT_BREAKER), and D1 storage cap (503 STORAGE_CAP_REACHED) verified');
+}
+
+// 26. Feed Fairness (1 prolific author w/ 25 modules + 3 other authors -> <= 2/page, zero adjacent same-author, monotonic cursor without OFFSET)
+{
+  const h = createWorkerSqliteHarness();
+  h.sqlite.exec(`
+    INSERT INTO users (id, provider, provider_user_id, handle, display_name, subject_hmac)
+    VALUES
+      ('u-prolific', 'github', 'sub-p', 'amber-canon-1001',   'amber-canon-1001',   'sub-p'),
+      ('u-other-b',  'github', 'sub-b', 'velvet-fifth-2002',  'velvet-fifth-2002',  'sub-b'),
+      ('u-other-c',  'github', 'sub-c', 'crystal-triad-3003', 'crystal-triad-3003', 'sub-c'),
+      ('u-other-d',  'github', 'sub-d', 'lunar-motet-4004',   'lunar-motet-4004',   'sub-d');
+  `);
+
+  let seqNum = 1;
+  const insertSeedMod = (authorId: string, idx: number, tsSec: number) => {
+    const id = `mod-${String(seqNum).padStart(4, '0')}`;
+    const slug = `m-${String(seqNum).padStart(16, '0')}`;
+    const ts = new Date(Date.UTC(2026, 5, 1, 12, 0, tsSec)).toISOString().replace('T', ' ').slice(0, 19);
+    h.sqlite.prepare(
+      `INSERT INTO modules (id, slug, author_id, kind, title, license, status, latest_version, latest_sha256, structure_sha256, note_count, stats_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'module', ?, 'CC0-1.0', 'published', 1, ?, ?, 4, '{}', ?, ?)`,
+    ).run(id, slug, authorId, `5-Limit Phrase · 4 notes · ${idx}.0s`, `sha-${id}`, `str-${id}`, ts, ts);
+    seqNum++;
+  };
+
+  // Prolific author publishes 25 newest items in a burst after 3 other authors published 3 items each
+  for (let i = 0; i < 3; i++) {
+    insertSeedMod('u-other-b', i + 1, i * 3);
+    insertSeedMod('u-other-c', i + 1, i * 3 + 1);
+    insertSeedMod('u-other-d', i + 1, i * 3 + 2);
+  }
+  for (let i = 0; i < 25; i++) {
+    insertSeedMod('u-prolific', i + 1, 20 + i);
+  }
+
+  h.sqlLog.length = 0;
+  const p1Resp = await h.call(new Request('https://hub.rmt.world/api/v1/modules?sort=newest&limit=8'));
+  assert.equal(p1Resp.status, 200);
+  const p1 = (await p1Resp.json()) as {
+    items: Array<{ id: string; slug: string; authorHandle: string; createdAt: string }>;
+    nextCursor: string | null;
+    hasMore: boolean;
+    total: number;
+  };
+  assert.equal(p1.total, 34);
+  assert.equal(p1.items.length, 8);
+  const prolificOnPage1 = p1.items.filter((it) => it.authorHandle === 'amber-canon-1001').length;
+  assert.ok(prolificOnPage1 <= 2, `Prolific author must appear <= 2 times on Page 1, got ${prolificOnPage1}`);
+  for (let i = 1; i < p1.items.length; i++) {
+    assert.notEqual(
+      p1.items[i].authorHandle,
+      p1.items[i - 1].authorHandle,
+      `Back-to-back items from ${p1.items[i].authorHandle} at index ${i}`,
+    );
+  }
+  assert.ok(p1.hasMore && p1.nextCursor, 'Expected nextCursor on Page 1');
+
+  // Walk cursor pagination and verify zero duplicates and zero SQL OFFSET
+  const seenSlugs = new Set(p1.items.map((x) => x.slug));
+  let cursor: string | null = p1.nextCursor;
+  let pages = 1;
+  while (cursor && pages < 20) {
+    const nextResp = await h.call(new Request(`https://hub.rmt.world/api/v1/modules?sort=newest&limit=8&cursor=${encodeURIComponent(cursor)}`));
+    assert.equal(nextResp.status, 200);
+    const page = (await nextResp.json()) as { items: Array<{ slug: string }>; nextCursor: string | null };
+    for (const item of page.items) {
+      assert.equal(seenSlugs.has(item.slug), false, `Duplicate slug ${item.slug} across cursor pages`);
+      seenSlugs.add(item.slug);
+    }
+    cursor = page.nextCursor;
+    pages++;
+  }
+  assert.ok(!h.sqlLog.some((sql) => /\bOFFSET\b/i.test(sql)), 'Cursor feed must never execute SQL OFFSET');
+  h.sqlite.close();
+  console.log('  ✓ 26. author-diversity feed (<= 2/page, zero back-to-back same author) & monotonic keyset cursor pagination verified');
+}
+
+// 27. Grief-Proof Auto-Quarantine, Operational `HUB_MODE`s, Scheduled Cron GC & `runHubAdminCli`
+{
+  const h = createWorkerSqliteHarness();
+  const author = (await h.signInOAuth('github', '198.51.100.60')).session!;
+
+  const createMod = async (seed: number) => {
+    const r = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: author.cookie,
+        'X-CSRF-Token': author.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.60',
+      },
+      body: JSON.stringify({
+        kind: 'chord',
+        tags: ['5-limit'],
+        license: PUBLIC_HUB_LICENSE,
+        consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+        attestedCc0: true,
+        turnstileToken: 'tok-ok',
+        score: makeDistinctPublicScore(seed),
+      }),
+    }));
+    assert.equal(r.status, 201);
+    return ((await r.json()) as { module: { slug: string; id: string } }).module;
+  };
+
+  const modA = await createMod(41);
+  const modB = await createMod(42);
+
+  const sendReport = (slug: string, sess: HarnessSession, ip: string, reason = 'abusive-pattern') =>
+    h.call(new Request(`https://hub.rmt.world/api/v1/modules/${slug}/report`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: sess.cookie,
+        'X-CSRF-Token': sess.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': ip,
+      },
+      body: JSON.stringify({ reason }),
+    }));
+
+  // 1. Author self-reporting -> 400
+  assert.equal((await sendReport(modA.slug, author, '198.51.100.60')).status, 400);
+
+  // 2. 10 brand-new accounts (< 72h hub age) across 10 distinct IPs -> reporter_weight = 0, stays published!
+  const freshReporters: HarnessSession[] = [];
+  for (let i = 0; i < 10; i++) {
+    h.setOAuthProfile({ githubId: 81000 + i });
+    const s = (await h.signInOAuth('github', `203.0.113.${10 + i}`)).session!;
+    freshReporters.push(s);
+    const rep = await sendReport(modA.slug, s, `203.0.113.${10 + i}`);
+    assert.equal(rep.status, 201);
+    const repBody = (await rep.json()) as { quarantined: boolean };
+    assert.equal(repBody.quarantined, false, 'Brand-new hub accounts must have weight 0 and never auto-quarantine');
+  }
+  // Double-reporting by same user -> 409 ALREADY_REPORTED
+  assert.equal((await sendReport(modA.slug, freshReporters[0], '203.0.113.10')).status, 409);
+  assert.equal(h.sqlite.prepare('SELECT status FROM modules WHERE slug = ?').get(modA.slug)!.status, 'published');
+
+  // 3. 5 aged accounts (>= 72h hub age) sharing 1 IP -> stays published!
+  for (let i = 0; i < 5; i++) {
+    h.setOAuthProfile({ githubId: 82000 + i });
+    const s = (await h.signInOAuth('github', '203.0.113.99')).session!;
+    h.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-10 days') WHERE pseudonym = ?").run(s.pseudonym);
+    h.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-10 days') WHERE id = ?").run(s.userId);
+    const rep = await sendReport(modB.slug, s, '203.0.113.99');
+    assert.equal(rep.status, 201);
+    assert.equal(((await rep.json()) as { quarantined: boolean }).quarantined, false);
+  }
+  assert.equal(h.sqlite.prepare('SELECT status FROM modules WHERE slug = ?').get(modB.slug)!.status, 'published');
+
+  // 4. 4 distinct aged accounts across 4 distinct IPs -> transitions modA to `quarantined` without suspending author!
+  for (let i = 0; i < 4; i++) {
+    h.setOAuthProfile({ githubId: 83000 + i });
+    const ip = `192.0.2.${20 + i}`;
+    const s = (await h.signInOAuth('github', ip)).session!;
+    h.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-14 days') WHERE pseudonym = ?").run(s.pseudonym);
+    h.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-14 days') WHERE id = ?").run(s.userId);
+    const rep = await sendReport(modA.slug, s, ip, 'audio-hazard');
+    assert.equal(rep.status, 201);
+    const body = (await rep.json()) as { quarantined: boolean };
+    assert.equal(body.quarantined, i === 3, `Expected auto-quarantine on 4th distinct aged reporter/IP (step ${i + 1})`);
+  }
+  assert.equal(h.sqlite.prepare('SELECT status FROM modules WHERE slug = ?').get(modA.slug)!.status, 'quarantined');
+  assert.equal(h.sqlite.prepare('SELECT suspended FROM users WHERE id = ?').get(author.userId)!.suspended, 0, 'Auto-quarantine must never auto-suspend author');
+
+  // Quarantined module returns 404 publicly and is hidden from catalog, but visible to author in /my/modules
+  const pubQuarGet = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${modA.slug}/latest`));
+  assert.equal(pubQuarGet.status, 404);
+  const pubList = (await (await h.call(new Request('https://hub.rmt.world/api/v1/modules'))).json()) as { items: Array<{ slug: string }> };
+  assert.equal(pubList.items.some((x) => x.slug === modA.slug), false);
+  const authorList = (await (await h.call(new Request('https://hub.rmt.world/api/v1/my/modules', { headers: { Cookie: author.cookie } }))).json()) as {
+    items: Array<{ slug: string; status: string }>;
+  };
+  assert.equal(authorList.items.find((x) => x.slug === modA.slug)?.status, 'quarantined');
+
+  // 5. Operational modes (`read_only`, `off`, and misconfigured `public` missing SUBJECT_HMAC_SECRET)
+  const roEnv: WorkerEnv = { ...h.env, HUB_MODE: 'read_only' };
+  assert.equal((await h.call(new Request('https://hub.rmt.world/api/v1/health'), roEnv)).status, 200);
+  assert.equal((await h.call(new Request('https://hub.rmt.world/api/v1/modules'), roEnv)).status, 200);
+  assert.equal((await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${modB.slug}/star`, {
+    method: 'POST',
+    headers: { Origin: 'https://rmt.world', Cookie: author.cookie, 'X-CSRF-Token': author.csrfToken },
+  }), roEnv)).status, 503);
+  assert.equal((await h.call(new Request('https://hub.rmt.world/api/v1/auth/github'), roEnv)).status, 503);
+
+  const missingHmacEnv: WorkerEnv = { ...h.env, HUB_MODE: 'public', SUBJECT_HMAC_SECRET: 'too-short' };
+  assert.equal((await h.call(new Request('https://hub.rmt.world/api/v1/health'), missingHmacEnv)).status, 503);
+  assert.equal((await h.call(new Request('https://hub.rmt.world/api/v1/auth/github'), missingHmacEnv)).status, 503);
+
+  // 6. Exercise `runHubAdminCli` (`scripts/hub-admin.mjs`) across health, stats, quarantine, restore, takedown --block-hashes, and suspend
+  const cliEnv = {
+    HUB_ADMIN_URL: 'https://hub.rmt.world',
+    HUB_ADMIN_TOKEN: TEST_ADMIN_BEARER_FIXTURE,
+  };
+  const runCli = async (argv: string[], targetEnv: WorkerEnv = h.env) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runHubAdminCli(
+      argv,
+      cliEnv,
+      (input: RequestInfo | URL, init?: RequestInit) => h.call(new Request(input, init), targetEnv),
+      { stdout: (m: string) => out.push(m), stderr: (m: string) => err.push(m) },
+    );
+    return { code, stdout: out.join('\n'), stderr: err.join('\n') };
+  };
+
+  // Refuse --token on CLI argv (exit 2, never prints token)
+  const badFlagRes = await runCli(['stats', `--token=${TEST_ADMIN_BEARER_FIXTURE}`]);
+  assert.equal(badFlagRes.code, 2);
+  assert.ok(!badFlagRes.stderr.includes(TEST_ADMIN_BEARER_FIXTURE));
+
+  assert.equal((await runCli(['health'])).code, 0);
+
+  // Admin stats works even when HUB_MODE = 'off'!
+  const statsRes = await runCli(['stats'], { ...h.env, HUB_MODE: 'off' });
+  assert.equal(statsRes.code, 0);
+  const statsJson = JSON.parse(statsRes.stdout) as { modules: { quarantined: number; published: number } };
+  assert.equal(statsJson.modules.quarantined, 1);
+  assert.equal(statsJson.modules.published, 1);
+
+  const quarListRes = await runCli(['quarantine', '--limit', '10']);
+  assert.equal(quarListRes.code, 0);
+  assert.ok(quarListRes.stdout.includes(modA.slug));
+
+  // Restore modA -> returns to published and dismisses open reports
+  const restoreRes = await runCli(['restore', modA.slug]);
+  assert.equal(restoreRes.code, 0);
+  assert.equal((await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${modA.slug}/latest`))).status, 200);
+
+  // Manual quarantine then takedown --block-hashes --strike on modA
+  assert.equal((await runCli(['quarantine', modA.slug, '--reason', 'manual_check'])).code, 0);
+  assert.equal(h.sqlite.prepare('SELECT status FROM modules WHERE slug = ?').get(modA.slug)!.status, 'quarantined');
+
+  const takedownRes = await runCli(['takedown', modA.slug, '--block-hashes', '--strike', '--reason', 'confirmed_policy_violation']);
+  assert.equal(takedownRes.code, 0);
+  assert.equal(h.sqlite.prepare('SELECT status FROM modules WHERE slug = ?').get(modA.slug)!.status, 'removed');
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS c FROM blocked_hashes').get()!.c, 2, 'Both sha256 and structure_sha256 must be blocked');
+
+  // Re-uploading a transposed copy of taken-down modA must be rejected with 403 BLOCKED_HASH!
+  h.setOAuthProfile({ githubId: 84001 });
+  const otherUploader = (await h.signInOAuth('github', '198.51.100.75')).session!;
+  const transposedTakenDown = makeDistinctPublicScore(41);
+  (transposedTakenDown.baseNote as Record<string, unknown>).frequency = '311';
+  const blockedReupload = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: otherUploader.cookie,
+      'X-CSRF-Token': otherUploader.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.75',
+    },
+    body: JSON.stringify({
+      kind: 'chord',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: transposedTakenDown,
+    }),
+  }));
+  assert.equal(blockedReupload.status, 403);
+  assert.equal(((await blockedReupload.json()) as { code: string }).code, 'BLOCKED_HASH');
+
+  // Admin suspend by pseudonym
+  const suspendCliRes = await runCli(['suspend', author.pseudonym, '--block-hashes', '--reason', 'repeat_abuse']);
+  assert.equal(suspendCliRes.code, 0);
+  assert.equal(h.sqlite.prepare('SELECT suspended FROM account_tombstones WHERE pseudonym = ?').get(author.pseudonym)!.suspended, 1);
+  assert.equal(h.sqlite.prepare('SELECT status FROM modules WHERE slug = ?').get(modB.slug)!.status, 'removed');
+
+  // Scheduled cron GC scrubs >30d closed report IP hashes and purges >30d removed modules
+  h.sqlite.exec(`
+    UPDATE reports SET status = 'resolved', created_at = datetime('now', '-35 days');
+    UPDATE modules SET updated_at = datetime('now', '-35 days') WHERE status = 'removed';
+  `);
+  await runScheduledGc(h.env);
+  const remainingIpHashes = h.sqlite.prepare("SELECT COUNT(*) AS c FROM reports WHERE reporter_ip_hash != ''").get()!.c;
+  assert.equal(remainingIpHashes, 0, 'Cron GC must scrub reporter_ip_hash on >30d resolved reports');
+  assert.equal(h.sqlite.prepare("SELECT COUNT(*) AS c FROM modules WHERE status = 'removed'").get()!.c, 0);
+
+  h.sqlite.close();
+  console.log('  ✓ 27. grief-proof 4-reporter/4-IP auto-quarantine, HUB_MODE fail-closed gates, hub-admin CLI & cron GC verified');
+}
+
+console.log('\nAll 27 community hub adversarial security & full-stack parity suites passed.');

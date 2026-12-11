@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="index, follow">
-  <meta name="description" content="Privacy Policy for RMT Compose (rmt.world), a local-only open-source browser DAW for Relative Music Theory.">
+  <meta name="description" content="Privacy Policy for RMT Compose (rmt.world) and the optional RMT Community Hub (hub.rmt.world), a local-first open-source browser DAW for Relative Music Theory.">
   <link rel="canonical" href="https://rmt.world/privacy.html">
   <title>Privacy Policy — RMT Compose (Relative Music Theory)</title>
   <style>
@@ -16,6 +16,7 @@
     section { padding: 0 20px; }
     h2 { margin-top: 28px; font-size: 1.2rem; border-bottom: 1px solid #eee; padding-bottom: 6px; }
     ul { padding-left: 20px; }
+    li { margin-bottom: 6px; }
     code { background: #f6f8fa; border: 1px solid #eee; border-radius: 6px; padding: 2px 6px; font-size: .9em; }
     footer { padding: 20px; color: #666; font-size: .9rem; border-top: 1px solid #eee; margin-top: 28px; }
     a { color: #0b5ed7; text-decoration: none; }
@@ -26,43 +27,74 @@
   <main>
     <header>
       <h1>Privacy Policy</h1>
-      <p class="meta">RMT Compose (<a href="https://rmt.world/">rmt.world</a>) · Last updated: December 11, 2026 · Maintainer: Cyril Monkewitz</p>
+      <p class="meta">RMT Compose (<a href="https://rmt.world/">rmt.world</a> &amp; <a href="https://hub.rmt.world/api/v1/health">hub.rmt.world</a>) · Last updated: December 11, 2026 · Maintainer: Cyril Monkewitz</p>
     </header>
 
     <section>
-      <p>RMT Compose is a free, open-source music composition studio that runs 100% locally in your web browser. No user accounts are required, no cookies are set by RMT Compose, and there is no analytics tracking or advertising. Your scores, MIDI, Scala, SFZ, SF2, and WAV files never leave your device.</p>
+      <p>RMT Compose is a free, open-source music composition studio built for Relative Music Theory. Core composition, audio synthesis, and local library management run 100% locally in your web browser with no account required, no analytics tracking, and no advertising. Your local scores, MIDI, Scala, SFZ, SF2, and WAV files never leave your device unless you explicitly choose to publish a symbolic score to the optional <strong>Community Hub</strong> (<code>hub.rmt.world</code>).</p>
     </section>
 
     <section>
-      <h2>1. Local device storage</h2>
-      <p>To save your work and support offline use, RMT Compose stores data solely in your browser on your device:</p>
+      <h2>1. Local device storage (<code>rmt.world</code>)</h2>
+      <p>To save your work and support offline use, the RMT Compose studio stores workspace data locally in your browser on your device:</p>
       <ul>
-        <li><code>IndexedDB</code> — stores autosave snapshots and items you save to <strong>My Library</strong>.</li>
+        <li><code>IndexedDB</code> — stores autosave snapshots and items you save locally to <strong>My Library</strong>.</li>
         <li><code>localStorage</code> — stores application settings, UI layout state, and pinned quick-strip tiles.</li>
         <li><code>sessionStorage</code> — stores temporary session recovery state for the open tab.</li>
         <li><strong>Cache Storage</strong> — stores the offline service-worker application shell and hashed static assets.</li>
         <li><strong>In-memory undo history</strong> — stays strictly in memory for the active session and is cleared when you close the tab.</li>
       </ul>
-      <p>All audio synthesis, offline WAV/stem rendering, MIDI/Scala import, export conversion, and local SFZ/SF2 sample loading run directly inside your browser. You can clear all saved site data at any time through your browser settings.</p>
+      <p>All audio synthesis, offline WAV/stem rendering, MIDI/Scala import, export conversion, and local SFZ/SF2 sample loading run directly inside your browser. Opening a community card or a shared <code>/?m=&lt;slug&gt;</code> link previews the score inside an isolated read-only <strong>Sandbox</strong> that writes nothing to your workspace, undo history, <code>IndexedDB</code> autosave, mixer state, pins, or settings until you explicitly choose <strong>Copy into My Workspace</strong>. You can clear all local site data at any time through your browser settings.</p>
     </section>
 
     <section>
-      <h2>2. Infrastructure &amp; third-party requests</h2>
+      <h2>2. Optional Community Hub (<code>hub.rmt.world</code>) &amp; data minimization</h2>
+      <p>If the Community Hub is enabled and you choose to browse, star, report, or publish community modules, <code>hub.rmt.world</code> processes the minimum data necessary to operate an unsupervised public score catalog safely:</p>
       <ul>
-        <li><strong>Vercel:</strong> Provides static web hosting for <code>rmt.world</code> and documentation at <code>docs.rmt.world</code>, processing standard HTTP access metadata (such as IP address, user agent, and requested static asset path) to deliver files reliably.</li>
-        <li><strong>Google Fonts:</strong> The application stylesheet (<code>styles.css</code>) loads the <code>Roboto Mono</code> typeface from Google Fonts to render interface typography.</li>
-        <li><strong>Cloudflare:</strong> Provides DNS resolution for <code>rmt.world</code>.</li>
-        <li><strong>Optional external links:</strong> If you choose to click links to external pages—such as the <a href="https://github.com/3merillon/rmt-compose-poc" rel="noopener noreferrer">GitHub repository</a>, the <a href="/license.html">MIT License</a>, or the <strong>Donate</strong> link powered by Stripe—those services operate under their own privacy policies. No requests are sent to Stripe unless you click <strong>Donate</strong>.</li>
+        <li><strong>OAuth sign-in without profile PII storage:</strong> Signing in (optional, required only to publish, star, report, or manage your uploads) uses GitHub or Google OAuth. During the one-time login callback, the Worker verifies that your provider account has a verified email address (and, for GitHub, satisfies the minimum account age requirement, 14 days by default) and immediately discards your profile metadata. <strong>The hub does not store or publicly display raw OAuth email addresses, real names, usernames/handles, bios, or avatar URLs.</strong></li>
+        <li><strong>Non-reversible musical pseudonyms:</strong> Each hub account is keyed solely by a cryptographic HMAC of the OAuth provider and subject ID (<code>HMAC-SHA256(SUBJECT_HMAC_SECRET, provider + ":" + subject)</code>) and assigned a deterministic, non-reversible musical pseudonym (for example, <code>amber-comma-4821</code>).</li>
+        <li><strong>Strictly necessary session cookies:</strong> Signing in sets only functional <code>HttpOnly</code>, <code>Secure</code> cookies on <code>hub.rmt.world</code> (<code>__Host-rmt_hub_session</code> for your authenticated session and CSRF protection, plus short-lived <code>__Host-rmt_hub_oauth_state</code> during OAuth login redirects). No tracking, profiling, or advertising cookies are set.</li>
+        <li><strong>Zero-free-form-text public scores &amp; <code>CC0-1.0</code> dedication:</strong> Public modules are dedicated to the public domain under <strong><code>CC0-1.0</code></strong> (recording explicit per-publish consent version, timestamp, and content hashes). To prevent PII leakage and text abuse, public score blobs strip all <code>#</code> comments, remap voice names to neutral slots (<code>v1</code>–<code>v16</code>), restrict instruments to the 17 built-in studio instruments, normalize colors to <code>rgba(...)</code>, and display deterministic <strong>server-derived musicological titles</strong> (such as <code>5-Limit Chord · 4 notes · 4:5:6:7 · 2.0s</code>), opaque random slugs (<code>m-...</code>), deterministic interval-spectrum / ratio-wheel badges, and up to 4 tags from a fixed musical allowlist. Optional author working titles and private notes remain visible strictly to the signed-in author inside their own <strong>My Modules</strong> view.</li>
+        <li><strong>Search-engine exclusion:</strong> All <code>hub.rmt.world</code> endpoints and <code>/?m=&lt;slug&gt;</code> deep-link views send <code>noindex, nofollow, noarchive</code> robot directives.</li>
       </ul>
     </section>
 
     <section>
-      <h2>3. Contact</h2>
-      <p>RMT Compose is maintained by Cyril Monkewitz. If you have privacy questions, please open an issue on the <a href="https://github.com/3merillon/rmt-compose-poc/issues" rel="noopener noreferrer">GitHub repository issue tracker</a>.</p>
+      <h2>3. Bot verification, hashed IP rate limiting &amp; abuse reports</h2>
+      <ul>
+        <li><strong>Cloudflare Turnstile (lazy publish-only loading):</strong> Publishing a module lazily loads Cloudflare Turnstile (<code>challenges.cloudflare.com</code>) solely when you open the publish flow to verify non-automated submissions. Turnstile is never loaded during local composition or passive browsing.</li>
+        <li><strong>Hashed IP rate limiting (no plaintext IPs stored):</strong> Plaintext IP addresses are never written to the hub database. Short-lived keyed SHA-256 hashes (<code>IP_HASH_SECRET</code>) enforce fixed-window rate limits and distinct-reporter anti-brigading checks. A scheduled cleanup job runs every 2 hours to purge expired OAuth states, sessions, and rate-limit counters, and automatically scrubs report IP hashes after 30 days.</li>
+        <li><strong>Enum-only community reports:</strong> Authenticated reports record only a fixed 5-value reason code (<code>abusive-pattern</code>, <code>audio-hazard</code>, <code>spam-duplicate</code>, <code>copyright</code>, or <code>other</code>) with no free-form report text stored, temporarily quarantining a module only when multiple distinct aged accounts from distinct IP hashes report it.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>4. Self-service deletion, account erasure &amp; anti-abuse tombstone</h2>
+      <ul>
+        <li><strong>Deleting individual uploads:</strong> Signed-in authors can delete any of their modules at any time from <strong>My Modules</strong> (<code>DELETE /api/v1/modules/:slug</code>), immediately removing the entry from the public catalog and garbage-collecting unreferenced score blobs.</li>
+        <li><strong>Full self-service account erasure:</strong> Signed-in users can erase their hub account at any time (<code>DELETE /api/v1/auth/me</code>). This immediately deletes the user record, active sessions, all published modules (including any private working titles or notes), stars, reports, and unreferenced score blobs, and clears the session cookie.</li>
+        <li><strong>Minimal non-reversible anti-abuse tombstone:</strong> To prevent ban evasion, pseudonym squatting/hijacking, and upload-quota reset abuse, account erasure retains a non-reversible keyed-HMAC tombstone (<code>HMAC-SHA256(SUBJECT_HMAC_SECRET, provider + ":" + subject)</code>) storing <strong>only</strong> the reserved pseudonym, rolling upload quota/cooldown counters, and suspension flags — never an email address, real name, OAuth handle, or profile PII.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>5. Infrastructure &amp; third-party processors</h2>
+      <ul>
+        <li><strong>Vercel:</strong> Provides static web hosting for <code>rmt.world</code> and documentation at <code>docs.rmt.world</code>, processing standard HTTP access metadata (such as IP address, user agent, and requested static asset path) to deliver files reliably.</li>
+        <li><strong>Cloudflare:</strong> Provides DNS resolution for <code>rmt.world</code>, plus Workers edge compute, D1 SQLite storage, optional R2 score blob storage, and publish-time Turnstile bot verification (<code>challenges.cloudflare.com</code>) for <code>hub.rmt.world</code>.</li>
+        <li><strong>GitHub &amp; Google OAuth (optional):</strong> Authenticate your identity only when you explicitly initiate Community Hub sign-in.</li>
+        <li><strong>Google Fonts:</strong> The application stylesheet (<code>styles.css</code>) loads the <code>Roboto Mono</code> typeface from Google Fonts to render interface typography.</li>
+        <li><strong>Optional external links:</strong> If you choose to click links to external pages — such as the <a href="https://github.com/3merillon/rmt-compose-poc" rel="noopener noreferrer">GitHub repository</a>, the <a href="/license.html">MIT License</a>, or the <strong>Donate</strong> link powered by Stripe — those services operate under their own privacy policies. No requests are sent to Stripe unless you click <strong>Donate</strong>.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>6. Abuse, copyright &amp; privacy contact</h2>
+      <p>RMT Compose is maintained by Cyril Monkewitz. To report abuse, submit a copyright or takedown notice regarding a Community Hub module, or ask a privacy question, email <a href="mailto:abuse@rmt.world">abuse@rmt.world</a> (please include the module slug <code>m-...</code> or URL if applicable). General open-source software questions and bug reports can also be opened on the <a href="https://github.com/3merillon/rmt-compose-poc/issues" rel="noopener noreferrer">GitHub repository issue tracker</a>.</p>
     </section>
 
     <footer>
-      <p><a href="https://rmt.world/">← Back to RMT Compose</a> · <a href="/license.html">MIT License</a> · <a href="https://docs.rmt.world/">Documentation</a></p>
+      <p><a href="https://rmt.world/">← Back to RMT Compose</a> · <a href="/license.html">MIT License</a> · <a href="https://docs.rmt.world/">Documentation</a> · <a href="mailto:abuse@rmt.world">abuse@rmt.world</a></p>
     </footer>
   </main>
 </body>

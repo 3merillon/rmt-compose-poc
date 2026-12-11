@@ -1,10 +1,10 @@
 # Relative Music Theory — RMT Compose Documentation
 
-> Official documentation for Relative Music Theory (RMT) and RMT Compose, a free open-source ratio-based Just Intonation and microtonal composition studio running 100% locally in the browser.
+> Official documentation for Relative Music Theory (RMT) and RMT Compose, a free open-source ratio-based Just Intonation and microtonal composition studio running locally in the browser (no account required), with an optional privacy-preserving, zero-free-form-text `CC0-1.0` Community Hub (`hub.rmt.world`) and isolated read-only `/?m=<slug>` Sandbox previews.
 
 - Web Application: https://rmt.world/
 - Explainer — What is Relative Music Theory?: https://docs.rmt.world/relative-music-theory.html
-- RMT Compose v3 Studio Guide: https://docs.rmt.world/v3-guide.html
+- RMT Compose v3 Studio Guide (Library, Backward Drop, Rust DSP, Interop & Community Hub): https://docs.rmt.world/v3-guide.html
 - Release Notes: https://docs.rmt.world/release-notes.html
 - Getting Started: https://docs.rmt.world/getting-started/
 - Core Concepts: https://docs.rmt.world/getting-started/concepts.html
@@ -13,5 +13,5 @@
 - Equal Temperament Guide: https://docs.rmt.world/user-guide/tuning/equal-temperament.html
 - Expression Syntax Reference: https://docs.rmt.world/reference/expressions/syntax.html
 - Glossary: https://docs.rmt.world/reference/glossary.html
-- Privacy Policy: https://rmt.world/privacy.html
+- Privacy Policy (Local Storage & Community Hub Data Minimization): https://rmt.world/privacy.html
 - Source Code (MIT): https://github.com/3merillon/rmt-compose-poc

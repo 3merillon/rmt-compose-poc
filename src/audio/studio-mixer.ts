@@ -97,7 +97,37 @@ function mergeSanitizedMix(savedMix: unknown): ScoreMixState {
   return { ...base, ...clean, channels: chans };
 }
 
+const SANDBOX_MIX_READONLY_MSG = 'Sandbox preview is read-only — Copy into My Workspace to edit mixer settings.';
+const SANDBOX_MAX_CEILING_DB = -3.0;
+const SANDBOX_MAX_CHANNEL_GAIN = 1.0;
+
+function isInSandbox(): boolean {
+  return Boolean(getPlayerBridge()?.getSandboxState?.());
+}
+
+function clampSandboxPreviewMix(raw: ScoreMixState): ScoreMixState {
+  const out = cloneMixState(raw);
+  out.masterCeilingDb = Math.min(
+    SANDBOX_MAX_CEILING_DB,
+    finiteClamp(out.masterCeilingDb, -12, SANDBOX_MAX_CEILING_DB, SANDBOX_MAX_CEILING_DB),
+  );
+  if (out.channels) {
+    const clampedChans = createNullChannelMap();
+    for (const key of Object.keys(out.channels)) {
+      if (isForbiddenObjectKey(key)) continue;
+      const ch = out.channels[key];
+      clampedChans[key] = {
+        ...ch,
+        gain: Math.min(SANDBOX_MAX_CHANNEL_GAIN, finiteClamp(ch.gain, 0, SANDBOX_MAX_CHANNEL_GAIN, 1)),
+      };
+    }
+    out.channels = clampedChans;
+  }
+  return out;
+}
+
 let mixState: ScoreMixState = createDefaultMixState();
+let savedPreSandboxMix: ScoreMixState | null = null;
 let sympatheticAmount = 0.045;
 let mixCommitTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingMixSnapshotStr: string | null = null;
@@ -140,6 +170,7 @@ function getOrCreateChannel(name: string): ChannelMixState {
 export function getChannelMixSnapshot(name: string): ChannelMixState {
   const k = name.trim().toLowerCase();
   const def = createDefaultChannelState();
+  const maxGain = isInSandbox() ? SANDBOX_MAX_CHANNEL_GAIN : 2;
   if (!k || isForbiddenObjectKey(k) || !mixState.channels || !Object.hasOwn(mixState.channels, k)) {
     return def;
   }
@@ -147,7 +178,7 @@ export function getChannelMixSnapshot(name: string): ChannelMixState {
   return {
     ...def,
     ...ch,
-    gain: finiteClamp(ch.gain, 0, 2, 1),
+    gain: finiteClamp(ch.gain, 0, maxGain, 1),
     pan: finiteClamp(ch.pan, -1, 1, 0),
     reverbSend: finiteClamp(ch.reverbSend, 0, 1, 0.26),
     delaySend: finiteClamp(ch.delaySend, 0, 1, 0),
@@ -157,6 +188,10 @@ export function getChannelMixSnapshot(name: string): ChannelMixState {
 export function toggleChannelMute(name: string): boolean {
   const k = name.trim().toLowerCase();
   if (!k || isForbiddenObjectKey(k)) return false;
+  if (isInSandbox()) {
+    getPlayerBridge()?.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
+    return Boolean(getChannelMixSnapshot(k).mute);
+  }
   const ch = getOrCreateChannel(k);
   ch.mute = !ch.mute;
   syncMixToScoreAndDsp(true);
@@ -167,6 +202,10 @@ export function toggleChannelMute(name: string): boolean {
 export function toggleChannelSolo(name: string): boolean {
   const k = name.trim().toLowerCase();
   if (!k || isForbiddenObjectKey(k)) return false;
+  if (isInSandbox()) {
+    getPlayerBridge()?.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
+    return Boolean(getChannelMixSnapshot(k).solo);
+  }
   const ch = getOrCreateChannel(k);
   ch.solo = !ch.solo;
   syncMixToScoreAndDsp(true);
@@ -241,7 +280,7 @@ async function previewInstrumentTriad(name: string): Promise<void> {
 function applyInstrumentToPiece(name: string): void {
   const bridge = getPlayerBridge();
   if (bridge?.getSandboxState?.()) {
-    bridge.notify('Sandbox preview is read-only — copy to your workspace to edit.', 'info', 2600);
+    bridge.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
     return;
   }
   const mod = bridge?.getModule();
@@ -288,20 +327,50 @@ function flushPendingMixSnapshot(): void {
     clearTimeout(mixCommitTimer);
     mixCommitTimer = null;
   }
+  if (isInSandbox()) {
+    pendingMixSnapshotStr = null;
+    return;
+  }
   const snapStr = pendingMixSnapshotStr;
   pendingMixSnapshotStr = null;
   if (!snapStr) return;
-  const bridge = getPlayerBridge();
-  if (bridge?.getSandboxState?.()) return;
   eventBus.emit('history:capture', { label: 'Edit mix', snapshotStr: snapStr });
 }
 
-export function adoptMixFromActiveModule(): void {
+export function adoptMixFromActiveModule(reason?: string): void {
   if (mixCommitTimer !== null) {
     clearTimeout(mixCommitTimer);
     mixCommitTimer = null;
   }
   pendingMixSnapshotStr = null;
+
+  if (isInSandbox()) {
+    if (savedPreSandboxMix === null) {
+      mixState.sympatheticAmount = finiteClamp(sympatheticAmount, 0, 0.14, 0.045);
+      savedPreSandboxMix = cloneMixState(mixState);
+    }
+    const mod = getPlayerBridge()?.getModule();
+    const savedMix = (mod as unknown as { mix?: ScoreMixState } | null)?.mix;
+    mixState = clampSandboxPreviewMix(mergeSanitizedMix(savedMix));
+    sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
+    pushMixToWorklet(mixState, sympatheticAmount);
+    if (modalEl) renderMixerModal();
+    return;
+  }
+
+  if (savedPreSandboxMix !== null) {
+    if (reason === 'sandbox-copy') {
+      savedPreSandboxMix = null;
+    } else {
+      mixState = cloneMixState(savedPreSandboxMix);
+      savedPreSandboxMix = null;
+      sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
+      pushMixToWorklet(mixState, sympatheticAmount);
+      if (modalEl) renderMixerModal();
+      return;
+    }
+  }
+
   const mod = getPlayerBridge()?.getModule();
   const savedMix = (mod as unknown as { mix?: ScoreMixState } | null)?.mix;
   mixState = mergeSanitizedMix(savedMix);
@@ -311,11 +380,16 @@ export function adoptMixFromActiveModule(): void {
 }
 
 function syncMixToScoreAndDsp(commitNow = false): void {
+  const bridge = getPlayerBridge();
+  if (bridge?.getSandboxState?.()) {
+    pendingMixSnapshotStr = null;
+    bridge.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
+    return;
+  }
   sympatheticAmount = finiteClamp(sympatheticAmount, 0, 0.14, 0.045);
   mixState.sympatheticAmount = sympatheticAmount;
-  const bridge = getPlayerBridge();
   const mod = bridge?.getModule();
-  if (mod && !bridge?.getSandboxState?.()) {
+  if (mod) {
     const beforeSnap = moduleSnapshot(mod);
     const beforeStr = beforeSnap.snapshotStr ?? JSON.stringify(beforeSnap.snapshot);
     (mod as unknown as { mix?: ScoreMixState }).mix = cloneMixState(mixState);
@@ -369,6 +443,8 @@ function activeScoreInstruments(): string[] {
 
 function renderMixerModal(): void {
   if (!modalEl) return;
+  const inSandbox = isInSandbox();
+  const disAttr = inSandbox ? 'disabled' : '';
   const channels = activeScoreInstruments();
   const hasNonDsp = channels.some((c) => !isStudioDspInstrument(c));
   const cdnBaseUrl = getSamplesCdnBaseUrl();
@@ -376,7 +452,9 @@ function renderMixerModal(): void {
   const delayWet = finiteClamp(mixState.delayWet, 0, 1, 0);
   const safeSymp = finiteClamp(sympatheticAmount, 0, 0.14, 0.045);
   const masterTiltDb = finiteClamp(mixState.masterTiltDb, -6, 6, 0);
-  const masterCeilingDb = finiteClamp(mixState.masterCeilingDb, -6, -0.1, -1.0);
+  const masterCeilingDb = inSandbox
+    ? Math.min(SANDBOX_MAX_CEILING_DB, finiteClamp(mixState.masterCeilingDb, -12, SANDBOX_MAX_CEILING_DB, SANDBOX_MAX_CEILING_DB))
+    : finiteClamp(mixState.masterCeilingDb, -6, -0.1, -1.0);
   const status = getDspWorkletStatus();
   const statusLabel = status === 'ready'
     ? formatActiveWorkletLabel()
@@ -397,9 +475,10 @@ function renderMixerModal(): void {
         <button type="button" class="rmt-close-x" data-close>×</button>
       </div>
       <div class="rmt-modal-body">
+        ${inSandbox ? `<div class="rmt-preflight-box">${escapeHtml(SANDBOX_MIX_READONLY_MSG)}</div>` : ''}
         <div class="rmt-field-row" style="align-items:flex-end">
           <label class="rmt-field"><span>Mix Preset</span>
-            <select data-m="preset">
+            <select data-m="preset" ${disAttr}>
               <option value="classical-hall" ${mixState.preset === 'classical-hall' ? 'selected' : ''}>Classical Hall</option>
               <option value="intimate-solo" ${mixState.preset === 'intimate-solo' ? 'selected' : ''}>Intimate Solo</option>
               <option value="theory-dry" ${mixState.preset === 'theory-dry' ? 'selected' : ''}>Clean Theory Reference (Dry)</option>
@@ -408,18 +487,18 @@ function renderMixerModal(): void {
             </select>
           </label>
           <label class="rmt-field"><span>Acoustic Space (FDN / IR)</span>
-            <select data-m="irPreset">
+            <select data-m="irPreset" ${disAttr}>
               ${['chamber', 'studio', 'recital', 'hall', 'cathedral', 'plate'].map((p) => `<option value="${p}" ${(mixState.irPreset ?? 'hall') === p ? 'selected' : ''}>${p}</option>`).join('')}
             </select>
           </label>
           <label class="rmt-field"><span>Reverb Wet (${Math.round(reverbWet * 100)}%)</span>
-            <input type="range" min="0" max="0.85" step="0.01" value="${reverbWet}" data-m="reverbWet">
+            <input type="range" min="0" max="0.85" step="0.01" value="${reverbWet}" data-m="reverbWet" ${disAttr}>
           </label>
           <label class="rmt-field"><span>Stereo Delay (${Math.round(delayWet * 100)}%)</span>
-            <input type="range" min="0" max="0.65" step="0.01" value="${delayWet}" data-m="delayWet">
+            <input type="range" min="0" max="0.65" step="0.01" value="${delayWet}" data-m="delayWet" ${disAttr}>
           </label>
           <label class="rmt-field"><span>Sympathetic Strings (${Math.round(safeSymp * 1000) / 10}%)</span>
-            <input type="range" min="0" max="0.14" step="0.005" value="${safeSymp}" data-m="symp">
+            <input type="range" min="0" max="0.14" step="0.005" value="${safeSymp}" data-m="symp" ${disAttr}>
           </label>
         </div>
 
@@ -427,7 +506,7 @@ function renderMixerModal(): void {
           ${channels.map((name) => {
             const ch = getOrCreateChannel(name);
             const isDsp = isStudioDspInstrument(name);
-            const chGain = finiteClamp(ch.gain, 0, 2, 1);
+            const chGain = finiteClamp(ch.gain, 0, inSandbox ? SANDBOX_MAX_CHANNEL_GAIN : 2, 1);
             const chPan = finiteClamp(ch.pan, -1, 1, 0);
             const chRevSend = finiteClamp(ch.reverbSend, 0, 1, 0.26);
             const chDlySend = finiteClamp(ch.delaySend, 0, 1, 0);
@@ -435,19 +514,19 @@ function renderMixerModal(): void {
               <div class="rmt-strip" data-ch="${escapeHtml(name)}">
                 <div class="rmt-strip-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
                 <div style="display:flex;gap:4px">
-                  <button type="button" class="rmt-ms-btn mute ${ch.mute ? 'active' : ''}" data-cact="mute">M</button>
-                  <button type="button" class="rmt-ms-btn solo ${ch.solo ? 'active' : ''}" data-cact="solo">S</button>
-                  ${isDsp ? `<button type="button" class="rmt-ms-btn" data-cact="purity" title="Toggle locked pure intonation vs expressive vibrato">${ch.purityMode === 'expressive' ? 'Expr' : 'Pure'}</button>` : ''}
+                  <button type="button" class="rmt-ms-btn mute ${ch.mute ? 'active' : ''}" data-cact="mute" ${disAttr}>M</button>
+                  <button type="button" class="rmt-ms-btn solo ${ch.solo ? 'active' : ''}" data-cact="solo" ${disAttr}>S</button>
+                  ${isDsp ? `<button type="button" class="rmt-ms-btn" data-cact="purity" title="Toggle locked pure intonation vs expressive vibrato" ${disAttr}>${ch.purityMode === 'expressive' ? 'Expr' : 'Pure'}</button>` : ''}
                 </div>
                 <label class="rmt-strip-row"><span>Gain</span><span>${Math.round(chGain * 100)}%</span></label>
-                <input type="range" min="0" max="1.6" step="0.02" value="${chGain}" data-cfield="gain">
+                <input type="range" min="0" max="1.6" step="0.02" value="${chGain}" data-cfield="gain" ${disAttr}>
                 <label class="rmt-strip-row"><span>Pan</span><span>${chPan.toFixed(2)}</span></label>
-                <input type="range" min="-1" max="1" step="0.02" value="${chPan}" data-cfield="pan">
+                <input type="range" min="-1" max="1" step="0.02" value="${chPan}" data-cfield="pan" ${disAttr}>
                 ${isDsp ? `
                   <label class="rmt-strip-row"><span>Reverb</span><span>${Math.round(chRevSend * 100)}%</span></label>
-                  <input type="range" min="0" max="1" step="0.02" value="${chRevSend}" data-cfield="reverbSend">
+                  <input type="range" min="0" max="1" step="0.02" value="${chRevSend}" data-cfield="reverbSend" ${disAttr}>
                   <label class="rmt-strip-row"><span>Delay</span><span>${Math.round(chDlySend * 100)}%</span></label>
-                  <input type="range" min="0" max="1" step="0.02" value="${chDlySend}" data-cfield="delaySend">
+                  <input type="range" min="0" max="1" step="0.02" value="${chDlySend}" data-cfield="delaySend" ${disAttr}>
                 ` : `<div class="rmt-lib-foot-muted" style="font-size:10px;margin-top:4px">Web Audio / Sampler</div>`}
               </div>
             `;
@@ -455,9 +534,9 @@ function renderMixerModal(): void {
           <div class="rmt-strip master">
             <div class="rmt-strip-name">Master Bus</div>
             <label class="rmt-strip-row"><span>Tilt EQ</span><span>${masterTiltDb.toFixed(1)} dB</span></label>
-            <input type="range" min="-6" max="6" step="0.2" value="${masterTiltDb}" data-m="masterTiltDb">
+            <input type="range" min="-6" max="6" step="0.2" value="${masterTiltDb}" data-m="masterTiltDb" ${disAttr}>
             <label class="rmt-strip-row"><span>Ceiling</span><span>${masterCeilingDb.toFixed(1)} dBTP</span></label>
-            <input type="range" min="-6" max="-0.1" step="0.1" value="${masterCeilingDb}" data-m="masterCeilingDb">
+            <input type="range" min="-12" max="-0.1" step="0.1" value="${masterCeilingDb}" data-m="masterCeilingDb" ${disAttr}>
             <div class="rmt-strip-row"><span>Output</span><span data-role="lufs-readout">−∞ dB RMS</span></div>
             <div class="rmt-meter-bar"><div class="rmt-meter-fill" data-role="meter-fill"></div></div>
             <button type="button" class="rmt-btn-sec" data-act="init-dsp" style="margin-top:4px">Activate Rust DSP</button>
@@ -511,7 +590,7 @@ function renderMixerModal(): void {
                   </div>
                   <div style="display:flex;gap:4px;flex-shrink:0">
                     <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(id)}" title="Preview pure major triad on ${escapeHtml(id)}">▶</button>
-                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(id)}" title="Set ${escapeHtml(id)} as active instrument for this piece">${isCur ? 'Active' : 'Use'}</button>
+                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(id)}" title="Set ${escapeHtml(id)} as active instrument for this piece" ${disAttr}>${isCur ? 'Active' : 'Use'}</button>
                   </div>
                 </div>
               `;
@@ -526,7 +605,7 @@ function renderMixerModal(): void {
                   </div>
                   <div style="display:flex;gap:4px;flex-shrink:0">
                     <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(c.name)}">▶</button>
-                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(c.name)}">${isCur ? 'Active' : 'Use'}</button>
+                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(c.name)}" ${disAttr}>${isCur ? 'Active' : 'Use'}</button>
                   </div>
                 </div>
               `;
@@ -573,6 +652,11 @@ function renderMixerModal(): void {
     const key = el.dataset.m!;
     const isSelect = el.tagName === 'SELECT';
     el.addEventListener(isSelect ? 'change' : 'input', () => {
+      if (isInSandbox()) {
+        getPlayerBridge()?.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
+        renderMixerModal();
+        return;
+      }
       if (key === 'preset') {
         const presetId = (el as HTMLSelectElement).value;
         if (Object.hasOwn(MIX_PRESETS, presetId)) {
@@ -602,7 +686,7 @@ function renderMixerModal(): void {
       } else if (key === 'masterTiltDb') {
         mixState.masterTiltDb = finiteClamp(rawVal, -6, 6, 0);
       } else if (key === 'masterCeilingDb') {
-        mixState.masterCeilingDb = finiteClamp(rawVal, -6, -0.1, -1.0);
+        mixState.masterCeilingDb = finiteClamp(rawVal, -12, -0.1, -1.0);
       }
       syncMixToScoreAndDsp(isSelect);
     });
@@ -615,6 +699,11 @@ function renderMixerModal(): void {
     const name = strip.dataset.ch!;
     strip.querySelectorAll<HTMLInputElement>('[data-cfield]').forEach((inp) => {
       inp.addEventListener('input', () => {
+        if (isInSandbox()) {
+          getPlayerBridge()?.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
+          renderMixerModal();
+          return;
+        }
         const ch = getOrCreateChannel(name);
         const field = inp.dataset.cfield;
         if (field === 'gain') ch.gain = finiteClamp(inp.value, 0, 2, 1);
@@ -627,6 +716,11 @@ function renderMixerModal(): void {
     });
     strip.querySelectorAll<HTMLButtonElement>('[data-cact]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (isInSandbox()) {
+          getPlayerBridge()?.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
+          renderMixerModal();
+          return;
+        }
         const ch = getOrCreateChannel(name);
         if (btn.dataset.cact === 'mute') ch.mute = !ch.mute;
         else if (btn.dataset.cact === 'solo') ch.solo = !ch.solo;
@@ -791,12 +885,8 @@ export function toggleStudioMixer(force?: boolean): void {
     modalEl = null;
     return;
   }
-  const mod = getPlayerBridge()?.getModule();
-  const savedMix = (mod as unknown as { mix?: ScoreMixState } | null)?.mix;
   if (!pendingMixSnapshotStr) {
-    mixState = mergeSanitizedMix(savedMix);
-    sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
-    pushMixToWorklet(mixState, sympatheticAmount);
+    adoptMixFromActiveModule();
   }
 
   let created = false;
@@ -865,7 +955,7 @@ export function initStudioAudioAndMixer(): void {
   adoptMixFromActiveModule();
   onPlayerBridgeReady(() => adoptMixFromActiveModule());
   eventBus.on('score:mutated', ({ reason }) => {
-    if (reason !== 'mix:panel' && reason !== 'mix') adoptMixFromActiveModule();
+    if (reason !== 'mix:panel' && reason !== 'mix') adoptMixFromActiveModule(reason);
   });
   eventBus.on('history:restored', () => adoptMixFromActiveModule());
   eventBus.on('mixer:toggle', (opts) => toggleStudioMixer(opts?.open));

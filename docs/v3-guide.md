@@ -1,11 +1,11 @@
 ---
 title: RMT Compose v3 Studio Guide
-description: Complete user guide to the RMT Compose v3 Library Browser, tuning profiles, backward drop anchoring, Studio Mixer, Rust/WASM DSP instruments, DAW interop, Expression Lanes, and offline PWA workflow.
+description: Complete user guide to the RMT Compose v3 Library Browser, tuning profiles, backward drop anchoring, Studio Mixer, Rust/WASM DSP instruments, DAW interop, CC0-1.0 Community Hub & read-only Sandbox, Expression Lanes, and offline PWA workflow.
 ---
 
 # RMT Compose v3 Studio Guide
 
-RMT Compose v3 expands the relational workspace into a complete local-first Just Intonation and microtonal production studio while preserving exact rational and symbolic expressions end to end.
+RMT Compose v3 expands the relational workspace into a complete local-first Just Intonation and microtonal production studio — with an optional zero-trust, zero-free-form-text `CC0-1.0` Community Hub — while preserving exact rational and symbolic expressions end to end.
 
 ## Library Browser & Pinned Strip (`L`)
 
@@ -14,7 +14,8 @@ Press **`L`** (or choose **Library Browser…** from the `+` menu, or tap **+ Li
 - **249 classified intervals** covering 3-limit Pythagorean, 5-limit, 7-limit, 11-limit, and 13-limit JI, commas, Indian 22 shruti, Partch 43, maqam, Bohlen–Pierce, and equal temperaments.
 - **60 parametric chord shapes** voiced in **Close**, **Drop-2**, **Bass + Triad**, or **Voice-led** styles across inversions.
 - **118 cadences and chord progressions** across classical/galant, pop/rock, jazz/blues, modal/folk, film/epic, electronic, and microtonal traditions.
-- **Melodies, Scales, Pieces, and My Library (local IndexedDB)** — save and organize your own verified reusable phrases, chords, and pieces directly in your browser with no account required.
+- **Melodies, Scales, Pieces, and My Library (local `IndexedDB`)** — save and organize your own verified reusable phrases, chords, and pieces directly in your browser with no account required.
+- **Community & My Modules (`hub.rmt.world`)** — browse, audition, star, and publish pure symbolic RMT scores dedicated under `CC0-1.0`, or manage your own published modules and private working notes.
 
 ### Tuning profiles and comma modes
 
@@ -56,11 +57,20 @@ Open **Import MIDI / Scala…** or **Export DAW / Tuning / WAV…** from the `+`
 - **Tuning files:** import and export Scala `.scl` (exact integer ratios preserved verbatim), and export Scala `.kbm`, AnaMark `.tun` v2, and MIDI Tuning Standard (MTS) Single-Program Bulk Tuning Dump `.syx`.
 - **DAW & notation export:** MIDI Type 1 with pitch bends, MPE, **MIDI 2.0 Clip (`.midi2`, `SMF2CLIP`)** with non-colliding per-note indices and Pitch 7.9 tuning, Bitwig/Studio One `.dawproject`, voice-separated tied MusicXML 4.0, and portable `.rmt.zip` bundles containing canonical score JSON and metadata.
 
+## Community Hub & Read-Only Sandbox (`hub.rmt.world`)
+
+When connected to the Community Hub, RMT Compose lets composers share and remix pure symbolic scores without sacrificing local workspace safety or exposing free-form user text on a public surface:
+
+- **Isolated read-only Sandbox preview (`/?m=<slug>@v<n>`):** Opening any Community card or shared `/?m=<slug>` / `/?m=<slug>@v<n>` link loads the piece inside an isolated read-only **Sandbox** with attenuated/limited preview audio and **zero writes** to your active workspace, undo history, `IndexedDB` autosave, Studio Mixer state, pinned quick strip, or user settings until you explicitly click **Copy into My Workspace**.
+- **Zero-free-form-text public surface:** Public catalog entries display **deterministic server-derived musicological titles** computed from the canonical score (such as `5-Limit Chord · 4 notes · 4:5:6:7 · 2.0s` or `12-TET Progression · 16 notes · 8.0s`), opaque vowel-free random slugs (`m-...`), deterministic interval-spectrum / ratio-wheel badges (instead of raw 2D bitmap piano-roll thumbnails), and up to **4 tags** chosen from a fixed server-owned musical allowlist (tuning family, texture, and form). Optional author working titles and notes stay strictly private inside the author's own **My Modules** view, and all `hub.rmt.world` responses and `/?m=<slug>` views carry `noindex, nofollow, noarchive` robot directives.
+- **Canonical `CC0-1.0` direct publishing & acoustic bounds:** Public uploads require `CC0-1.0` public-domain dedication (so phrases can be dropped and remixed freely without attribution strings) and publish immediately upon passing lockstep client + edge verification. Canonicalization strips all `#` comments, remaps voice labels to neutral slots (`v1`–`v16`), restricts instruments to the **17 built-in** Web Audio, sampled, and Rust/WASM studio instruments, normalizes colors to `rgba(...)`, and clamps mixer settings. Public scores must satisfy ear-safe and render-safe bounds (`2–512` notes, peak polyphony `<= 16`, `27.5–8000 Hz`, `0.25–180 s` duration, amplitude `[0, 1]`, `<= 32` onsets/s, exact-math bit/fuel budgets, anti-raster bitmap grid rejection, and dual `sha256` + transposition/tempo-invariant `structure_sha256` deduplication) within progressive account upload quotas.
+- **Privacy-preserving pseudonyms, self-service erasure & grief-proof reporting:** Signing in via GitHub (verified email + minimum account age) or Google (verified email) assigns a non-reversible HMAC musical pseudonym (for example, `amber-comma-4821`) without storing raw OAuth email addresses, real names, usernames/handles, bios, or avatars; Cloudflare Turnstile loads lazily only when publishing. Authors can delete individual modules or erase their entire hub account at any time (see the [Privacy Policy](https://rmt.world/privacy.html)). Authenticated reports use a 5-value enum (`abusive-pattern`, `audio-hazard`, `spam-duplicate`, `copyright`, `other`) and require multiple distinct aged accounts from distinct IP hashes to temporarily quarantine a module, without ever auto-suspending authors from user reports alone.
+
 ## Expression Lanes, Transforms & Local Storage
 
 - **Expression Lanes:** open **Expression Lanes** from the `+` menu (or the mobile bottom dock) to inspect and paint per-note **Amplitude**, **Attack**, and **Release** values in a collapsible bottom drawer.
 - **Voices & Layers and Command Palette (`Ctrl/Cmd + K`):** manage instrument voices in one modal, and trigger relational score transforms (inversion, retrograde, duration scaling, splitting, tail repeat, and pitch rationalization) from the palette.
-- **Local-only verification & storage:** all scores, imported files, and audio stay on your device in `IndexedDB` (autosave snapshots and **My Library**), with client-side safety checks guarding loaded and stored modules against malformed syntax, prototype pollution, dependency cycles, and unsafe expression blowup.
+- **Local-first verification & storage:** all active workspace scores, imported files, and audio stay on your device in `IndexedDB` (autosave snapshots and **My Library**), with client-side safety checks guarding both local and remote modules against malformed syntax, prototype pollution, dependency cycles, and unsafe expression blowup.
 
 ## Mobile & PWA Support
 

@@ -46,18 +46,28 @@ import {
 } from './pins-store.ts';
 import { auditionScore, stopAudition, getAuditioningId, setAuditionListener } from './audition.ts';
 import {
+  ALLOWED_PUBLIC_KINDS,
+  ALLOWED_PUBLIC_TAGS,
+  ALLOWED_REPORT_REASONS,
   HUB_MAX_BYTES,
+  HubApiError,
+  MAX_PUBLIC_TAGS,
+  PUBLIC_HUB_LICENSE,
+  PUBLIC_TAG_GROUPS,
+  REPORT_REASON_LABELS,
+  isAllowedPublicKind,
+  isAllowedReportReason,
   remoteLibraryClient,
   runModuleSafetyPreflight,
-  getHubApiBaseUrl,
   setHubApiBaseUrl,
   hasCustomHubApiOverride,
   type HubHealth,
+  type HubMode,
   type HubModuleSummary,
+  type HubReportReason,
   type HubUser,
-  type ModDecision,
-  type ModQueuePendingItem,
-  type ModQueueReportItem,
+  type PublicHubTag,
+  type PublicModuleKind,
 } from './remote-client.ts';
 import { isSafeRelativeAssetPath } from '../audio/mix-sanitize.ts';
 import { bindModalStack, hasOpenModalOverlay } from '../ui/modal-stack.ts';
@@ -68,7 +78,7 @@ import type { DropMode } from '../module-placement.ts';
 import { menuBar } from '../menu/menu-bar.ts';
 import { renderModuleIcon } from '../menu/icon-factory.ts';
 
-type BrowserTab = 'all' | 'intervals' | 'chords' | 'progressions' | 'melodies' | 'scale-systems' | 'custom' | 'local' | 'community' | 'mod';
+type BrowserTab = 'all' | 'intervals' | 'chords' | 'progressions' | 'melodies' | 'scale-systems' | 'custom' | 'local' | 'community';
 
 interface ShippedEntry {
   id: string;
@@ -153,22 +163,39 @@ let hubSessionSeq = 0;
 let hubSessionAbort: AbortController | null = null;
 let communitySeq = 0;
 let communityAbort: AbortController | null = null;
-let modQueueSeq = 0;
-let modQueueAbort: AbortController | null = null;
+let myModulesSeq = 0;
+let myModulesAbort: AbortController | null = null;
 let localEntries: LocalUserModule[] = [];
 let communityEntries: HubModuleSummary[] = [];
-let communityStatus: 'idle' | 'loading' | 'unconfigured' | 'error' | 'ready' = 'idle';
-let communityError = '';
+let communityStatus: 'idle' | 'loading' | 'off' | 'error' | 'ready' = 'idle';
+let communityErrorTitle = '';
+let communityErrorDetail = '';
+let communityNextCursor: string | null = null;
+let communityHasMore = false;
+let communityLoadingMore = false;
+let communitySort: 'popular' | 'newest' = 'popular';
+let communityKindFilter: 'all' | PublicModuleKind = 'all';
+let communityTagFilter: 'all' | PublicHubTag = 'all';
+let communitySubView: 'catalog' | 'mine' = 'catalog';
+let myModulesEntries: HubModuleSummary[] = [];
+let myModulesStatus: 'idle' | 'loading' | 'error' | 'ready' = 'idle';
+let myModulesError = '';
 let hubUser: HubUser | null = null;
 let hubHealth: HubHealth | null = null;
-let modPending: ModQueuePendingItem[] = [];
-let modReports: ModQueueReportItem[] = [];
-let modStatus: 'idle' | 'loading' | 'error' | 'ready' = 'idle';
-let modError = '';
 const starredSlugs = new Set<string>();
 let filteredCache: UnifiedCard[] = [];
 
 const shippedScoreCache = new Map<string, InputScore>();
+const ALLOWED_PUBLIC_TAG_SET: ReadonlySet<string> = new Set<string>(ALLOWED_PUBLIC_TAGS);
+
+const KIND_LABELS: Readonly<Record<PublicModuleKind, string>> = Object.freeze({
+  piece: 'Piece',
+  module: 'Module',
+  progression: 'Progression',
+  chord: 'Chord',
+  interval: 'Interval',
+  scale: 'Scale',
+});
 
 function safeCssAccent(raw: unknown, fallback = '#ffa800'): string {
   return sanitizeAccentColor(raw) ?? fallback;
@@ -178,12 +205,283 @@ function isValidVersion(v: unknown): v is number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
 }
 
-function enforceHubTab(): boolean {
-  const hubEnabled = remoteLibraryClient.isConfigured();
-  if (!hubEnabled && (activeTab === 'community' || activeTab === 'mod')) {
-    activeTab = 'progressions';
+function filterAllowedPublicTags(raw: unknown): PublicHubTag[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PublicHubTag[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const norm = item.trim().toLowerCase();
+    if (!ALLOWED_PUBLIC_TAG_SET.has(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm as PublicHubTag);
+    if (out.length >= MAX_PUBLIC_TAGS) break;
   }
-  return hubEnabled;
+  return out;
+}
+
+function formatDurationBadge(rawSec: unknown): string {
+  const sec = typeof rawSec === 'number' && Number.isFinite(rawSec) && rawSec >= 0 ? rawSec : 0;
+  if (sec >= 60) {
+    const mins = Math.floor(sec / 60);
+    const rem = Math.round(sec - mins * 60);
+    return `${mins}m${rem < 10 ? '0' : ''}${rem}s`;
+  }
+  return `${sec >= 10 ? sec.toFixed(1) : sec.toFixed(2).replace(/0$/, '')}s`;
+}
+
+function resolveHubMode(health: HubHealth | null): HubMode {
+  if (!remoteLibraryClient.isConfigured()) return 'off';
+  if (!health) return 'public';
+  if (health.hubMode === 'off' || health.hubEnabled === false) return 'off';
+  if (health.hubMode === 'read_only' || health.readOnly === true) return 'read_only';
+  return 'public';
+}
+
+function isHubReadOnly(): boolean {
+  return resolveHubMode(hubHealth) === 'read_only';
+}
+
+function describeHubError(err: unknown): { isOff: boolean; isReadOnly: boolean; title: string; detail: string } {
+  if (err instanceof HubApiError) {
+    if (err.code === 'HUB_OFF' || err.hubMode === 'off' || err.code === 'NOT_CONFIGURED') {
+      return {
+        isOff: true,
+        isReadOnly: false,
+        title: 'Community Hub is currently offline.',
+        detail: 'Built-in harmony modules and your local browser library remain fully available.',
+      };
+    }
+    const retryNote = err.retryAfterSec ? ` Retry available in ${err.retryAfterSec}s.` : '';
+    if (err.code === 'HUB_READ_ONLY' || err.code === 'READ_ONLY' || err.hubMode === 'read_only') {
+      return {
+        isOff: false,
+        isReadOnly: true,
+        title: 'Read-only mode active',
+        detail: `Read-only mode: browsing and sandbox preview are active; new uploads, stars, and reports are temporarily paused.${retryNote}`,
+      };
+    }
+    if (err.status === 429) {
+      return {
+        isOff: false,
+        isReadOnly: false,
+        title: err.code === 'QUOTA_DAILY' ? 'Daily quota reached' : 'Rate limit active',
+        detail: `${err.message || 'Too many requests to Community Hub.'}${retryNote}`,
+      };
+    }
+    if (err.status === 503) {
+      return {
+        isOff: false,
+        isReadOnly: false,
+        title: err.code === 'STORAGE_CAP_REACHED'
+          ? 'Community storage capacity reached'
+          : 'Community Hub temporarily paused',
+        detail: `${err.message || 'Service is temporarily paused by an automated safety circuit breaker.'}${retryNote}`,
+      };
+    }
+    if (err.status === 0) {
+      return {
+        isOff: false,
+        isReadOnly: false,
+        title: 'Community Hub unreachable',
+        detail: 'Network connection failed. Built-in harmony modules and your local browser library remain fully available offline.',
+      };
+    }
+    return {
+      isOff: false,
+      isReadOnly: false,
+      title: `Community Hub error (${err.status})`,
+      detail: `${err.message || 'Request could not be completed.'}${retryNote}`,
+    };
+  }
+  return {
+    isOff: false,
+    isReadOnly: false,
+    title: 'Community Hub error',
+    detail: err instanceof Error && err.message ? err.message : 'Could not load community modules.',
+  };
+}
+
+/**
+ * Deterministic, purely geometric SVG Ratio-Wheel / Interval-Spectrum badge.
+ * Plots pitch classes around a 1200-cent circle (`12` o'clock = `0¢`, clockwise
+ * `angle = (cents / 1200) * 2π`) with radial spokes, vertex dots, and harmonic
+ * chord polygon. Contains zero user text and zero 2D pixel grid cells.
+ */
+export function renderRatioWheelSvg(
+  rawPitchClassesCents: unknown,
+  rawAccent = 'rgba(56,189,248,0.88)',
+): string {
+  const accent = escapeHtml(safeCssAccent(rawAccent, 'rgba(56,189,248,0.88)'));
+  const valid: number[] = [];
+  if (Array.isArray(rawPitchClassesCents)) {
+    for (const entry of rawPitchClassesCents) {
+      if (typeof entry === 'number' && Number.isFinite(entry) && entry >= 0 && entry < 1200) {
+        valid.push(entry);
+        if (valid.length >= 24) break;
+      }
+    }
+  }
+  valid.sort((a, b) => a - b);
+  const centsList: number[] = [];
+  for (const c of valid) {
+    if (centsList.length === 0 || c - centsList[centsList.length - 1] >= 0.5) {
+      centsList.push(c);
+    }
+  }
+
+  const cx = 24;
+  const cy = 24;
+  const r = 17.2;
+  const ticks: string[] = [];
+  for (let step = 0; step < 12; step++) {
+    const a = (step / 12) * Math.PI * 2;
+    const sin = Math.sin(a);
+    const cos = Math.cos(a);
+    const r0 = step === 0 ? r - 2.4 : r - 1.4;
+    const r1 = r + 0.9;
+    ticks.push(
+      `<line x1="${(cx + r0 * sin).toFixed(2)}" y1="${(cy - r0 * cos).toFixed(2)}" x2="${(cx + r1 * sin).toFixed(2)}" y2="${(cy - r1 * cos).toFixed(2)}" stroke="rgba(255,255,255,${step === 0 ? '0.45' : '0.18'})" stroke-width="${step === 0 ? '1.2' : '0.8'}"/>`,
+    );
+  }
+
+  if (centsList.length < 2) {
+    // Clean geometric tuning-family emblem fallback when pitch-class array is absent.
+    return `<svg class="rmt-ratio-wheel" viewBox="0 0 48 48" width="44" height="44" aria-hidden="true" focusable="false">`
+      + `<circle cx="24" cy="24" r="${r}" fill="rgba(12,16,24,0.55)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>`
+      + ticks.join('')
+      + `<circle cx="24" cy="24" r="9.5" fill="none" stroke="${accent}" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="2.2 2"/>`
+      + `<polygon points="24.00,8.20 37.68,31.90 10.32,31.90" fill="${accent}" fill-opacity="0.16" stroke="${accent}" stroke-width="1.25" stroke-linejoin="round"/>`
+      + `<circle cx="24" cy="8.2" r="2.2" fill="#ffffff" stroke="${accent}" stroke-width="1"/>`
+      + `<circle cx="24" cy="24" r="1.8" fill="${accent}"/>`
+      + `</svg>`;
+  }
+
+  const coords = centsList.map((cents) => {
+    const angle = (cents / 1200) * Math.PI * 2;
+    return {
+      x: cx + r * Math.sin(angle),
+      y: cy - r * Math.cos(angle),
+      isRoot: cents < 1.5 || cents > 1198.5,
+    };
+  });
+
+  const spokes = coords
+    .map((pt) => `<line x1="${cx}" y1="${cy}" x2="${pt.x.toFixed(2)}" y2="${pt.y.toFixed(2)}" stroke="${accent}" stroke-opacity="0.34" stroke-width="0.9"/>`)
+    .join('');
+
+  const hull = coords.length >= 3
+    ? `<polygon points="${coords.map((pt) => `${pt.x.toFixed(2)},${pt.y.toFixed(2)}`).join(' ')}" fill="${accent}" fill-opacity="0.2" stroke="${accent}" stroke-width="1.35" stroke-linejoin="round"/>`
+    : `<line x1="${coords[0].x.toFixed(2)}" y1="${coords[0].y.toFixed(2)}" x2="${coords[1].x.toFixed(2)}" y2="${coords[1].y.toFixed(2)}" stroke="${accent}" stroke-width="1.6" stroke-linecap="round"/>`;
+
+  const dots = coords
+    .map((pt, idx) => (pt.isRoot || idx === 0
+      ? `<circle cx="${pt.x.toFixed(2)}" cy="${pt.y.toFixed(2)}" r="2.5" fill="#ffffff" stroke="${accent}" stroke-width="1.1"/>`
+      : `<circle cx="${pt.x.toFixed(2)}" cy="${pt.y.toFixed(2)}" r="1.95" fill="${accent}"/>`))
+    .join('');
+
+  return `<svg class="rmt-ratio-wheel" viewBox="0 0 48 48" width="44" height="44" aria-hidden="true" focusable="false">`
+    + `<circle cx="${cx}" cy="${cy}" r="${r}" fill="rgba(12,16,24,0.58)" stroke="rgba(255,255,255,0.17)" stroke-width="1"/>`
+    + ticks.join('')
+    + spokes
+    + hull
+    + `<circle cx="${cx}" cy="${cy}" r="1.6" fill="rgba(255,255,255,0.55)"/>`
+    + dots
+    + `</svg>`;
+}
+
+function openConfirmModal(opts: {
+  title: string;
+  bodyHtml: string;
+  confirmLabel: string;
+  danger?: boolean;
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'rmt-modal-backdrop open';
+    overlay.innerHTML = `
+      <section class="rmt-modal-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(opts.title)}">
+        <div class="rmt-modal-head">
+          <h3>${escapeHtml(opts.title)}</h3>
+          <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
+        </div>
+        <div class="rmt-modal-body">${opts.bodyHtml}</div>
+        <div class="rmt-modal-foot">
+          <button type="button" class="rmt-btn-sec" data-close>Cancel</button>
+          <button type="button" class="${opts.danger ? 'rmt-btn-danger' : 'rmt-btn-accent'}" data-confirm="yes">${escapeHtml(opts.confirmLabel)}</button>
+        </div>
+      </section>
+    `;
+    let settled = false;
+    let unbindStack: (() => void) | null = null;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      unbindStack?.();
+      unbindStack = null;
+      overlay.remove();
+      resolve(ok);
+    };
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay || (ev.target as HTMLElement).closest('[data-close]')) finish(false);
+    });
+    overlay.querySelector('[data-confirm="yes"]')?.addEventListener('click', () => finish(true));
+    document.body.appendChild(overlay);
+    unbindStack = bindModalStack(overlay, () => finish(false));
+  });
+}
+
+function openLocalSaveNameModal(suggested: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'rmt-modal-backdrop open';
+    overlay.innerHTML = `
+      <section class="rmt-modal-card" role="dialog" aria-modal="true" aria-label="Save to My Library">
+        <div class="rmt-modal-head">
+          <h3>Save Current Piece to My Library</h3>
+          <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
+        </div>
+        <div class="rmt-modal-body">
+          <label class="rmt-field"><span>Local title (stored only in your browser IndexedDB)</span>
+            <input type="text" data-role="local-save-name" maxlength="80" value="${escapeHtml(suggested)}">
+          </label>
+        </div>
+        <div class="rmt-modal-foot">
+          <button type="button" class="rmt-btn-sec" data-close>Cancel</button>
+          <button type="button" class="rmt-btn-accent" data-confirm="save">Save Locally</button>
+        </div>
+      </section>
+    `;
+    const inp = overlay.querySelector<HTMLInputElement>('[data-role="local-save-name"]')!;
+    let settled = false;
+    let unbindStack: (() => void) | null = null;
+    const finish = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      unbindStack?.();
+      unbindStack = null;
+      overlay.remove();
+      resolve(val);
+    };
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay || (ev.target as HTMLElement).closest('[data-close]')) finish(null);
+    });
+    const submit = () => {
+      const trimmed = inp.value.trim();
+      if (!trimmed) return;
+      finish(trimmed);
+    };
+    overlay.querySelector('[data-confirm="save"]')?.addEventListener('click', submit);
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submit();
+      }
+    });
+    document.body.appendChild(overlay);
+    unbindStack = bindModalStack(overlay, () => finish(null), { initialFocus: inp });
+    try { inp.select(); } catch {}
+  });
 }
 
 async function ensureShippedLoaded(): Promise<void> {
@@ -222,77 +520,206 @@ async function refreshLocalEntries(): Promise<void> {
   localEntries = await listLocalUserModules();
 }
 
-function isModerator(): boolean {
-  return hubUser?.role === 'moderator' || hubUser?.role === 'admin';
+function isValidCommunitySummary(item: unknown): item is HubModuleSummary {
+  if (!item || typeof item !== 'object') return false;
+  const cm = item as HubModuleSummary;
+  return (
+    typeof cm.slug === 'string'
+    && cm.slug.length > 0
+    && typeof cm.title === 'string'
+    && typeof cm.authorHandle === 'string'
+    && isValidVersion(cm.latestVersion)
+  );
 }
 
-async function refreshHubSession(): Promise<boolean> {
+async function refreshHubSession(parentSignal?: AbortSignal): Promise<boolean> {
   const seq = ++hubSessionSeq;
   hubSessionAbort?.abort();
   hubSessionAbort = null;
-  if (!enforceHubTab()) {
-    const hadMod = isModerator();
+  if (!remoteLibraryClient.isConfigured()) {
+    const changed = hubUser !== null || hubHealth !== null;
     hubUser = null;
     hubHealth = null;
-    return hadMod;
+    return changed;
   }
   const ctrl = new AbortController();
   hubSessionAbort = ctrl;
-  const prevRole = hubUser?.role ?? null;
+  const onParentAbort = () => ctrl.abort();
+  parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+  const prevHandle = hubUser?.handle ?? null;
+  const prevMode = resolveHubMode(hubHealth);
   const prevProviders = JSON.stringify(hubHealth?.providers ?? null);
-  const [meRes, healthRes] = await Promise.all([
-    remoteLibraryClient.getMe(ctrl.signal).catch(() => ({ user: null })),
-    remoteLibraryClient.getHealth(ctrl.signal).catch(() => null),
-  ]);
-  if (seq !== hubSessionSeq) return false;
-  if (hubSessionAbort === ctrl) hubSessionAbort = null;
-  hubUser = meRes.user;
-  hubHealth = healthRes;
-  if (!isModerator() && activeTab === 'mod') {
-    activeTab = remoteLibraryClient.isConfigured() ? 'community' : 'progressions';
+  try {
+    const healthRes = await remoteLibraryClient.getHealth(ctrl.signal);
+    if (seq !== hubSessionSeq) return false;
+    hubHealth = healthRes;
+    if (resolveHubMode(healthRes) === 'off') {
+      hubUser = null;
+      return prevHandle !== null || prevMode !== 'off';
+    }
+    const meRes = await remoteLibraryClient.getMe(ctrl.signal).catch(() => ({ user: null }));
+    if (seq !== hubSessionSeq) return false;
+    hubUser = meRes.user;
+    if (!hubUser && communitySubView === 'mine') {
+      communitySubView = 'catalog';
+    }
+    return (
+      (hubUser?.handle ?? null) !== prevHandle
+      || resolveHubMode(hubHealth) !== prevMode
+      || JSON.stringify(hubHealth?.providers ?? null) !== prevProviders
+    );
+  } catch (err) {
+    if (seq !== hubSessionSeq) return false;
+    if (err instanceof HubApiError && (err.code === 'HUB_OFF' || err.hubMode === 'off')) {
+      hubHealth = { ok: false, service: 'rmt-community-hub', hubMode: 'off', hubEnabled: false };
+      hubUser = null;
+      return prevMode !== 'off' || prevHandle !== null;
+    }
+    if (hubHealth && (hubHealth.hubMode === 'read_only' || hubHealth.readOnly)) {
+      hubHealth = null;
+    }
+    throw err;
+  } finally {
+    parentSignal?.removeEventListener('abort', onParentAbort);
+    if (hubSessionAbort === ctrl) hubSessionAbort = null;
   }
-  return (hubUser?.role ?? null) !== prevRole || JSON.stringify(hubHealth?.providers ?? null) !== prevProviders;
 }
 
-async function refreshCommunityEntries(): Promise<void> {
+async function refreshMyModules(): Promise<void> {
+  const seq = ++myModulesSeq;
+  myModulesAbort?.abort();
+  myModulesAbort = null;
+  if (!remoteLibraryClient.isConfigured() || resolveHubMode(hubHealth) === 'off') {
+    communitySubView = 'catalog';
+    communityStatus = 'off';
+    if (isOpen) renderShell();
+    return;
+  }
+  if (!hubUser) {
+    communitySubView = 'catalog';
+    if (isOpen) renderShell();
+    return;
+  }
+  const ctrl = new AbortController();
+  myModulesAbort = ctrl;
+  myModulesStatus = 'loading';
+  myModulesError = '';
+  renderGridOnly();
+  try {
+    const res = await remoteLibraryClient.listMyModules(ctrl.signal);
+    if (seq !== myModulesSeq) return;
+    if (myModulesAbort === ctrl) myModulesAbort = null;
+    myModulesEntries = Array.isArray(res.items) ? res.items.filter(isValidCommunitySummary) : [];
+    myModulesStatus = 'ready';
+    if (isOpen) renderGridOnly();
+  } catch (err) {
+    if (seq !== myModulesSeq) return;
+    if (myModulesAbort === ctrl) myModulesAbort = null;
+    const desc = describeHubError(err);
+    if (desc.isOff) {
+      communitySubView = 'catalog';
+      communityStatus = 'off';
+      hubUser = null;
+      if (isOpen) renderShell();
+      return;
+    }
+    myModulesStatus = 'error';
+    myModulesError = `${desc.title}: ${desc.detail}`;
+    if (isOpen) renderGridOnly();
+  }
+}
+
+async function refreshCommunityEntries(opts: { append?: boolean } = {}): Promise<void> {
+  const append = Boolean(opts.append && communityNextCursor);
   const seq = ++communitySeq;
   communityAbort?.abort();
   communityAbort = null;
-  if (!enforceHubTab()) {
-    communityStatus = 'unconfigured';
+
+  if (!remoteLibraryClient.isConfigured()) {
+    communityStatus = 'off';
     communityEntries = [];
+    communityNextCursor = null;
+    communityHasMore = false;
+    communityLoadingMore = false;
     hubUser = null;
     hubHealth = null;
     if (isOpen) renderShell();
     return;
   }
+
   const ctrl = new AbortController();
   communityAbort = ctrl;
-  communityStatus = 'loading';
-  communityError = '';
-  renderGridOnly();
+  if (append) {
+    communityLoadingMore = true;
+    renderGridOnly();
+  } else {
+    communityStatus = 'loading';
+    communityErrorTitle = '';
+    communityErrorDetail = '';
+    communityNextCursor = null;
+    communityHasMore = false;
+    communityLoadingMore = false;
+    renderGridOnly();
+  }
+
   try {
-    const [sessionChanged, res] = await Promise.all([
-      refreshHubSession(),
-      remoteLibraryClient.listModules(
-        { q: searchQuery.trim() || undefined, sort: sortBy === 'name' ? 'newest' : 'popular', limit: 60 },
-        ctrl.signal,
-      ),
-    ]);
+    let sessionChanged = false;
+    if (!append) {
+      sessionChanged = await refreshHubSession(ctrl.signal);
+      if (seq !== communitySeq) return;
+      if (resolveHubMode(hubHealth) === 'off') {
+        if (communityAbort === ctrl) communityAbort = null;
+        communityStatus = 'off';
+        communityEntries = [];
+        communityNextCursor = null;
+        communityHasMore = false;
+        communityLoadingMore = false;
+        if (isOpen) renderShell();
+        return;
+      }
+      if (communitySubView === 'mine' && hubUser) {
+        if (communityAbort === ctrl) communityAbort = null;
+        communityStatus = 'ready';
+        if (isOpen) renderShell();
+        await refreshMyModules();
+        return;
+      }
+    }
+
+    const res = await remoteLibraryClient.listModules(
+      {
+        q: searchQuery.trim() || undefined,
+        kind: communityKindFilter !== 'all' ? communityKindFilter : undefined,
+        tag: communityTagFilter !== 'all' ? communityTagFilter : undefined,
+        sort: communitySort,
+        limit: 36,
+        cursor: append ? (communityNextCursor ?? undefined) : undefined,
+      },
+      ctrl.signal,
+    );
     if (seq !== communitySeq) return;
     if (communityAbort === ctrl) communityAbort = null;
-    const rawItems = Array.isArray(res.items) ? res.items : [];
-    communityEntries = rawItems.filter((item): item is HubModuleSummary => (
-      Boolean(item) && typeof item === 'object' &&
-      typeof item.slug === 'string' && item.slug.length > 0 &&
-      typeof item.title === 'string' &&
-      typeof item.authorHandle === 'string' &&
-      isValidVersion(item.latestVersion)
-    ));
-    starredSlugs.clear();
-    for (const item of communityEntries) {
-      if (item.viewerStarred) starredSlugs.add(item.slug);
+
+    const incoming = (Array.isArray(res.items) ? res.items : []).filter(isValidCommunitySummary);
+    if (append) {
+      const existingSlugs = new Set(communityEntries.map((x) => x.slug));
+      for (const item of incoming) {
+        if (!existingSlugs.has(item.slug)) {
+          existingSlugs.add(item.slug);
+          communityEntries.push(item);
+        }
+        if (item.viewerStarred) starredSlugs.add(item.slug);
+      }
+    } else {
+      communityEntries = incoming;
+      starredSlugs.clear();
+      for (const item of communityEntries) {
+        if (item.viewerStarred) starredSlugs.add(item.slug);
+      }
     }
+    communityNextCursor = res.nextCursor ?? null;
+    communityHasMore = Boolean(res.hasMore && communityNextCursor);
+    communityLoadingMore = false;
     communityStatus = 'ready';
     if (isOpen) {
       if (sessionChanged) renderShell();
@@ -304,68 +731,72 @@ async function refreshCommunityEntries(): Promise<void> {
   } catch (e) {
     if (seq !== communitySeq) return;
     if (communityAbort === ctrl) communityAbort = null;
+    communityLoadingMore = false;
+    const desc = describeHubError(e);
+    if (desc.isOff) {
+      communityStatus = 'off';
+      communityEntries = [];
+      communityNextCursor = null;
+      communityHasMore = false;
+      hubUser = null;
+      if (isOpen) renderShell();
+      return;
+    }
+    if (append) {
+      getPlayerBridge()?.notify(`${desc.title}: ${desc.detail}`, 'error', 4200);
+      if (isOpen) renderGridOnly();
+      return;
+    }
     communityStatus = 'error';
-    communityError = e instanceof Error ? e.message : 'Failed to load community modules.';
-    if (isOpen) renderGridOnly();
+    communityErrorTitle = desc.title;
+    communityErrorDetail = desc.detail;
+    if (isOpen) {
+      if (drawerEl?.querySelector('.rmt-hub-mode-banner') && !isHubReadOnly()) renderShell();
+      else renderGridOnly();
+    }
   }
 }
 
-async function refreshModQueue(): Promise<void> {
-  const seq = ++modQueueSeq;
-  modQueueAbort?.abort();
-  modQueueAbort = null;
-  if (!enforceHubTab()) {
-    modStatus = 'error';
-    modError = 'Hub API URL is not configured.';
-    if (isOpen) renderShell();
-    return;
+function formatQuotaBadge(user: HubUser): string {
+  const q = user.quota;
+  if (!q) return '';
+  const parts: string[] = [];
+  if (typeof q.dailyRemaining === 'number' && typeof q.dailyLimit === 'number') {
+    parts.push(`${q.dailyRemaining}/${q.dailyLimit} today`);
   }
-  const ctrl = new AbortController();
-  modQueueAbort = ctrl;
-  modStatus = 'loading';
-  modError = '';
-  renderGridOnly();
-  try {
-    await refreshHubSession();
-    if (seq !== modQueueSeq) return;
-    if (!isModerator()) {
-      modStatus = 'error';
-      modError = 'Moderator or admin sign-in required.';
-    } else {
-      const q = await remoteLibraryClient.getModQueue(ctrl.signal);
-      if (seq !== modQueueSeq) return;
-      modPending = Array.isArray(q?.pending) ? q.pending : [];
-      modReports = Array.isArray(q?.reports) ? q.reports : [];
-      modStatus = 'ready';
-    }
-  } catch (e) {
-    if (seq !== modQueueSeq) return;
-    modStatus = 'error';
-    modError = e instanceof Error ? e.message : 'Failed to load moderation queue.';
-  } finally {
-    if (modQueueAbort === ctrl) modQueueAbort = null;
+  if (typeof q.activeCount === 'number' && typeof q.maxActive === 'number') {
+    parts.push(`${q.activeCount}/${q.maxActive} active`);
   }
-  if (seq === modQueueSeq && isOpen) renderShell();
+  return parts.length > 0 ? `<span class="rmt-hub-quota-pill" title="Community upload quota">${escapeHtml(parts.join(' · '))}</span>` : '';
 }
 
 function renderCommunityAuthHtml(): string {
-  if (!remoteLibraryClient.isConfigured()) return '';
+  const mode = resolveHubMode(hubHealth);
+  if (!remoteLibraryClient.isConfigured() || mode === 'off') return '';
   if (hubUser) {
-    return `<span class="rmt-hub-auth-pill">Signed in as <strong>@${escapeHtml(hubUser.handle)}</strong> (${escapeHtml(hubUser.role)})</span><button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="hub-logout">Sign out</button>`;
+    return [
+      `<span class="rmt-hub-auth-pill"><strong>@${escapeHtml(hubUser.handle)}</strong></span>`,
+      formatQuotaBadge(hubUser),
+      `<button type="button" class="${communitySubView === 'mine' ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-action="toggle-my-modules">${communitySubView === 'mine' ? '← Public Catalog' : 'My Modules'}</button>`,
+      `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="open-account">Account</button>`,
+    ].filter(Boolean).join('');
+  }
+  if (mode === 'read_only') {
+    return `<span class="rmt-hub-auth-pill">Read-only mode</span>`;
   }
   const ghOn = hubHealth?.providers ? hubHealth.providers.github : true;
   const ggOn = hubHealth?.providers ? hubHealth.providers.google : true;
   const links: string[] = [];
   if (ghOn) {
     const gh = remoteLibraryClient.getOAuthLoginUrl('github') || '#';
-    links.push(`<a class="rmt-link-btn" href="${escapeHtml(gh)}">Sign in: GitHub</a>`);
+    links.push(`<a class="rmt-link-btn rmt-btn-xs" href="${escapeHtml(gh)}">Sign in: GitHub</a>`);
   }
   if (ggOn) {
     const gg = remoteLibraryClient.getOAuthLoginUrl('google') || '#';
-    links.push(`<a class="rmt-link-btn" href="${escapeHtml(gg)}">Google</a>`);
+    links.push(`<a class="rmt-link-btn rmt-btn-xs" href="${escapeHtml(gg)}">Google</a>`);
   }
   if (links.length === 0) {
-    return `<span class="rmt-hub-auth-pill">Read-only mode (OAuth providers not configured yet)</span>`;
+    return `<span class="rmt-hub-auth-pill">Sign-in providers offline</span>`;
   }
   return links.join('');
 }
@@ -375,8 +806,19 @@ function updateCommunityAuthStrip(): void {
   if (el) el.innerHTML = renderCommunityAuthHtml();
 }
 
+function openCommunityModuleInSandbox(slug: string, version?: number): void {
+  eventBus.emit('hub:openModule', { slug, version });
+  if (!docked) {
+    closeLibraryBrowser();
+  }
+}
+
 async function handleToggleStar(cm: HubModuleSummary): Promise<void> {
   const bridge = getPlayerBridge();
+  if (isHubReadOnly()) {
+    bridge?.notify('Stars are temporarily paused while Community Hub is in read-only mode.', 'info', 3000);
+    return;
+  }
   if (!hubUser) {
     bridge?.notify('Sign in via the Community bar to star modules.', 'info', 3000);
     return;
@@ -389,7 +831,8 @@ async function handleToggleStar(cm: HubModuleSummary): Promise<void> {
     else starredSlugs.delete(cm.slug);
     renderGridOnly();
   } catch (e) {
-    bridge?.notify(e instanceof Error ? e.message : 'Could not update star.', 'error');
+    const desc = describeHubError(e);
+    bridge?.notify(`${desc.title}: ${desc.detail}`, 'error', 3800);
   }
 }
 
@@ -404,6 +847,10 @@ function handleCopyShareLink(cm: HubModuleSummary): void {
 
 function openReportDialog(cm: HubModuleSummary): void {
   const bridge = getPlayerBridge();
+  if (isHubReadOnly()) {
+    bridge?.notify('Reporting is temporarily paused while Community Hub is in read-only mode.', 'info', 3000);
+    return;
+  }
   if (!hubUser) {
     bridge?.notify('Sign in via the Community bar to report a module.', 'info', 3000);
     return;
@@ -418,23 +865,17 @@ function openReportDialog(cm: HubModuleSummary): void {
         <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
       </div>
       <div class="rmt-modal-body">
-        <label class="rmt-field"><span>Reason</span>
+        <p class="rmt-lib-foot-muted" style="margin:0">Reports are anonymous and deduplicated per account and network. Modules are automatically quarantined for review once corroborated by multiple established accounts.</p>
+        <label class="rmt-field"><span>Policy Concern</span>
           <select data-r="reason">
-            <option value="copyright_dmca">Copyright / DMCA</option>
-            <option value="spam">Spam or duplicate</option>
-            <option value="abusive_metadata">Abusive or misleading metadata</option>
-            <option value="performance_dos">Performance / extreme voice flood</option>
-            <option value="other">Other</option>
+            ${ALLOWED_REPORT_REASONS.map((reason) => `<option value="${escapeHtml(reason)}">${escapeHtml(REPORT_REASON_LABELS[reason])}</option>`).join('')}
           </select>
-        </label>
-        <label class="rmt-field"><span>Details (plain text, optional)</span>
-          <textarea data-r="details" rows="3" maxlength="600" placeholder="Include helpful context for moderators…"></textarea>
         </label>
         <div class="rmt-pub-status" data-r="status"></div>
       </div>
       <div class="rmt-modal-foot">
         <button type="button" class="rmt-btn-sec" data-close>Cancel</button>
-        <button type="button" class="rmt-btn-danger" data-r="submit">Submit Report</button>
+        <button type="button" class="rmt-btn-danger" data-r="submit">Submit Anonymous Report</button>
       </div>
     </section>
   `;
@@ -450,16 +891,27 @@ function openReportDialog(cm: HubModuleSummary): void {
   const submitBtn = overlay.querySelector<HTMLButtonElement>('[data-r="submit"]')!;
   const statusNode = overlay.querySelector<HTMLElement>('[data-r="status"]')!;
   submitBtn.addEventListener('click', async () => {
+    const rawReason = overlay.querySelector<HTMLSelectElement>('[data-r="reason"]')!.value;
+    if (!isAllowedReportReason(rawReason)) {
+      statusNode.textContent = 'Please select a valid report reason.';
+      return;
+    }
+    const reason: HubReportReason = rawReason;
     submitBtn.disabled = true;
     statusNode.textContent = 'Submitting report…';
     try {
-      const reason = overlay.querySelector<HTMLSelectElement>('[data-r="reason"]')!.value;
-      const details = overlay.querySelector<HTMLTextAreaElement>('[data-r="details"]')!.value.trim();
-      await remoteLibraryClient.reportModule(cm.slug, reason, details, activeUser.csrfToken);
-      bridge?.notify('Report submitted for moderator review.', 'success', 3500);
+      const res = await remoteLibraryClient.reportModule(cm.slug, reason, activeUser.csrfToken);
+      if (res.quarantined) {
+        communityEntries = communityEntries.filter((x) => x.slug !== cm.slug);
+        if (isOpen) renderGridOnly();
+        bridge?.notify('Report recorded — module has been automatically quarantined.', 'success', 3800);
+      } else {
+        bridge?.notify('Report recorded. Thank you for keeping the Community Hub safe.', 'success', 3500);
+      }
       close();
     } catch (e) {
-      statusNode.textContent = e instanceof Error ? e.message : 'Report submission failed.';
+      const desc = describeHubError(e);
+      statusNode.textContent = `${desc.title}: ${desc.detail}`;
       submitBtn.disabled = false;
     }
   });
@@ -467,50 +919,208 @@ function openReportDialog(cm: HubModuleSummary): void {
   unbindStack = bindModalStack(overlay, close);
 }
 
-function renderModQueueHtml(): string {
-  const pendingHtml = modPending.length === 0
-    ? '<p class="rmt-lib-foot-muted">No pending submissions.</p>'
-    : modPending.map((item) => `
-      <div class="rmt-mod-row">
-        <div class="rmt-mod-meta">
-          <strong>${escapeHtml(item.title)}</strong>
-          <code>${escapeHtml(item.slug)} · ${escapeHtml(item.kind)} · ${escapeHtml(item.license)} · ${Number(item.note_count) || 0} notes · by @${escapeHtml(item.author_handle)}</code>
-          ${item.description ? `<div>${escapeHtml(item.description)}</div>` : ''}
-        </div>
-        <div class="rmt-mod-actions">
-          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-preview="${escapeHtml(item.slug)}" data-mod-ver="${Number(item.latest_version) || 1}">Preview Sandbox</button>
-          <button type="button" class="rmt-btn-accent rmt-btn-xs" data-mod-dec="approve" data-mod-id="${escapeHtml(item.id)}">Approve</button>
-          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-dec="unlist" data-mod-id="${escapeHtml(item.id)}">Unlist</button>
-          <button type="button" class="rmt-btn-danger rmt-btn-xs" data-mod-dec="remove" data-mod-id="${escapeHtml(item.id)}">Remove</button>
-          <button type="button" class="rmt-btn-danger rmt-btn-xs" data-mod-dec="ban_hash" data-mod-id="${escapeHtml(item.id)}">Ban SHA-256</button>
-        </div>
-      </div>
-    `).join('');
+function openAccountDialog(): void {
+  const bridge = getPlayerBridge();
+  if (!hubUser) return;
+  const activeUser = hubUser;
+  const q = activeUser.quota;
+  const quotaText = q && (typeof q.dailyRemaining === 'number' || typeof q.activeCount === 'number')
+    ? `Daily uploads remaining: ${q.dailyRemaining ?? '—'}/${q.dailyLimit ?? '—'} · Active published modules: ${q.activeCount ?? '—'}/${q.maxActive ?? '—'}`
+    : '';
 
-  const reportsHtml = modReports.length === 0
-    ? '<p class="rmt-lib-foot-muted">No open abuse or DMCA reports.</p>'
-    : modReports.map((rep) => `
-      <div class="rmt-mod-row">
-        <div class="rmt-mod-meta">
-          <strong>${escapeHtml(rep.module_title)}</strong>
-          <code>reason: ${escapeHtml(rep.reason)} · status: ${escapeHtml(rep.module_status)} · reported by @${escapeHtml(rep.reporter_handle)}</code>
-          ${rep.details ? `<div>${escapeHtml(rep.details)}</div>` : ''}
-        </div>
-        <div class="rmt-mod-actions">
-          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-preview="${escapeHtml(rep.module_slug)}" data-mod-ver="${Number(rep.module_version) || 1}">Preview Sandbox</button>
-          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-mod-dismiss="${escapeHtml(rep.id)}">Dismiss Report</button>
-          <button type="button" class="rmt-btn-danger rmt-btn-xs" data-mod-dec="remove" data-mod-id="${escapeHtml(rep.module_id)}">Remove Module</button>
-          <button type="button" class="rmt-btn-danger rmt-btn-xs" data-mod-dec="ban_hash" data-mod-id="${escapeHtml(rep.module_id)}">Ban SHA-256</button>
-        </div>
+  const overlay = document.createElement('div');
+  overlay.className = 'rmt-modal-backdrop open';
+  overlay.innerHTML = `
+    <section class="rmt-modal-card" role="dialog" aria-modal="true" aria-label="Community Hub Account">
+      <div class="rmt-modal-head">
+        <h3>Community Account</h3>
+        <button type="button" class="rmt-close-x" data-close aria-label="Close">×</button>
       </div>
-    `).join('');
+      <div class="rmt-modal-body">
+        <div class="rmt-preflight-box">
+          <div>Musical pseudonym: <strong>@${escapeHtml(activeUser.handle)}</strong></div>
+          ${quotaText ? `<div class="rmt-lib-foot-muted" style="margin-top:4px">${escapeHtml(quotaText)}</div>` : ''}
+        </div>
+        <div class="rmt-preflight-box">
+          <strong>Zero-PII Privacy Guarantee</strong>
+          <div class="rmt-lib-foot-muted" style="margin-top:4px">RMT Compose stores zero email addresses, zero real names, and zero OAuth profile URLs. Your sign-in provider ID is hashed one-way solely to derive your musical pseudonym <code>@${escapeHtml(activeUser.handle)}</code>.</div>
+        </div>
+        <div class="rmt-preflight-box" style="border-color:rgba(248,113,113,0.38)">
+          <strong>Delete Account &amp; All Published Modules</strong>
+          <div class="rmt-lib-foot-muted" style="margin-top:4px">Immediately deletes your pseudonym record, active sessions, stars, and every module you have published to the Community Hub. Note: deleting an account enforces a 24-hour anti-abuse re-upload cooldown on that identity hash.</div>
+          <div style="margin-top:8px">
+            <button type="button" class="rmt-btn-danger" data-acc="delete">Delete Account &amp; All Published Modules…</button>
+          </div>
+        </div>
+        <div class="rmt-pub-status" data-acc="status"></div>
+      </div>
+      <div class="rmt-modal-foot">
+        <button type="button" class="rmt-btn-sec" data-acc="logout">Sign Out</button>
+        <button type="button" class="rmt-btn-sec" data-close>Close</button>
+      </div>
+    </section>
+  `;
+  let unbindStack: (() => void) | null = null;
+  const close = () => {
+    unbindStack?.();
+    unbindStack = null;
+    overlay.remove();
+  };
+  overlay.addEventListener('click', (ev) => {
+    if (ev.target === overlay || (ev.target as HTMLElement).closest('[data-close]')) close();
+  });
+  const statusEl = overlay.querySelector<HTMLElement>('[data-acc="status"]')!;
+  const logoutBtn = overlay.querySelector<HTMLButtonElement>('[data-acc="logout"]')!;
+  const deleteBtn = overlay.querySelector<HTMLButtonElement>('[data-acc="delete"]')!;
 
+  logoutBtn.addEventListener('click', async () => {
+    logoutBtn.disabled = true;
+    statusEl.textContent = 'Signing out…';
+    try {
+      await remoteLibraryClient.logout(activeUser.csrfToken);
+      hubUser = null;
+      starredSlugs.clear();
+      myModulesEntries = [];
+      communitySubView = 'catalog';
+      close();
+      if (isOpen) renderShell();
+      bridge?.notify('Signed out of Community Hub.', 'info', 2400);
+    } catch (e) {
+      const desc = describeHubError(e);
+      statusEl.textContent = `${desc.title}: ${desc.detail}`;
+      logoutBtn.disabled = false;
+    }
+  });
+
+  deleteBtn.addEventListener('click', async () => {
+    const confirmed = await openConfirmModal({
+      title: 'Delete Account & All Published Modules?',
+      bodyHtml: `<p style="margin:0;line-height:1.45">Permanently delete <strong>@${escapeHtml(activeUser.handle)}</strong> and remove all of your published CC0 modules from the Community Hub? A <strong>24-hour anti-abuse re-upload cooldown</strong> applies after account deletion. This action cannot be undone.</p>`,
+      confirmLabel: 'Permanently Delete Account',
+      danger: true,
+    });
+    if (!confirmed) return;
+    deleteBtn.disabled = true;
+    logoutBtn.disabled = true;
+    statusEl.textContent = 'Deleting account and all published modules…';
+    try {
+      await remoteLibraryClient.deleteAccount(activeUser.csrfToken);
+      hubUser = null;
+      starredSlugs.clear();
+      myModulesEntries = [];
+      communitySubView = 'catalog';
+      close();
+      if (isOpen) {
+        renderShell();
+        void refreshCommunityEntries({ append: false });
+      }
+      bridge?.notify('Account and all published modules permanently deleted.', 'success', 4200);
+    } catch (e) {
+      const desc = describeHubError(e);
+      statusEl.textContent = `${desc.title}: ${desc.detail}`;
+      deleteBtn.disabled = false;
+      logoutBtn.disabled = false;
+    }
+  });
+
+  document.body.appendChild(overlay);
+  unbindStack = bindModalStack(overlay, close);
+}
+
+async function handleDeleteMyModule(item: HubModuleSummary): Promise<void> {
+  if (!hubUser) return;
+  const activeUser = hubUser;
+  const confirmed = await openConfirmModal({
+    title: 'Delete Published Module?',
+    bodyHtml: `<p style="margin:0;line-height:1.45">Permanently remove <strong>${escapeHtml(item.title)}</strong> (<code>${escapeHtml(item.slug)}</code>) from the Community Hub?</p>`,
+    confirmLabel: 'Delete Module',
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await remoteLibraryClient.deleteModule(item.slug, activeUser.csrfToken);
+    myModulesEntries = myModulesEntries.filter((x) => x.slug !== item.slug);
+    communityEntries = communityEntries.filter((x) => x.slug !== item.slug);
+    if (hubUser?.quota && typeof hubUser.quota.activeCount === 'number') {
+      hubUser.quota.activeCount = Math.max(0, hubUser.quota.activeCount - 1);
+    }
+    if (isOpen) {
+      updateCommunityAuthStrip();
+      renderGridOnly();
+    }
+    getPlayerBridge()?.notify(`Deleted "${item.title}" from Community Hub.`, 'success', 3000);
+  } catch (e) {
+    const desc = describeHubError(e);
+    getPlayerBridge()?.notify(`${desc.title}: ${desc.detail}`, 'error', 4000);
+  }
+}
+
+function renderMyModulesHtml(): string {
+  if (myModulesStatus === 'loading') {
+    return `<div class="rmt-lib-empty">Loading your published modules…</div>`;
+  }
+  if (myModulesStatus === 'error') {
+    return `
+      <div class="rmt-lib-empty">
+        <strong>${escapeHtml(myModulesError)}</strong>
+        <div style="margin-top:10px"><button type="button" class="rmt-btn-sec" data-action="refresh-my-modules">Retry</button></div>
+      </div>
+    `;
+  }
+  if (myModulesEntries.length === 0) {
+    return `
+      <div class="rmt-lib-empty">
+        <strong>You have not published any community modules yet.</strong>
+        <p>Compose a piece or ratio module in your workspace and click <strong>Publish Piece…</strong> to share it under CC0-1.0.</p>
+      </div>
+    `;
+  }
+  const playingId = getAuditioningId();
   return `
-    <div class="rmt-mod-panel">
-      <h4>Pending Submissions (${modPending.length})</h4>
-      ${pendingHtml}
-      <h4>Open Reports (${modReports.length})</h4>
-      ${reportsHtml}
+    <div class="rmt-my-modules-list">
+      ${myModulesEntries.map((item) => {
+        const ver = isValidVersion(item.latestVersion) ? item.latestVersion : 1;
+        const audId = `myhub:${item.slug}@v${ver}`;
+        const playing = playingId === audId;
+        const allowedTags = filterAllowedPublicTags(item.tags);
+        const isPublished = item.status === 'published';
+        const statusLabel = item.status === 'quarantined' ? 'quarantined' : 'published';
+        const durText = formatDurationBadge(item.stats?.durationSec);
+        const maxPoly = Number(item.stats?.maxPolyphony) || 1;
+        const privateLabel = typeof item.privateTitle === 'string' && item.privateTitle.trim()
+          ? item.privateTitle.trim()
+          : '';
+        const privateNotes = typeof item.privateNotes === 'string' && item.privateNotes.trim()
+          ? item.privateNotes.trim()
+          : '';
+        return `
+          <div class="rmt-my-mod-card">
+            <div class="rmt-comm-wheel-wrap">${renderRatioWheelSvg(item.stats?.pitchClassesCents, 'rgba(56,189,248,0.88)')}</div>
+            <div class="rmt-my-mod-body">
+              <div class="rmt-my-mod-head">
+                <strong>${escapeHtml(item.title)}</strong>
+                <span class="rmt-drift-pill ${isPublished ? 'ok' : 'warn'}">${escapeHtml(statusLabel)}</span>
+                <span class="rmt-lib-card-badge">CC0</span>
+                <span class="rmt-lib-card-badge">v${ver}</span>
+              </div>
+              <div class="rmt-comm-stats-line">${escapeHtml(durText)} · ${Number(item.noteCount) || 0} notes · ${maxPoly}v poly · ★ ${Number(item.starsCount) || 0}</div>
+              ${allowedTags.length > 0 ? `<div class="rmt-comm-tags">${allowedTags.map((t) => `<span class="rmt-comm-tag">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
+              ${(privateLabel || privateNotes) ? `
+                <div class="rmt-private-note-box">
+                  <span class="rmt-private-pill">Private to you</span>
+                  <span>${escapeHtml(privateLabel)}${privateLabel && privateNotes ? ' — ' : ''}${escapeHtml(privateNotes)}</span>
+                </div>
+              ` : ''}
+            </div>
+            <div class="rmt-my-mod-actions">
+              <button type="button" class="rmt-btn-sec rmt-btn-xs" data-my-audition="${escapeHtml(item.slug)}" data-my-ver="${ver}">${playing ? '■ Stop' : '▶ Audition'}</button>
+              <button type="button" class="rmt-btn-sec rmt-btn-xs" data-my-preview="${escapeHtml(item.slug)}" data-my-ver="${ver}">Preview Sandbox</button>
+              <button type="button" class="rmt-btn-sec rmt-btn-xs" data-my-share="${escapeHtml(item.slug)}" data-my-ver="${ver}" ${isPublished ? '' : 'disabled title="Quarantined modules cannot be shared publicly"'}>Share /?m= Link</button>
+              <button type="button" class="rmt-btn-danger rmt-btn-xs" data-my-delete="${escapeHtml(item.slug)}">Delete</button>
+            </div>
+          </div>
+        `;
+      }).join('')}
     </div>
   `;
 }
@@ -639,25 +1249,27 @@ function buildCards(tabOverride?: BrowserTab): UnifiedCard[] {
     }
   }
 
-  if (tab === 'community' && remoteLibraryClient.isConfigured()) {
+  if (tab === 'community' && communitySubView === 'catalog' && communityStatus === 'ready') {
     for (const cm of communityEntries) {
-      if (!cm || typeof cm.slug !== 'string' || typeof cm.title !== 'string' || !isValidVersion(cm.latestVersion)) continue;
+      if (!isValidCommunitySummary(cm)) continue;
       const ver = cm.latestVersion;
-      const author = typeof cm.authorHandle === 'string' ? cm.authorHandle : 'unknown';
-      const license = typeof cm.license === 'string' && cm.license.trim() ? cm.license : '?';
-      const desc = typeof cm.description === 'string' ? cm.description : '';
-      const tags = Array.isArray(cm.tags) ? cm.tags.filter((t): t is string => typeof t === 'string') : [];
-      const stats = cm.stats && typeof cm.stats === 'object' ? cm.stats : null;
+      const author = cm.authorHandle || 'unknown';
+      const allowedTags = filterAllowedPublicTags(cm.tags);
+      const durText = formatDurationBadge(cm.stats?.durationSec);
+      const noteCount = Number(cm.noteCount) || 0;
+      const maxPoly = Number(cm.stats?.maxPolyphony) || 1;
+      const starsCount = Number(cm.starsCount) || 0;
+      const safeKind = isAllowedPublicKind(cm.kind) ? cm.kind : 'module';
       cards.push({
         id: `hub:${cm.slug}@v${ver}`,
         pinId: `pin:hub:${cm.slug}@v${ver}`,
         kind: 'community',
         title: cm.title,
-        subtitle: `by @${author} · ${Number(cm.noteCount) || 0} notes · ★${Number(cm.starsCount) || 0}`,
-        badge: license.replace('-1.0', '').replace('-4.0', ''),
+        subtitle: `@${author} · ${durText} · ${noteCount} notes · ${maxPoly}v · ★ ${starsCount}`,
+        badge: 'CC0',
         accent: 'rgba(56,189,248,0.85)',
-        searchText: `${cm.title} ${desc} ${author} ${tags.join(' ')}`.toLowerCase(),
-        note: desc + (stats?.heavyWarning ? ` [Heavy: ${Number(stats.maxPolyphony) || 0} max voices]` : ''),
+        searchText: `${cm.title} ${author} ${safeKind} ${allowedTags.join(' ')}`.toLowerCase(),
+        note: `${KIND_LABELS[safeKind]} · ${PUBLIC_HUB_LICENSE} · ${durText} · ${noteCount} notes · peak polyphony ${maxPoly}`,
         community: cm,
       });
     }
@@ -860,6 +1472,10 @@ function toPinTile(card: UnifiedCard, scoreCache?: InputScore): PinnedTile {
 async function insertCard(card: UnifiedCard): Promise<void> {
   const bridge = getPlayerBridge();
   if (!bridge) return;
+  if (bridge.getSandboxState() !== null) {
+    bridge.notify('Sandbox preview is read-only — Copy into My Workspace to edit.', 'info', 2600);
+    return;
+  }
   try {
     const compiled = await compileCardScore(card);
     if (!compiled) {
@@ -902,30 +1518,26 @@ async function safeAuditionCard(card: UnifiedCard): Promise<void> {
 async function openCardAsPiece(card: UnifiedCard): Promise<void> {
   const bridge = getPlayerBridge();
   if (!bridge) return;
+  if (card.community) {
+    openCommunityModuleInSandbox(card.community.slug, card.community.latestVersion);
+    return;
+  }
   try {
     const compiled = await compileCardScore(card);
     if (!compiled) return;
-    if (!card.community) {
-      const existingNotes = bridge.getModule()?.notes ?? {};
-      const existingCount = Object.keys(existingNotes).filter((k) => Number(k) !== 0).length;
-      const inSandbox = bridge.getSandboxState() !== null;
-      if ((inSandbox || existingCount > 0) && typeof window !== 'undefined') {
-        const ok = window.confirm(`Replace your current workspace piece with "${card.title}"? (Undo will remain available during this session.)`);
-        if (!ok) return;
-      }
+    const existingNotes = bridge.getModule()?.notes ?? {};
+    const existingCount = Object.keys(existingNotes).filter((k) => Number(k) !== 0).length;
+    const inSandbox = bridge.getSandboxState() !== null;
+    if (inSandbox || existingCount > 0) {
+      const ok = await openConfirmModal({
+        title: 'Open Piece in Workspace?',
+        bodyHtml: `<p style="margin:0;line-height:1.45">Replace your current workspace piece with <strong>${escapeHtml(card.title)}</strong>? Undo remains available during this session.</p>`,
+        confirmLabel: 'Open Piece',
+      });
+      if (!ok) return;
     }
     recordRecentItem(card.id);
-    if (card.community) {
-      await bridge.loadScoreObject(compiled.score, card.title, {
-        slug: card.community.slug,
-        version: card.community.latestVersion,
-        title: card.community.title,
-        author: card.community.authorHandle,
-        license: card.community.license,
-      });
-    } else {
-      await bridge.loadScoreObject(compiled.score, card.title);
-    }
+    await bridge.loadScoreObject(compiled.score, card.title);
     closeLibraryBrowser();
   } catch (e) {
     bridge.notify(e instanceof Error ? e.message : 'Open failed.', 'error');
@@ -1063,43 +1675,106 @@ function renderFacetsStrip(): string {
     `;
   }
   if (activeTab === 'local') {
-    const hubEnabled = remoteLibraryClient.isConfigured();
     return `
       <div class="rmt-lib-facets rmt-lib-local-bar">
         <button type="button" class="rmt-btn-accent" data-action="save-current">+ Save Current Piece / Module</button>
         <button type="button" class="rmt-btn-sec" data-action="upload-local">Upload JSON Safely…</button>
-        ${hubEnabled ? '<button type="button" class="rmt-btn-sec" data-action="open-publish">Publish to Community…</button>' : ''}
+        <button type="button" class="rmt-btn-sec" data-action="open-publish">Publish to Community…</button>
         <input type="file" accept=".json,application/json" data-role="local-file-input" style="display:none">
       </div>
     `;
   }
   if (activeTab === 'community') {
-    if (!remoteLibraryClient.isConfigured()) return '';
-    const url = getHubApiBaseUrl() ?? '';
+    const mode = resolveHubMode(hubHealth);
+    const readOnly = mode === 'read_only';
+    const isOff = !remoteLibraryClient.isConfigured() || communityStatus === 'off' || mode === 'off';
     const customOverride = hasCustomHubApiOverride();
+    if (isOff) {
+      return customOverride ? `
+        <div class="rmt-lib-facets rmt-lib-local-bar">
+          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="reset-hub-url" title="Clear custom hub URL override">Reset Custom Hub URL ×</button>
+          <button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="refresh-hub">Retry Connection</button>
+        </div>
+      ` : '';
+    }
     return `
       <div class="rmt-lib-facets rmt-lib-local-bar">
-        <button type="button" class="rmt-btn-accent" data-action="open-publish">Publish Safely…</button>
-        <button type="button" class="rmt-btn-sec" data-action="refresh-hub">Refresh</button>
-        <input type="url" class="rmt-lib-hub-url" data-role="hub-url" value="${escapeHtml(url)}" placeholder="Hub API URL (e.g. https://hub.rmt.world/api/v1)">
+        <button type="button" class="rmt-btn-accent" data-action="open-publish" ${readOnly ? 'disabled title="Uploads are temporarily paused in read-only mode"' : ''}>Publish Piece…</button>
+        ${communitySubView === 'catalog' ? `
+          <div class="rmt-seg" title="Community catalog sort order">
+            <button type="button" data-comm-sort="popular" class="${communitySort === 'popular' ? 'active' : ''}">★ Popular</button>
+            <button type="button" data-comm-sort="newest" class="${communitySort === 'newest' ? 'active' : ''}">Newest</button>
+          </div>
+          <select class="rmt-lib-select" data-role="comm-kind" aria-label="Filter community modules by kind">
+            <option value="all" ${communityKindFilter === 'all' ? 'selected' : ''}>All kinds</option>
+            ${ALLOWED_PUBLIC_KINDS.map((k) => `<option value="${k}" ${communityKindFilter === k ? 'selected' : ''}>${escapeHtml(KIND_LABELS[k])}</option>`).join('')}
+          </select>
+          <select class="rmt-lib-select" data-role="comm-tag" aria-label="Filter community modules by tag">
+            <option value="all" ${communityTagFilter === 'all' ? 'selected' : ''}>Any tag</option>
+            <optgroup label="Tuning">
+              ${PUBLIC_TAG_GROUPS.tuning.map((t) => `<option value="${t}" ${communityTagFilter === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
+            </optgroup>
+            <optgroup label="Texture">
+              ${PUBLIC_TAG_GROUPS.texture.map((t) => `<option value="${t}" ${communityTagFilter === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
+            </optgroup>
+            <optgroup label="Form">
+              ${PUBLIC_TAG_GROUPS.form.map((t) => `<option value="${t}" ${communityTagFilter === t ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
+            </optgroup>
+          </select>
+        ` : `<span class="rmt-facet-lbl">Viewing Your Published Modules</span>`}
+        <button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="refresh-hub">Refresh</button>
         ${customOverride ? '<button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="reset-hub-url" title="Clear local hub URL override">Custom hub ×</button>' : ''}
-        <button type="button" class="rmt-btn-sec" data-action="save-hub-url">Connect</button>
         <span class="rmt-hub-auth-strip" data-role="hub-auth-strip">${renderCommunityAuthHtml()}</span>
       </div>
-    `;
-  }
-  if (activeTab === 'mod') {
-    return `
-      <div class="rmt-lib-facets rmt-lib-local-bar">
-        <button type="button" class="rmt-btn-sec" data-action="refresh-mod">Refresh Queue</button>
-        <span class="rmt-hub-auth-strip" data-role="hub-auth-strip">${renderCommunityAuthHtml()}</span>
-      </div>
+      ${readOnly ? `<div class="rmt-hub-mode-banner" role="status">Read-only mode: browsing and sandbox preview are active; new uploads, stars, and reports are temporarily paused.</div>` : ''}
     `;
   }
   return '';
 }
 
+function renderCommunityCardHtml(c: UnifiedCard, playingId: string | null): string {
+  const cm = c.community!;
+  const playing = playingId === c.id;
+  const sel = selectedCardId === c.id;
+  const readOnly = isHubReadOnly();
+  const starred = starredSlugs.has(cm.slug);
+  const allowedTags = filterAllowedPublicTags(cm.tags);
+  const durText = formatDurationBadge(cm.stats?.durationSec);
+  const noteCount = Number(cm.noteCount) || 0;
+  const maxPoly = Number(cm.stats?.maxPolyphony) || 1;
+  const starsCount = Number(cm.starsCount) || 0;
+  return `
+    <div class="rmt-lib-card rmt-comm-card ${sel ? 'selected' : ''}" data-card-id="${escapeHtml(c.id)}" tabindex="0" style="--card-accent:${escapeHtml(safeCssAccent(c.accent))}">
+      <div class="rmt-comm-card-main">
+        <div class="rmt-comm-wheel-wrap">${renderRatioWheelSvg(cm.stats?.pitchClassesCents, c.accent)}</div>
+        <div class="rmt-comm-card-meta">
+          <div class="rmt-lib-card-top">
+            <div class="rmt-comm-badges">
+              <span class="rmt-lib-card-badge">CC0</span>
+              <span class="rmt-comm-author">@${escapeHtml(cm.authorHandle)}</span>
+            </div>
+            <span class="rmt-comm-stars" title="${starsCount} star${starsCount === 1 ? '' : 's'}">★ ${starsCount}</span>
+          </div>
+          <div class="rmt-lib-card-title">${escapeHtml(cm.title)}</div>
+          <div class="rmt-comm-stats-line">${escapeHtml(durText)} · ${noteCount} notes · ${maxPoly}v poly</div>
+        </div>
+      </div>
+      ${allowedTags.length > 0 ? `<div class="rmt-comm-tags">${allowedTags.map((t) => `<span class="rmt-comm-tag">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
+      <div class="rmt-comm-card-actions">
+        <button type="button" class="rmt-btn-accent rmt-btn-xs" data-act="preview" title="Open in zero-write Read-Only Sandbox Preview">Preview</button>
+        <button type="button" class="rmt-mini-btn ${playing ? 'playing' : ''}" data-act="play" title="Isolated safe audition" aria-label="Audition ${escapeHtml(cm.title)}">${playing ? '■' : '▶'}</button>
+        <button type="button" class="rmt-mini-btn ${starred ? 'pinned' : ''}" data-act="star" ${readOnly ? 'disabled title="Stars paused in read-only mode"' : `title="${starred ? 'Remove star' : 'Star module'}"`} aria-label="Star ${escapeHtml(cm.title)}">${starred ? '★' : '☆'}</button>
+        <button type="button" class="rmt-mini-btn" data-act="share" title="Copy /?m= share link" aria-label="Share ${escapeHtml(cm.title)}">🔗</button>
+        <button type="button" class="rmt-mini-btn" data-act="report" ${readOnly ? 'disabled title="Reports paused in read-only mode"' : 'title="Report policy concern"'} aria-label="Report ${escapeHtml(cm.title)}">⚑</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderCardHtml(c: UnifiedCard, pinnedSet: Set<string>, playingId: string | null): string {
+  if (c.community) {
+    return renderCommunityCardHtml(c, playingId);
+  }
   const pinned = pinnedSet.has(c.pinId);
   const playing = playingId === c.id;
   const sel = selectedCardId === c.id;
@@ -1108,7 +1783,6 @@ function renderCardHtml(c: UnifiedCard, pinnedSet: Set<string>, playingId: strin
       <div class="rmt-lib-card-top">
         <span class="rmt-lib-card-badge">${escapeHtml(c.badge)}</span>
         <div class="rmt-lib-card-btns">
-          ${c.community ? `<button type="button" class="rmt-mini-btn ${starredSlugs.has(c.community.slug) ? 'pinned' : ''}" data-act="star" title="${starredSlugs.has(c.community.slug) ? 'Remove star' : 'Star module'}" aria-label="Star ${escapeHtml(c.title)}">${starredSlugs.has(c.community.slug) ? '★' : '☆'}</button>` : ''}
           <button type="button" class="rmt-mini-btn ${playing ? 'playing' : ''}" data-act="play" title="Audition anchored to ${escapeHtml(getTargetLabel())}" aria-label="Audition ${escapeHtml(c.title)}">${playing ? '■' : '▶'}</button>
           <button type="button" class="rmt-mini-btn ${pinned ? 'pinned' : ''}" data-act="pin" title="${pinned ? 'Unpin from top bar' : 'Pin to top bar'}" aria-label="Pin ${escapeHtml(c.title)}">📌</button>
           <button type="button" class="rmt-mini-btn rmt-mini-add" data-act="insert" title="Insert onto ${escapeHtml(getTargetLabel())}" aria-label="Insert ${escapeHtml(c.title)}">＋</button>
@@ -1131,38 +1805,64 @@ function renderGridOnly(): void {
   if (!grid) return;
 
   if (activeTab === 'community') {
-    if (communityStatus === 'unconfigured') {
-      grid.innerHTML = `<div class="rmt-lib-empty">
-        <strong>Community Hub ready to connect.</strong>
-        <p>Enter your deployed Cloudflare Worker API URL above (<code>worker/</code> is included in this repository with D1, R2, OAuth, Turnstile, and fuel-capped canonical validation), or use <strong>My Library</strong> to save and safely validate local uploads offline.</p>
+    if (!remoteLibraryClient.isConfigured() || communityStatus === 'off' || resolveHubMode(hubHealth) === 'off') {
+      filteredCache = [];
+      grid.innerHTML = `<div class="rmt-lib-empty rmt-hub-status-card" role="status">
+        <p style="margin:0;font-size:13.5px;color:var(--v3-text)">Community Hub is currently offline. Built-in harmony modules and your local browser library remain fully available.</p>
+        ${remoteLibraryClient.isConfigured() ? `<div style="margin-top:12px"><button type="button" class="rmt-btn-sec" data-action="refresh-hub">Retry</button></div>` : ''}
       </div>`;
-      if (countEl) countEl.textContent = 'Offline / unconfigured';
+      if (countEl) countEl.textContent = 'Offline';
+      renderFooter();
+      return;
+    }
+    if (communitySubView === 'mine' && hubUser) {
+      filteredCache = [];
+      grid.innerHTML = renderMyModulesHtml();
+      if (countEl) {
+        countEl.textContent = myModulesStatus === 'ready'
+          ? `${myModulesEntries.length} module${myModulesEntries.length === 1 ? '' : 's'}`
+          : 'My Modules';
+      }
+      renderFooter();
       return;
     }
     if (communityStatus === 'loading') {
+      filteredCache = [];
       grid.innerHTML = `<div class="rmt-lib-empty">Loading verified community modules…</div>`;
       if (countEl) countEl.textContent = '…';
+      renderFooter();
       return;
     }
     if (communityStatus === 'error') {
-      grid.innerHTML = `<div class="rmt-lib-empty">Could not reach Community Hub: ${escapeHtml(communityError)}</div>`;
-      if (countEl) countEl.textContent = 'Error';
+      filteredCache = [];
+      grid.innerHTML = `<div class="rmt-lib-empty rmt-hub-status-card" role="alert">
+        <strong>${escapeHtml(communityErrorTitle || 'Could not reach Community Hub')}</strong>
+        <p style="margin:6px 0 12px">${escapeHtml(communityErrorDetail)}</p>
+        <button type="button" class="rmt-btn-sec" data-action="refresh-hub">Retry</button>
+      </div>`;
+      if (countEl) countEl.textContent = 'Unavailable';
+      renderFooter();
       return;
     }
-  }
 
-  if (activeTab === 'mod') {
-    filteredCache = [];
-    if (modStatus === 'loading') {
-      grid.innerHTML = `<div class="rmt-lib-empty">Loading moderation queue…</div>`;
-      if (countEl) countEl.textContent = '…';
-    } else if (modStatus === 'error') {
-      grid.innerHTML = `<div class="rmt-lib-empty">${escapeHtml(modError)}</div>`;
-      if (countEl) countEl.textContent = 'Restricted';
-    } else {
-      grid.innerHTML = renderModQueueHtml();
-      if (countEl) countEl.textContent = `${modPending.length} pending · ${modReports.length} reports`;
+    filteredCache = buildCards('community');
+    if (countEl) {
+      countEl.textContent = `${filteredCache.length}${communityHasMore ? '+' : ''} module${filteredCache.length === 1 ? '' : 's'}`;
     }
+    if (filteredCache.length === 0) {
+      grid.innerHTML = `<div class="rmt-lib-empty">No community modules match your current filters.</div>`;
+      renderFooter();
+      return;
+    }
+    if (!selectedCardId || !filteredCache.some((c) => c.id === selectedCardId)) {
+      selectedCardId = filteredCache[0].id;
+    }
+    const pinnedSet = new Set(loadPinnedTiles().map((p) => p.id));
+    const playingId = getAuditioningId();
+    grid.innerHTML = filteredCache.map((c) => renderCardHtml(c, pinnedSet, playingId)).join('')
+      + (communityHasMore
+        ? `<div class="rmt-lib-more-wrap"><button type="button" class="rmt-btn-sec" data-action="load-more-hub" ${communityLoadingMore ? 'disabled' : ''}>${communityLoadingMore ? 'Loading more…' : 'Load More'}</button></div>`
+        : '');
     renderFooter();
     return;
   }
@@ -1213,6 +1913,8 @@ function renderFooter(): void {
   const canOpenFull = card.kind === 'shipped' || card.kind === 'local' || card.kind === 'community';
   const canDelete = card.kind === 'local';
   const playing = getAuditioningId() === card.id;
+  const readOnly = isHubReadOnly();
+  const inSandbox = getPlayerBridge()?.getSandboxState() !== null;
 
   foot.innerHTML = `
     <div class="rmt-lib-foot-info">
@@ -1227,12 +1929,12 @@ function renderFooter(): void {
     <div class="rmt-lib-foot-actions">
       <button type="button" class="rmt-btn-sec" data-foot="play">${playing ? '■ Stop' : '▶ Audition'}</button>
       <button type="button" class="rmt-btn-sec" data-foot="pin">${pinned ? 'Unpin' : '📌 Pin to Bar'}</button>
-      ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="star">${starredSlugs.has(card.community.slug) ? '★' : '☆'} ${Number(card.community.starsCount) || 0}</button>` : ''}
-      ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="copy-link">Copy Link</button>` : ''}
-      ${card.community ? `<button type="button" class="rmt-btn-danger" data-foot="report">Report</button>` : ''}
-      ${canOpenFull ? `<button type="button" class="rmt-btn-sec" data-foot="open">${card.kind === 'community' ? 'Preview Sandbox' : 'Open Piece'}</button>` : ''}
+      ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="star" ${readOnly ? 'disabled title="Stars paused in read-only mode"' : ''}>${starredSlugs.has(card.community.slug) ? '★' : '☆'} ${Number(card.community.starsCount) || 0}</button>` : ''}
+      ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="copy-link">Share /?m= Link</button>` : ''}
+      ${card.community ? `<button type="button" class="rmt-btn-danger" data-foot="report" ${readOnly ? 'disabled title="Reports paused in read-only mode"' : ''}>Report</button>` : ''}
+      ${canOpenFull ? `<button type="button" class="${card.kind === 'community' ? 'rmt-btn-accent' : 'rmt-btn-sec'}" data-foot="open">${card.kind === 'community' ? 'Preview Sandbox' : 'Open Piece'}</button>` : ''}
       ${canDelete ? `<button type="button" class="rmt-btn-danger" data-foot="delete">Delete</button>` : ''}
-      <button type="button" class="rmt-btn-accent" data-foot="insert">Insert → ${escapeHtml(getTargetLabel())}</button>
+      ${card.kind === 'community' && inSandbox ? '' : `<button type="button" class="${card.kind === 'community' ? 'rmt-btn-sec' : 'rmt-btn-accent'}" data-foot="insert" ${inSandbox ? 'disabled title="Sandbox preview is read-only"' : ''}>Insert → ${escapeHtml(getTargetLabel())}</button>`}
     </div>
   `;
 }
@@ -1243,7 +1945,6 @@ function renderShell(): void {
     clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
   }
-  const hubEnabled = enforceHubTab();
   const tabs: Array<[BrowserTab, string]> = [
     ['progressions', `Progressions (${PROGRESSION_CATALOG.length})`],
     ['chords', `Chords (${CHORD_SHAPES.length})`],
@@ -1252,8 +1953,7 @@ function renderShell(): void {
     ['scale-systems', 'Scales'],
     ['custom', 'Pieces'],
     ['local', `My Library (${localEntries.length})`],
-    ...(hubEnabled ? [['community', 'Community'] as [BrowserTab, string]] : []),
-    ...(hubEnabled && isModerator() ? [['mod', `Mod Queue (${modPending.length + modReports.length})`] as [BrowserTab, string]] : []),
+    ['community', 'Community'],
     ['all', 'All'],
   ];
 
@@ -1302,9 +2002,27 @@ function bindShellEvents(): void {
     searchDebounceTimer = setTimeout(() => {
       searchDebounceTimer = null;
       if (!isOpen) return;
-      if (activeTab === 'community' && remoteLibraryClient.isConfigured()) void refreshCommunityEntries();
-      else renderGridOnly();
-    }, 80);
+      if (activeTab === 'community') {
+        if (remoteLibraryClient.isConfigured() && communityStatus !== 'off' && communitySubView === 'catalog') {
+          void refreshCommunityEntries({ append: false });
+        } else {
+          renderGridOnly();
+        }
+      } else {
+        renderGridOnly();
+      }
+    }, 120);
+  });
+
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="comm-kind"]')?.addEventListener('change', (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    communityKindFilter = val === 'all' ? 'all' : (isAllowedPublicKind(val) ? val : 'all');
+    void refreshCommunityEntries({ append: false });
+  });
+  drawerEl.querySelector<HTMLSelectElement>('[data-role="comm-tag"]')?.addEventListener('change', (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    communityTagFilter = val === 'all' ? 'all' : (ALLOWED_PUBLIC_TAG_SET.has(val) ? (val as PublicHubTag) : 'all');
+    void refreshCommunityEntries({ append: false });
   });
 
   drawerEl.querySelector<HTMLSelectElement>('[data-role="sort"]')?.addEventListener('change', (e) => {
@@ -1424,90 +2142,104 @@ function bindDrawerClickOnce(el: HTMLElement): void {
       renderGridOnly();
       return;
     }
+    if (target.dataset.action === 'load-more-hub') {
+      if (!communityLoadingMore && communityHasMore && communityNextCursor) {
+        void refreshCommunityEntries({ append: true });
+      }
+      return;
+    }
+    if (target.dataset.commSort) {
+      const nextSort = target.dataset.commSort === 'newest' ? 'newest' : 'popular';
+      if (communitySort !== nextSort) {
+        communitySort = nextSort;
+        renderShell();
+        void refreshCommunityEntries({ append: false });
+      }
+      return;
+    }
     if (target.dataset.action === 'upload-local') {
       el.querySelector<HTMLInputElement>('[data-role="local-file-input"]')?.click();
       return;
     }
     if (target.dataset.action === 'open-publish') {
-      if (!remoteLibraryClient.isConfigured()) return;
+      if (isHubReadOnly()) {
+        getPlayerBridge()?.notify('Uploads are temporarily paused while Community Hub is in read-only mode.', 'info', 3000);
+        return;
+      }
       eventBus.emit('hub:openPublish');
       return;
     }
     if (target.dataset.action === 'refresh-hub') {
-      void refreshCommunityEntries();
+      if (communitySubView === 'mine' && hubUser) void refreshMyModules();
+      else void refreshCommunityEntries({ append: false });
       return;
     }
-    if (target.dataset.action === 'refresh-mod') {
-      void refreshModQueue();
+    if (target.dataset.action === 'refresh-my-modules') {
+      void refreshMyModules();
       return;
     }
-    if (target.dataset.action === 'hub-logout') {
+    if (target.dataset.action === 'toggle-my-modules') {
       if (!hubUser) return;
-      try {
-        await remoteLibraryClient.logout(hubUser.csrfToken);
-        hubUser = null;
-        starredSlugs.clear();
-        if (activeTab === 'mod') activeTab = 'community';
-        renderShell();
-        getPlayerBridge()?.notify('Signed out of Community Hub.', 'info', 2200);
-      } catch (err) {
-        getPlayerBridge()?.notify(err instanceof Error ? err.message : 'Sign-out failed.', 'error');
-      }
-      return;
-    }
-    if (target.dataset.modPreview) {
-      const ver = target.dataset.modVer ? Number(target.dataset.modVer) : undefined;
-      eventBus.emit('hub:openModule', { slug: target.dataset.modPreview, version: ver });
-      closeLibraryBrowser();
-      return;
-    }
-    if (target.dataset.modDec && target.dataset.modId) {
-      if (!hubUser) return;
-      const decision = target.dataset.modDec as ModDecision;
-      if ((decision === 'remove' || decision === 'ban_hash') && !window.confirm(`Confirm moderation action "${decision}" on this module?`)) return;
-      try {
-        await remoteLibraryClient.decideModModule(target.dataset.modId, decision, '', hubUser.csrfToken);
-        getPlayerBridge()?.notify(`Moderation decision "${decision}" applied.`, 'success', 2500);
-        await refreshModQueue();
-        communityStatus = 'idle';
-      } catch (err) {
-        getPlayerBridge()?.notify(err instanceof Error ? err.message : 'Moderation action failed.', 'error');
-      }
-      return;
-    }
-    if (target.dataset.modDismiss) {
-      if (!hubUser) return;
-      try {
-        await remoteLibraryClient.dismissModReport(target.dataset.modDismiss, hubUser.csrfToken);
-        getPlayerBridge()?.notify('Report dismissed.', 'info', 2200);
-        await refreshModQueue();
-      } catch (err) {
-        getPlayerBridge()?.notify(err instanceof Error ? err.message : 'Could not dismiss report.', 'error');
-      }
-      return;
-    }
-    if (target.dataset.action === 'save-hub-url') {
-      const inp = drawerEl?.querySelector<HTMLInputElement>('[data-role="hub-url"]');
-      setHubApiBaseUrl(inp?.value ?? null);
-      communityStatus = 'idle';
+      communitySubView = communitySubView === 'mine' ? 'catalog' : 'mine';
       renderShell();
-      if (remoteLibraryClient.isConfigured()) void refreshCommunityEntries();
+      if (communitySubView === 'mine') void refreshMyModules();
+      else if (communityStatus !== 'ready') void refreshCommunityEntries({ append: false });
+      return;
+    }
+    if (target.dataset.action === 'open-account') {
+      openAccountDialog();
+      return;
+    }
+    if (target.dataset.myPreview) {
+      const ver = target.dataset.myVer ? Number(target.dataset.myVer) : undefined;
+      openCommunityModuleInSandbox(target.dataset.myPreview, ver);
+      return;
+    }
+    if (target.dataset.myAudition) {
+      const slug = target.dataset.myAudition;
+      const ver = target.dataset.myVer ? Number(target.dataset.myVer) : 1;
+      const audId = `myhub:${slug}@v${ver}`;
+      try {
+        const loaded = await remoteLibraryClient.getModuleVersion(slug, ver);
+        await auditionScore(audId, loaded.score, getAnchorHz());
+        if (isOpen) renderGridOnly();
+      } catch (err) {
+        const desc = describeHubError(err);
+        getPlayerBridge()?.notify(`${desc.title}: ${desc.detail}`, 'error', 3800);
+      }
+      return;
+    }
+    if (target.dataset.myShare) {
+      const item = myModulesEntries.find((x) => x.slug === target.dataset.myShare);
+      if (item) handleCopyShareLink(item);
+      return;
+    }
+    if (target.dataset.myDelete) {
+      const item = myModulesEntries.find((x) => x.slug === target.dataset.myDelete);
+      if (item) await handleDeleteMyModule(item);
       return;
     }
     if (target.dataset.action === 'reset-hub-url') {
       setHubApiBaseUrl(null);
       communityStatus = 'idle';
+      hubHealth = null;
+      hubUser = null;
+      communitySubView = 'catalog';
       renderShell();
-      if (remoteLibraryClient.isConfigured()) void refreshCommunityEntries();
+      void refreshCommunityEntries({ append: false });
       return;
     }
     if (target.dataset.action === 'save-current') {
       const bridge = getPlayerBridge();
+      if (bridge?.getSandboxState() !== null) {
+        bridge?.notify('Sandbox preview is read-only — Copy into My Workspace first.', 'info', 2800);
+        return;
+      }
       const mod = bridge?.getModule();
       if (!mod) return;
       const suggested = `My Piece ${new Date().toLocaleDateString()}`;
-      const name = window.prompt('Save current workspace to My Library as:', suggested);
-      if (!name || !name.trim()) return;
+      const name = await openLocalSaveNameModal(suggested);
+      if (!name) return;
       try {
         const json = mod.createModuleJSON();
         const check = await runModuleSafetyPreflight(json, { canonicalizeExpressions: false });
@@ -1516,7 +2248,7 @@ function bindDrawerClickOnce(el: HTMLElement): void {
           return;
         }
         await saveLocalUserModule({
-          name: name.trim(),
+          name,
           kind: (check.stats?.noteCount ?? 0) > 20 ? 'piece' : 'module',
           description: `Saved from workspace (${check.stats?.noteCount ?? 0} notes).`,
           tags: ['personal'],
@@ -1525,7 +2257,7 @@ function bindDrawerClickOnce(el: HTMLElement): void {
         });
         await refreshLocalEntries();
         renderShell();
-        bridge?.notify(`Saved "${name.trim()}" to My Library`, 'success');
+        bridge?.notify(`Saved "${name}" to My Library`, 'success');
       } catch (err) {
         bridge?.notify(err instanceof Error ? err.message : 'Could not save to My Library.', 'error');
       }
@@ -1533,13 +2265,13 @@ function bindDrawerClickOnce(el: HTMLElement): void {
     }
     if (target.dataset.tab) {
       activeTab = target.dataset.tab as BrowserTab;
-      enforceHubTab();
       facetLimit = 'all'; facetStep = 'all'; facetQuality = 'all'; facetSystem = 'all';
       facetCategory = 'all'; facetResolution = 'all';
       visibleLimit = 80;
       renderShell();
-      if (remoteLibraryClient.isConfigured() && activeTab === 'community' && communityStatus === 'idle') void refreshCommunityEntries();
-      else if (remoteLibraryClient.isConfigured() && activeTab === 'mod') void refreshModQueue();
+      if (activeTab === 'community' && communityStatus === 'idle') {
+        void refreshCommunityEntries({ append: false });
+      }
       return;
     }
     if (target.dataset.dir) { direction = target.dataset.dir as IntervalDirection; renderShell(); return; }
@@ -1571,7 +2303,13 @@ function bindDrawerClickOnce(el: HTMLElement): void {
       } else if (target.dataset.foot === 'open') {
         await openCardAsPiece(card);
       } else if (target.dataset.foot === 'delete' && card.local) {
-        if (!window.confirm(`Delete "${card.local.name}" from My Library?`)) return;
+        const ok = await openConfirmModal({
+          title: 'Delete from My Library?',
+          bodyHtml: `<p style="margin:0;line-height:1.45">Delete <strong>${escapeHtml(card.local.name)}</strong> from your local browser library?</p>`,
+          confirmLabel: 'Delete',
+          danger: true,
+        });
+        if (!ok) return;
         try {
           await deleteLocalUserModule(card.local.id);
           await refreshLocalEntries();
@@ -1589,9 +2327,18 @@ function bindDrawerClickOnce(el: HTMLElement): void {
     if (!card) return;
     selectedCardId = card.id;
     const act = target.dataset.act;
-    if (act === 'star' && card.community) {
+    if (act === 'preview' && card.community) {
+      e.stopPropagation();
+      openCommunityModuleInSandbox(card.community.slug, card.community.latestVersion);
+    } else if (act === 'star' && card.community) {
       e.stopPropagation();
       await handleToggleStar(card.community);
+    } else if (act === 'share' && card.community) {
+      e.stopPropagation();
+      handleCopyShareLink(card.community);
+    } else if (act === 'report' && card.community) {
+      e.stopPropagation();
+      openReportDialog(card.community);
     } else if (act === 'play') {
       e.stopPropagation();
       await safeAuditionCard(card);
@@ -1612,8 +2359,10 @@ function bindDrawerClickOnce(el: HTMLElement): void {
 }
 
 export async function openLibraryBrowser(opts: { tab?: string; query?: string } = {}): Promise<void> {
-  if (opts.tab) activeTab = opts.tab as BrowserTab;
-  enforceHubTab();
+  if (opts.tab) {
+    const requested = opts.tab as string;
+    activeTab = requested === 'mod' ? 'community' : (requested as BrowserTab);
+  }
   if (opts.query != null) searchQuery = opts.query;
   pitchAnchor = menuBar.getBackwardPitchAnchor() === 'base' ? 'base' : 'resolve';
 
@@ -1639,7 +2388,9 @@ export async function openLibraryBrowser(opts: { tab?: string; query?: string } 
   await Promise.all([ensureShippedLoaded(), refreshLocalEntries()]);
   if (!isOpen) return;
   renderShell();
-  if (remoteLibraryClient.isConfigured() && activeTab === 'community' && communityStatus === 'idle') void refreshCommunityEntries();
+  if (activeTab === 'community' && communityStatus === 'idle') {
+    void refreshCommunityEntries({ append: false });
+  }
   setTimeout(() => {
     drawerEl?.querySelector<HTMLInputElement>('.rmt-lib-search')?.focus();
   }, 20);
@@ -1649,7 +2400,24 @@ export function closeLibraryBrowser(): void {
   if (!isOpen) return;
   isOpen = false;
   stopAudition();
+  communityAbort?.abort();
+  communityAbort = null;
+  myModulesAbort?.abort();
+  myModulesAbort = null;
+  hubSessionAbort?.abort();
+  hubSessionAbort = null;
+  if (communityStatus === 'loading') communityStatus = 'idle';
+  if (myModulesStatus === 'loading') myModulesStatus = 'idle';
   backdropEl?.classList.remove('open');
+}
+
+export function notifyCommunityPublished(): void {
+  communityStatus = 'idle';
+  myModulesStatus = 'idle';
+  if (isOpen && activeTab === 'community') {
+    if (communitySubView === 'mine' && hubUser) void refreshMyModules();
+    else void refreshCommunityEntries({ append: false });
+  }
 }
 
 // ---- Shared Icon Metadata, Pointer Drag-to-Canvas / Category, Pinned Strip & Inline Search ----

@@ -24,18 +24,24 @@
     "crons": ["0 */2 * * *"]
   },
   "vars": {
+    // Operational mode: "off" (fail-closed default) | "read_only" (smoke test / emergency pause) | "public" (live unsupervised hub)
+    "HUB_MODE": "off",
+    // Kept aligned with HUB_MODE for legacy compatibility
     "PUBLIC_HUB_ENABLED": "false",
-    "TRUST_AUTO_PROMOTE": "false",
-    "MAX_PENDING_PER_USER": "5",
-    "MAX_PENDING_GLOBAL": "200",
+    // Canonical score blob backend: "auto" (R2 when BUCKET bound, else D1) | "d1" | "r2"
+    "BLOB_STORAGE_MODE": "auto",
     "D1_TOTAL_BLOB_MAX_BYTES": "400000000",
+    "GLOBAL_MAX_UPLOADS_PER_HOUR": "60",
+    "MAX_UPLOADS_PER_HOUR": "6",
+    "MIN_GITHUB_ACCOUNT_AGE_DAYS": "14",
+    "QUARANTINE_DISTINCT_REPORTERS": "4",
+    "MIN_REPORTER_AGE_HOURS": "72",
+    "MAX_QUARANTINED_GLOBAL": "200",
     "ALLOWED_ORIGIN": "https://rmt.world,https://www.rmt.world",
     "PUBLIC_APP_URL": "https://rmt.world",
     "TURNSTILE_HOSTNAMES": "rmt.world,www.rmt.world",
     "TURNSTILE_SITE_KEY": "0x4AAAAAAGprExXGf97olhpF",
-    "ALLOW_LOCAL_DEV_ORIGIN": "false",
-    "MAX_UPLOADS_PER_HOUR": "10",
-    "TRUST_APPROVAL_THRESHOLD": "3"
+    "ALLOW_LOCAL_DEV_ORIGIN": "false"
   },
   "d1_databases": [
     {

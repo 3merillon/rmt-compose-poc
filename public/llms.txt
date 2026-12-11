@@ -2,7 +2,7 @@
 
 > Free, open-source ratio-based music composition studio built around Relative Music Theory (RMT), created by Cyril Monkewitz.
 
-RMT Compose represents every note's frequency, onset time, and duration as exact symbolic dependencies (such as rational Just Intonation fractions `3/2`, `5/4`, `7/4` or exact equal-tempered roots `2^(k/12)`) rather than locking notes to a fixed 12-TET piano-roll grid. Everything runs 100% locally in the browser with no account required.
+RMT Compose represents every note's frequency, onset time, and duration as exact symbolic dependencies (such as rational Just Intonation fractions `3/2`, `5/4`, `7/4` or exact equal-tempered roots `2^(k/12)`) rather than locking notes to a fixed 12-TET piano-roll grid. Composing, audio synthesis, DAW export, and local library management run 100% locally in the browser with no account required, complemented by an optional zero-trust, zero-free-form-text `CC0-1.0` Community Hub (`hub.rmt.world`).
 
 ## Primary Links
 
@@ -27,4 +27,4 @@ RMT Compose represents every note's frequency, onset time, and duration as exact
 - Forward and backward drop anchoring (insert a progression ending right before or landing directly onto a future target note) with configurable drop-anchor and overflow preferences in Settings.
 - Rust/WASM studio DSP engine (`rmt_dsp.wasm`, ~88 KB) driving 6 built-in AudioWorklet instruments, offline local SFZ/SF2 microtonal sampler, live Studio Mixer (Mute/Solo/Gain/Pan on every instrument, plus Reverb/Delay sends and Pure/Expr mode on the 6 Studio DSP instruments), and deterministic 16/24/32-bit WAV and multi-track stem ZIP export.
 - Interop bridge: MIDI, MPE, and Scala (`.scl`) import plus export to MIDI, MPE, MIDI 2.0 Clip (`.midi2`, `SMF2CLIP`), Scala (`.scl`/`.kbm`), AnaMark (`.tun`), MTS SysEx, DAWproject, MusicXML 4.0, and `.rmt.zip`.
-- Zero-trust verified local IndexedDB module library (**My Library**).
+- Local `IndexedDB` module library (**My Library**) plus optional unsupervised `CC0-1.0` **Community Hub** (`hub.rmt.world`): pure symbolic scores only (`2–512` notes, `<= 16` polyphony, `27.5–8000 Hz`, `0.25–180 s`, 17 built-in studio instruments), zero public free-form text (deterministic server-derived musicological titles such as `5-Limit Chord · 4 notes · 4:5:6:7 · 2.0s`, opaque `m-...` slugs, fixed musical tag allowlist, stripped `#` comments, neutral `v1`–`v16` voice slots, interval-spectrum / ratio-wheel badges), privacy-preserving HMAC musical pseudonyms (no stored OAuth emails, handles, or avatars; self-service deletion & account erasure), dual `sha256` + transposition/tempo-invariant `structure_sha256` deduplication, grief-proof 4-reporter enum auto-quarantine, and isolated read-only Sandbox preview (`/?m=<slug>@v<n>`) before **Copy into My Workspace**.

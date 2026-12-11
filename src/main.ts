@@ -15,6 +15,21 @@ import './store/history.ts';
 
  // Globals are exposed via registerGlobals below to centralize window.* writes
 
+// Synchronously enforce `noindex, nofollow, noarchive` before `DOMContentLoaded`
+// whenever booting from a `/?m=<slug>` community share link so search crawlers
+// never observe `index, follow` while lazy v3 chunks are loading.
+try {
+  if (typeof window !== 'undefined' && typeof document !== 'undefined' && new URLSearchParams(window.location.search).has('m')) {
+    let robotsMeta = document.head?.querySelector<HTMLMetaElement>('meta[name="robots"]');
+    if (!robotsMeta && document.head) {
+      robotsMeta = document.createElement('meta');
+      robotsMeta.setAttribute('name', 'robots');
+      document.head.appendChild(robotsMeta);
+    }
+    robotsMeta?.setAttribute('content', 'noindex, nofollow, noarchive');
+  }
+} catch {}
+
 // Desktop-app feel: ctrl/⌘ + wheel must NEVER page-zoom the app.
 //
 // Reaching for a modifier to zoom is a common reflex, and having the browser page-zoom

@@ -16,9 +16,48 @@ import { compiler } from '../expression-compiler.ts';
 import { decompileToDSL } from '../dsl/index.ts';
 import { DSLLexer } from '../dsl/lexer.ts';
 import { parse as parseDsl } from '../dsl/parser.ts';
-import { NodeType, type AstNode } from '../dsl/ast.ts';
+import { NodeType, type AstNode as DslAstNode } from '../dsl/ast.ts';
 import * as X from '../value/exact.ts';
 import type { SandboxEvalRequest, SandboxEvalResponse } from './sandbox-eval-worker.ts';
+import {
+  PUBLIC_HUB_LICENSE,
+  PUBLIC_MAX_SCORE_BYTES,
+  PUBLIC_MAX_NOTES,
+  PUBLIC_MAX_EXPR_LEN,
+  PUBLIC_MAX_EXPR_FUEL,
+  PUBLIC_MAX_TOTAL_FUEL,
+  PUBLIC_MAX_START_SEC,
+  PUBLIC_MAX_DURATION_SEC,
+  PUBLIC_MIN_NOTE_DUR_SEC,
+  PUBLIC_MAX_AMPLITUDE,
+  PUBLIC_MAX_ATTACK_SHARE,
+  PUBLIC_MAX_RELEASE_SHARE,
+  PUBLIC_MIN_REPEAT_RATIO,
+  PUBLIC_MAX_REPEAT_RATIO,
+  PUBLIC_BASE_MIN_FREQ_HZ,
+  PUBLIC_BASE_MAX_FREQ_HZ,
+  PUBLIC_BASE_MIN_DUR_SEC,
+  PUBLIC_BASE_MAX_DUR_SEC,
+  PUBLIC_BASE_MAX_START_SEC,
+  isAllowedPublicInstrument,
+  isAllowedPublicArticulation,
+  isHubMode,
+  createVoiceSlotMapper,
+  sanitizePublicMix,
+  analyzePublicScoreEvents,
+  derivePublicModuleTitle,
+  sha256Hex,
+  computeStructureSha256,
+  canonicalizePublicExpression,
+  type HubMode,
+  type PublicModuleKind,
+  type PublicHubTag,
+  type HubReportReason,
+  type PublicEvaluatedNote,
+  type PublicExprBudget,
+} from './hub-policy.ts';
+
+export * from './hub-policy.ts';
 
 export const HUB_EVAL_TIMEOUT_MS = 1_500;
 
@@ -78,11 +117,11 @@ const HUB_MAX_EXPR_NODES = 1_200;
 const HUB_MAX_TOTAL_NODES = 1_500_000;
 const HUB_MAX_STATS_WARNINGS = 20;
 
-function isLiteralRationalDslAst(n: AstNode): boolean {
+function isLiteralRationalDslAst(n: DslAstNode): boolean {
   if (n.type === NodeType.NumberLiteral || n.type === NodeType.FractionLiteral) return true;
   if (n.type === NodeType.UnaryOp && n.operator === '-') return isLiteralRationalDslAst(n.operand);
   if (n.type === NodeType.BinaryOp && n.operator === '/') {
-    const isSignedInt = (x: AstNode): boolean =>
+    const isSignedInt = (x: DslAstNode): boolean =>
       (x.type === NodeType.NumberLiteral && x.denominator === 1n)
       || (x.type === NodeType.UnaryOp && x.operator === '-' && x.operand.type === NodeType.NumberLiteral && x.operand.denominator === 1n);
     return isSignedInt(n.left) && isSignedInt(n.right);
@@ -132,10 +171,25 @@ function ratToBudgetSmooth(rat: BudgetRat): BudgetSmooth | null {
   }
   return null;
 }
+function budgetRatToDouble(rat: BudgetRat, fallback: number): number {
+  const nBits = bigBitLen(rat.n);
+  const dBits = bigBitLen(rat.d);
+  if (nBits <= 980 && dBits <= 980) {
+    const exact = Number(rat.n) / Number(rat.d);
+    if (Number.isFinite(exact)) return exact;
+  }
+  const shift = Math.max(0, Math.max(nBits, dBits) - 53);
+  if (shift > 0) {
+    const sn = Number(rat.n >> BigInt(shift));
+    const sd = Number(rat.d >> BigInt(shift));
+    if (sd !== 0 && Number.isFinite(sn / sd)) return sn / sd;
+  }
+  return fallback;
+}
 function budgetFromRat(val: number, rat: BudgetRat): BudgetVal {
   const costBits = Math.max(1, bigBitLen(rat.n) + bigBitLen(rat.d));
   checkBudgetCost(costBits);
-  return { val, costBits, rat, smooth: ratToBudgetSmooth(rat), terms: 1, radDepth: 0, approx: false };
+  return { val: budgetRatToDouble(rat, val), costBits, rat, smooth: ratToBudgetSmooth(rat), terms: 1, radDepth: 0, approx: false };
 }
 function combineBudgetExpDen(a: bigint, b: bigint): bigint | null {
   if (a === b) return a;
@@ -156,7 +210,7 @@ function makeBudgetRat(n: bigint, d: bigint): BudgetRat {
   }
   return { n: rn, d: rd };
 }
-function collectAstRefs(node: AstNode, out: number[]): void {
+function collectAstRefs(node: DslAstNode, out: number[]): void {
   if (node.type === NodeType.NoteReference) {
     const nid = node.noteId === 'base' ? 0 : node.noteId;
     const vi = EXPRESSION_VARS.indexOf(node.property);
@@ -169,7 +223,7 @@ function collectAstRefs(node: AstNode, out: number[]): void {
   if (node.type === NodeType.UnaryOp) { collectAstRefs(node.operand, out); return; }
   if (node.type === NodeType.BinaryOp) { collectAstRefs(node.left, out); collectAstRefs(node.right, out); }
 }
-function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, state: BudgetEvalState, depth = 0): BudgetVal {
+function evalBudgetAst(node: DslAstNode, lookup: (packed: number) => BudgetVal, state: BudgetEvalState, depth = 0): BudgetVal {
   if (depth > HUB_MAX_AST_DEPTH) throw new Error('Expression nesting too deep.');
   if (++state.exprNodes > HUB_MAX_EXPR_NODES || ++state.totalNodes > HUB_MAX_TOTAL_NODES) {
     throw new Error('Expression exceeds complexity budget.');
@@ -341,10 +395,11 @@ function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, sta
   }
 }
 
-/** Reject dependency cycles and exponential BigInt growth BEFORE touching exact `Module` evaluation (H2). */
-export function checkScoreExactBudget(score: InputScore): { ok: true } | { ok: false; error: string } {
-  const nodes = new Map<number, { refs: number[]; ast: AstNode }>();
-  let repeatAst: AstNode | null = null;
+function evaluateScoreExactBudget(
+  score: InputScore,
+): { ok: true; values: Map<number, BudgetVal>; repeatVal?: number } | { ok: false; error: string } {
+  const nodes = new Map<number, { refs: number[]; ast: DslAstNode }>();
+  let repeatAst: DslAstNode | null = null;
   try {
     const addExpr = (noteId: number, vi: number, raw: unknown) => {
       if (raw === undefined || raw === null || raw === '') return;
@@ -370,13 +425,24 @@ export function checkScoreExactBudget(score: InputScore): { ok: true } | { ok: f
       if (!Number.isInteger(id) || id < 1 || id > 0xFFFFFF) continue;
       EXPRESSION_VARS.forEach((k, vi) => addExpr(id, vi, raw[k]));
     }
+
+    const resolveDep = (dep: number): number => {
+      if (nodes.has(dep)) return dep;
+      const vIdx = dep % 8;
+      if (vIdx >= 3 && dep >= 8 && nodes.has(vIdx)) return vIdx;
+      return dep;
+    };
+
     const indeg = new Map<number, number>();
     const revAdj = new Map<number, number[]>();
     for (const [key, info] of nodes) {
       let deg = 0;
-      for (const dep of info.refs) {
+      const seenDeps = new Set<number>();
+      for (const rawDep of info.refs) {
+        const dep = resolveDep(rawDep);
         if (dep === key) return { ok: false, error: 'Self-referential dependency cycle detected.' };
-        if (!nodes.has(dep)) continue;
+        if (!nodes.has(dep) || seenDeps.has(dep)) continue;
+        seenDeps.add(dep);
         deg++;
         const list = revAdj.get(dep);
         if (list) list.push(key);
@@ -406,38 +472,59 @@ export function checkScoreExactBudget(score: InputScore): { ok: true } | { ok: f
       if (v === 1 || v === 3) return budgetFromRat(1, { n: 1n, d: 1n });
       return budgetFromRat(0, { n: 0n, d: 1n });
     };
+    const lookup = (rawDep: number): BudgetVal => {
+      const dep = resolveDep(rawDep);
+      return values.get(dep) ?? def(dep);
+    };
     const evalState: BudgetEvalState = { exprNodes: 0, totalNodes: 0, radOps: 0, cancelOps: 0 };
     for (const key of order) {
       evalState.exprNodes = 0;
-      const res = evalBudgetAst(nodes.get(key)!.ast, (dep) => values.get(dep) ?? def(dep), evalState);
+      const res = evalBudgetAst(nodes.get(key)!.ast, lookup, evalState);
       if (!Number.isFinite(res.val)) return { ok: false, error: 'Expression evaluates to a non-finite number.' };
       values.set(key, res);
     }
+    let repeatVal: number | undefined;
     if (repeatAst) {
       evalState.exprNodes = 0;
-      const rr = evalBudgetAst(repeatAst, (dep) => values.get(dep) ?? def(dep), evalState);
+      const rr = evalBudgetAst(repeatAst, lookup, evalState);
       if (!Number.isFinite(rr.val) || rr.val <= 0) return { ok: false, error: 'baseNote.repeat must be finite and positive.' };
+      repeatVal = rr.val;
     }
-    return { ok: true };
+    return { ok: true, values, repeatVal };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : 'Expression exceeds safety budget.' };
   }
+}
+
+/** Reject dependency cycles and exponential BigInt growth BEFORE touching exact `Module` evaluation (H2). */
+export function checkScoreExactBudget(score: InputScore): { ok: true } | { ok: false; error: string } {
+  const res = evaluateScoreExactBudget(score);
+  return res.ok ? { ok: true } : res;
 }
 
 export const HUB_MAX_BYTES = 2 * 1024 * 1024;    // 2 MiB raw UTF-8
 export const HUB_MAX_NOTES = 25_000;
 export const HUB_MAX_DEPTH = 16;
 export const HUB_MAX_EXPR_LEN = 2_000;
-export const ALLOWED_HUB_LICENSES = ['CC0-1.0', 'CC-BY-4.0', 'CC-BY-SA-4.0'] as const;
-export type HubLicense = (typeof ALLOWED_HUB_LICENSES)[number];
-export type HubModuleKind = 'piece' | 'module' | 'progression' | 'chord' | 'interval' | 'scale';
+export const ALLOWED_HUB_LICENSES = [PUBLIC_HUB_LICENSE] as const;
+export type HubLicense = (typeof ALLOWED_HUB_LICENSES)[number] | 'CC-BY-4.0' | 'CC-BY-SA-4.0';
+export type HubModuleKind = PublicModuleKind;
+export type HubModuleStatus = 'published' | 'quarantined' | 'pending_review' | 'unlisted' | 'removed';
 
 export interface HubUser {
   id: string;
   handle: string;
+  pseudonym?: string;
   displayName: string;
   role: 'user' | 'trusted' | 'moderator' | 'admin';
   csrfToken: string;
+  createdAt?: string;
+  quota?: {
+    dailyLimit?: number;
+    dailyRemaining?: number;
+    activeCount?: number;
+    maxActive?: number;
+  };
 }
 
 export interface HubModuleStats {
@@ -448,11 +535,20 @@ export interface HubModuleStats {
   minHz: number | null;
   maxHz: number | null;
   heavyWarning: boolean;
+  tuningLabel?: string;
+  ratioSignature?: string | null;
+  pitchClassesCents?: number[];
+  peakOnsetsPerSec?: number;
 }
 
 export interface HubHealth {
   ok: boolean;
   service: string;
+  hubMode?: HubMode;
+  hubEnabled?: boolean;
+  readOnly?: boolean;
+  publishingEnabled?: boolean;
+  turnstileMisconfigured?: boolean;
   storage?: 'r2' | 'd1';
   maxBlobBytes?: number;
   providers?: { github: boolean; google: boolean };
@@ -490,14 +586,17 @@ export interface ModQueueReportItem {
 export interface HubModuleSummary {
   id: string;
   slug: string;
-  kind: HubModuleKind;
+  kind: PublicModuleKind;
   title: string;
   description: string;
+  privateTitle?: string;
+  privateNotes?: string;
   authorHandle: string;
   license: HubLicense;
-  status: 'published' | 'pending_review' | 'unlisted' | 'removed';
+  status: HubModuleStatus;
   latestVersion: number;
   sha256: string;
+  structureSha256?: string;
   noteCount: number;
   tuning: string | null;
   tags: string[];
@@ -509,6 +608,15 @@ export interface HubModuleSummary {
   updatedAt: string;
 }
 
+export interface SafetyPreflightOptions {
+  mode?: 'local' | 'public';
+  kind?: PublicModuleKind;
+  maxBytes?: number;
+  maxNotes?: number;
+  maxExprLen?: number;
+  canonicalizeExpressions?: boolean;
+}
+
 export interface SafetyCheckResult {
   ok: boolean;
   errors: string[];
@@ -516,7 +624,31 @@ export interface SafetyCheckResult {
   canonicalScore?: InputScore;
   canonicalJson?: string;
   byteLength: number;
+  derivedTitle?: string;
+  tuning?: string;
+  sha256?: string;
+  structureSha256?: string;
   stats?: HubModuleStats;
+}
+
+export class HubApiError extends Error {
+  status: number;
+  code?: string;
+  hubMode?: HubMode;
+  retryAfterSec?: number;
+
+  constructor(
+    message: string,
+    status: number,
+    opts?: { code?: string; hubMode?: HubMode; retryAfterSec?: number; cause?: unknown },
+  ) {
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
+    this.name = 'HubApiError';
+    this.status = status;
+    if (opts?.code !== undefined) this.code = opts.code;
+    if (opts?.hubMode !== undefined) this.hubMode = opts.hubMode;
+    if (opts?.retryAfterSec !== undefined) this.retryAfterSec = opts.retryAfterSec;
+  }
 }
 
 const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
@@ -650,6 +782,14 @@ function sanitizeClientMix(raw: unknown): ScoreMixState | undefined {
 }
 
 const SAFE_TIMESIG_RE = /^([1-9]\d?)\/(1|2|4|8|16|32)$/;
+const CLIENT_BOUND_EPS = 1e-9;
+
+export function runPublicHubPreflight(
+  rawInput: string | unknown,
+  kind: PublicModuleKind = 'module',
+): Promise<SafetyCheckResult> {
+  return runModuleSafetyPreflight(rawInput, { mode: 'public', kind });
+}
 
 /**
  * Full zero-trust validation + canonical bytecode round-trip re-serialization +
@@ -657,11 +797,12 @@ const SAFE_TIMESIG_RE = /^([1-9]\d?)\/(1|2|4|8|16|32)$/;
  */
 export async function runModuleSafetyPreflight(
   rawInput: string | unknown,
-  opts: { maxBytes?: number; maxNotes?: number; maxExprLen?: number; canonicalizeExpressions?: boolean } = {},
+  opts: SafetyPreflightOptions = {},
 ): Promise<SafetyCheckResult> {
-  const maxBytes = opts.maxBytes ?? HUB_MAX_BYTES;
-  const maxNotes = opts.maxNotes ?? HUB_MAX_NOTES;
-  const maxExprLen = opts.maxExprLen ?? HUB_MAX_EXPR_LEN;
+  const isPublic = opts.mode === 'public';
+  const maxBytes = opts.maxBytes ?? (isPublic ? PUBLIC_MAX_SCORE_BYTES : HUB_MAX_BYTES);
+  const maxNotes = opts.maxNotes ?? (isPublic ? PUBLIC_MAX_NOTES : HUB_MAX_NOTES);
+  const maxExprLen = opts.maxExprLen ?? (isPublic ? PUBLIC_MAX_EXPR_LEN : HUB_MAX_EXPR_LEN);
   const canonicalize = opts.canonicalizeExpressions !== false;
   const rawText = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput);
   const inspected = inspectJsonSafety(rawText, maxBytes, HUB_MAX_DEPTH);
@@ -669,22 +810,47 @@ export async function runModuleSafetyPreflight(
     return { ok: false, errors: [inspected.error], warnings: [], byteLength: inspected.byteLength };
   }
   const data = inspected.value;
-  if (!isInputScore(data)) {
+  if (!isRecord(data) || !isRecord(data.baseNote) || !Array.isArray(data.notes)) {
     return { ok: false, errors: ['Module must contain object "baseNote" and array "notes".'], warnings: [], byteLength: inspected.byteLength };
   }
   if (data.notes.length > maxNotes) {
     return { ok: false, errors: [`Too many notes (${data.notes.length} > ${maxNotes}).`], warnings: [], byteLength: inspected.byteLength };
   }
+  if (!isInputScore(data)) {
+    return { ok: false, errors: ['Every entry in "notes" must be a JSON object.'], warnings: [], byteLength: inspected.byteLength };
+  }
 
   const errors: string[] = [];
   const warnings: string[] = [];
+  let publicTotalFuel = PUBLIC_MAX_TOTAL_FUEL;
 
   const checkExpr = (raw: unknown, label: string): string | undefined => {
     if (raw === undefined || raw === null || raw === '') return undefined;
+    if (isPublic && typeof raw !== 'string' && typeof raw !== 'number') {
+      errors.push(`${label}: must be a string.`);
+      return undefined;
+    }
     const str = String(raw).trim();
     if (str.length > maxExprLen) {
       errors.push(`${label}: exceeds ${maxExprLen} characters.`);
       return undefined;
+    }
+    if (isPublic) {
+      try {
+        const fuelBudget: PublicExprBudget = { expr: PUBLIC_MAX_EXPR_FUEL, total: publicTotalFuel };
+        const canonRes = canonicalizePublicExpression(str, fuelBudget);
+        publicTotalFuel = fuelBudget.total;
+        const v = validateExpressionSyntax(canonRes.canonical);
+        if (!v.valid) {
+          errors.push(`${label}: ${v.error}`);
+          return undefined;
+        }
+        compiler.compile(canonRes.canonical);
+        return canonRes.canonical;
+      } catch (e) {
+        errors.push(`${label}: ${e instanceof Error ? e.message : String(e)}`);
+        return undefined;
+      }
     }
     const v = validateExpressionSyntax(str);
     if (!v.valid) {
@@ -706,16 +872,28 @@ export async function runModuleSafetyPreflight(
     const c = checkExpr(data.baseNote[key], `baseNote.${key}`);
     if (c !== undefined) cleanBase[key] = c;
   }
-  if (typeof data.baseNote.instrument === 'string') {
-    const inst = data.baseNote.instrument.trim().toLowerCase();
-    if (isForbiddenObjectKey(inst)) {
-      errors.push('baseNote.instrument: forbidden instrument name.');
-    } else if (SAFE_INSTRUMENT_RE.test(inst)) {
-      cleanBase.instrument = inst;
-    }
-  }
   const baseColor = normalizeSafeRgba(data.baseNote.color);
   if (baseColor) cleanBase.color = baseColor;
+  if (data.baseNote.instrument !== undefined && data.baseNote.instrument !== null) {
+    if (typeof data.baseNote.instrument !== 'string') {
+      if (isPublic) errors.push('baseNote.instrument must be a string.');
+    } else {
+      const inst = data.baseNote.instrument.trim().toLowerCase();
+      if (isForbiddenObjectKey(inst)) {
+        errors.push('baseNote.instrument: forbidden instrument name.');
+      } else if (isPublic) {
+        if (inst.length > 0) {
+          if (!isAllowedPublicInstrument(inst)) {
+            errors.push(`Unsupported instrument "${sanitizePlainText(data.baseNote.instrument, 48)}" for public hub; use a built-in instrument.`);
+          } else {
+            cleanBase.instrument = inst;
+          }
+        }
+      } else if (SAFE_INSTRUMENT_RE.test(inst)) {
+        cleanBase.instrument = inst;
+      }
+    }
+  }
   if (typeof data.baseNote.repeat === 'string' && data.baseNote.repeat.trim()) {
     const rep = checkExpr(data.baseNote.repeat, 'baseNote.repeat');
     if (rep) cleanBase.repeat = rep;
@@ -723,6 +901,7 @@ export async function runModuleSafetyPreflight(
 
   const seenIds = new Set<number>();
   const cleanNotes: ScoreNote[] = [];
+  const mapVoiceSlot = createVoiceSlotMapper();
   for (let i = 0; i < data.notes.length; i++) {
     const raw = data.notes[i];
     if (!isRecord(raw)) { errors.push(`notes[${i}] is not an object.`); break; }
@@ -743,14 +922,33 @@ export async function runModuleSafetyPreflight(
       const c = checkExpr(raw[key], `[${id}].${key}`);
       if (c !== undefined) out[key] = c;
     }
+    if (isPublic && raw.measure !== true) {
+      if (out.startTime === undefined || out.duration === undefined || out.frequency === undefined) {
+        errors.push(`Note [${id}] must define startTime, duration, and frequency for public hub publishing.`);
+        if (errors.length >= 10) break;
+        continue;
+      }
+    }
     const col = normalizeSafeRgba(raw.color);
     if (col) out.color = col;
-    if (typeof raw.instrument === 'string') {
-      const inst = raw.instrument.trim().toLowerCase();
-      if (isForbiddenObjectKey(inst)) {
-        errors.push(`[${id}].instrument: forbidden instrument name.`);
-      } else if (SAFE_INSTRUMENT_RE.test(inst)) {
-        out.instrument = inst;
+    if (raw.instrument !== undefined && raw.instrument !== null) {
+      if (typeof raw.instrument !== 'string') {
+        if (isPublic) errors.push(`[${id}].instrument must be a string.`);
+      } else {
+        const inst = raw.instrument.trim().toLowerCase();
+        if (isForbiddenObjectKey(inst)) {
+          errors.push(`[${id}].instrument: forbidden instrument name.`);
+        } else if (isPublic) {
+          if (inst.length > 0) {
+            if (!isAllowedPublicInstrument(inst)) {
+              errors.push(`Unsupported instrument "${sanitizePlainText(raw.instrument, 48)}" for public hub; use a built-in instrument.`);
+            } else {
+              out.instrument = inst;
+            }
+          }
+        } else if (SAFE_INSTRUMENT_RE.test(inst)) {
+          out.instrument = inst;
+        }
       }
     }
     if (raw.measure === true) out.measure = true;
@@ -760,8 +958,19 @@ export async function runModuleSafetyPreflight(
     if (typeof raw.pan === 'number' && Number.isFinite(raw.pan)) out.pan = Math.max(-1, Math.min(1, Math.round(raw.pan * 1000) / 1000));
     if (typeof raw.brightness === 'number' && Number.isFinite(raw.brightness)) out.brightness = Math.max(0, Math.min(1, Math.round(raw.brightness * 1000) / 1000));
     if (typeof raw.vibrato === 'number' && Number.isFinite(raw.vibrato)) out.vibrato = Math.max(0, Math.min(1, Math.round(raw.vibrato * 1000) / 1000));
-    if (typeof raw.articulation === 'string' && /^[a-z-]{1,20}$/.test(raw.articulation)) out.articulation = raw.articulation;
-    if (typeof raw.voice === 'string') {
+    if (typeof raw.articulation === 'string') {
+      if (isPublic) {
+        const artic = raw.articulation.trim().toLowerCase();
+        if (isAllowedPublicArticulation(artic)) out.articulation = artic;
+      } else if (/^[a-z-]{1,20}$/.test(raw.articulation)) {
+        out.articulation = raw.articulation;
+      }
+    }
+    if (typeof raw.sustain === 'boolean') out.sustain = raw.sustain;
+    if (isPublic) {
+      const slot = mapVoiceSlot(raw.voice);
+      if (slot) out.voice = slot;
+    } else if (typeof raw.voice === 'string') {
       const vName = sanitizePlainText(raw.voice, 32);
       if (vName) out.voice = vName;
     }
@@ -774,12 +983,19 @@ export async function runModuleSafetyPreflight(
   }
 
   const canonicalScore: InputScore = { baseNote: cleanBase, notes: cleanNotes };
-  if (typeof data.instrumentRule === 'string' && SAFE_RULE_RE.test(data.instrumentRule.trim())) {
-    canonicalScore.instrumentRule = data.instrumentRule.trim();
+  if (typeof data.instrumentRule === 'string') {
+    const trimmedRule = data.instrumentRule.trim();
+    if (isPublic) {
+      if (trimmedRule === 'start-time') canonicalScore.instrumentRule = 'start-time';
+    } else if (SAFE_RULE_RE.test(trimmedRule)) {
+      canonicalScore.instrumentRule = trimmedRule;
+    }
   }
   const cleanAnchors = sanitizeClientAnchors(data.anchors);
   if (cleanAnchors) canonicalScore.anchors = cleanAnchors;
-  const cleanMix = sanitizeClientMix(data.mix);
+  const cleanMix = isPublic
+    ? (sanitizePublicMix(data.mix) as ScoreMixState | undefined)
+    : sanitizeClientMix(data.mix);
   if (cleanMix) canonicalScore.mix = cleanMix;
 
   const keptTopKeys = new Set(['baseNote', 'notes', 'instrumentRule', 'anchors', 'mix']);
@@ -790,9 +1006,9 @@ export async function runModuleSafetyPreflight(
   }
 
   // Sub-millisecond exact BigInt bit-growth + cycle guard BEFORE Module.evaluateModule() (H2).
-  const budgetCheck = checkScoreExactBudget(canonicalScore);
-  if (!budgetCheck.ok) {
-    return { ok: false, errors: [budgetCheck.error], warnings, byteLength: inspected.byteLength };
+  const budgetRes = evaluateScoreExactBudget(canonicalScore);
+  if (!budgetRes.ok) {
+    return { ok: false, errors: [budgetRes.error], warnings, byteLength: inspected.byteLength };
   }
 
   // Evaluate inside an isolated timeout-killed Web Worker in browser environments (H2 defense in depth).
@@ -878,6 +1094,154 @@ export async function runModuleSafetyPreflight(
   if (errors.length > 0) {
     return { ok: false, errors, warnings, byteLength: inspected.byteLength };
   }
+
+  const canonicalJson = JSON.stringify(canonicalScore);
+  const canonicalByteLength = new TextEncoder().encode(canonicalJson).byteLength;
+  if (canonicalByteLength > maxBytes) {
+    return {
+      ok: false,
+      errors: [`Canonical score exceeds ${maxBytes} bytes.`],
+      warnings,
+      byteLength: canonicalByteLength,
+    };
+  }
+
+  if (isPublic) {
+    const { values, repeatVal } = budgetRes;
+    const PUBLIC_FIELD_BOUNDS: ReadonlyArray<readonly [number, number]> = [
+      [-3600, 86400], // startTime
+      [0, 86400],     // duration
+      [0, 100000],    // frequency
+      [0, 100],       // amplitude
+      [0, 120],       // attack
+      [0, 120],       // release
+    ];
+    for (const [key, res] of values) {
+      const vIdx = key % 8;
+      const bounds = PUBLIC_FIELD_BOUNDS[vIdx];
+      if (bounds && (res.val < bounds[0] - CLIENT_BOUND_EPS || res.val > bounds[1] + CLIENT_BOUND_EPS)) {
+        return {
+          ok: false,
+          errors: [`${EXPRESSION_VARS[vIdx]} evaluates outside safe acoustic bounds [${bounds[0]}, ${bounds[1]}].`],
+          warnings,
+          byteLength: canonicalByteLength,
+        };
+      }
+    }
+    if (
+      repeatVal !== undefined
+      && (repeatVal < PUBLIC_MIN_REPEAT_RATIO - CLIENT_BOUND_EPS || repeatVal > PUBLIC_MAX_REPEAT_RATIO + CLIENT_BOUND_EPS)
+    ) {
+      return {
+        ok: false,
+        errors: [`baseNote.repeat must evaluate within [${PUBLIC_MIN_REPEAT_RATIO}, ${PUBLIC_MAX_REPEAT_RATIO}] for public hub publishing.`],
+        warnings,
+        byteLength: canonicalByteLength,
+      };
+    }
+    const baseT = values.get(0)?.val ?? 0;
+    const baseD = values.get(1)?.val ?? 1;
+    const baseF = values.get(2)?.val ?? 440;
+    const baseA = values.get(3)?.val ?? 1;
+    const baseAtk = values.has(4) ? values.get(4)!.val : undefined;
+    const baseRel = values.has(5) ? values.get(5)!.val : undefined;
+
+    if (baseT < -CLIENT_BOUND_EPS || baseT > PUBLIC_BASE_MAX_START_SEC + CLIENT_BOUND_EPS) {
+      return { ok: false, errors: [`baseNote.startTime must be within [0, ${PUBLIC_BASE_MAX_START_SEC}] seconds.`], warnings, byteLength: canonicalByteLength };
+    }
+    if (baseD < PUBLIC_BASE_MIN_DUR_SEC - CLIENT_BOUND_EPS || baseD > PUBLIC_BASE_MAX_DUR_SEC + CLIENT_BOUND_EPS) {
+      return { ok: false, errors: [`baseNote.duration must be within [${PUBLIC_BASE_MIN_DUR_SEC}, ${PUBLIC_BASE_MAX_DUR_SEC}] seconds.`], warnings, byteLength: canonicalByteLength };
+    }
+    if (baseF < PUBLIC_BASE_MIN_FREQ_HZ - CLIENT_BOUND_EPS || baseF > PUBLIC_BASE_MAX_FREQ_HZ + CLIENT_BOUND_EPS) {
+      return { ok: false, errors: [`baseNote.frequency must be within [${PUBLIC_BASE_MIN_FREQ_HZ}, ${PUBLIC_BASE_MAX_FREQ_HZ}] Hz.`], warnings, byteLength: canonicalByteLength };
+    }
+    if (baseA < -CLIENT_BOUND_EPS || baseA > PUBLIC_MAX_AMPLITUDE + CLIENT_BOUND_EPS) {
+      return { ok: false, errors: [`baseNote.amplitude must be within [0, ${PUBLIC_MAX_AMPLITUDE}].`], warnings, byteLength: canonicalByteLength };
+    }
+    if (baseAtk !== undefined && (baseAtk < -CLIENT_BOUND_EPS || baseAtk > PUBLIC_MAX_ATTACK_SHARE + CLIENT_BOUND_EPS)) {
+      return { ok: false, errors: [`baseNote.attack must be within [0, ${PUBLIC_MAX_ATTACK_SHARE}].`], warnings, byteLength: canonicalByteLength };
+    }
+    if (baseRel !== undefined && (baseRel < -CLIENT_BOUND_EPS || baseRel > PUBLIC_MAX_RELEASE_SHARE + CLIENT_BOUND_EPS)) {
+      return { ok: false, errors: [`baseNote.release must be within [0, ${PUBLIC_MAX_RELEASE_SHARE}].`], warnings, byteLength: canonicalByteLength };
+    }
+
+    const publicEvents: PublicEvaluatedNote[] = [];
+    for (const n of cleanNotes) {
+      const id = n.id;
+      if (n.measure === true) {
+        if (n.startTime !== undefined) {
+          const ms = values.get(id * 8)?.val ?? 0;
+          if (ms < -CLIENT_BOUND_EPS || ms > PUBLIC_MAX_START_SEC + CLIENT_BOUND_EPS) {
+            return { ok: false, errors: [`Measure [${id}] startTime must be within [0, ${PUBLIC_MAX_START_SEC}] seconds.`], warnings, byteLength: canonicalByteLength };
+          }
+        }
+        if (n.duration !== undefined) {
+          const md = values.get(id * 8 + 1)?.val ?? 0;
+          if (md < PUBLIC_MIN_NOTE_DUR_SEC - CLIENT_BOUND_EPS || md > PUBLIC_MAX_DURATION_SEC + CLIENT_BOUND_EPS) {
+            return { ok: false, errors: [`Measure [${id}] duration must be within [${PUBLIC_MIN_NOTE_DUR_SEC}, ${PUBLIC_MAX_DURATION_SEC}] seconds.`], warnings, byteLength: canonicalByteLength };
+          }
+        }
+        continue;
+      }
+      const sEntry = values.get(id * 8)!;
+      const dEntry = values.get(id * 8 + 1)!;
+      const fEntry = values.get(id * 8 + 2)!;
+      const amp = values.has(id * 8 + 3) ? values.get(id * 8 + 3)!.val : baseA;
+      const attack = values.has(id * 8 + 4) ? values.get(id * 8 + 4)!.val : baseAtk;
+      const release = values.has(id * 8 + 5) ? values.get(id * 8 + 5)!.val : baseRel;
+      publicEvents.push({
+        id,
+        startSec: sEntry.val,
+        durSec: dEntry.val,
+        freqHz: fEntry.val,
+        amp,
+        attack,
+        release,
+        freqRat: fEntry.rat,
+      });
+    }
+
+    const analyzed = analyzePublicScoreEvents(publicEvents, {
+      baseFreqHz: baseF,
+      baseRat: values.get(2)?.rat ?? { n: 440n, d: 1n },
+    });
+    if (!analyzed.ok) {
+      return { ok: false, errors: [analyzed.error], warnings, byteLength: canonicalByteLength };
+    }
+    const { analysis } = analyzed;
+    const derivedTitle = derivePublicModuleTitle(opts.kind ?? 'module', analysis);
+    const [sha256, structureSha256] = await Promise.all([
+      sha256Hex(canonicalJson),
+      computeStructureSha256(analysis.structuralCanonical),
+    ]);
+
+    return {
+      ok: true,
+      errors: [],
+      warnings,
+      canonicalScore,
+      canonicalJson,
+      byteLength: canonicalByteLength,
+      derivedTitle,
+      tuning: analysis.tuningSlug,
+      sha256,
+      structureSha256,
+      stats: {
+        noteCount: cleanNotes.length,
+        soundingCount: analysis.soundingCount,
+        maxPolyphony: analysis.maxPolyphony,
+        durationSec: analysis.durationSec,
+        minHz: analysis.minHz,
+        maxHz: analysis.maxHz,
+        heavyWarning: false,
+        tuningLabel: analysis.tuningLabel,
+        ratioSignature: analysis.ratioSignature,
+        pitchClassesCents: analysis.pitchClassesCents,
+        peakOnsetsPerSec: analysis.peakOnsetsPerSec,
+      },
+    };
+  }
+
   events.sort((a, b) => a.t - b.t || a.delta - b.delta);
   let cur = 0;
   let maxPolyphony = 0;
@@ -894,14 +1258,13 @@ export async function runModuleSafetyPreflight(
     const scaled = v * scale;
     return Number.isFinite(scaled) ? Math.round(scaled) / scale : v;
   };
-  const canonicalJson = JSON.stringify(canonicalScore);
   return {
     ok: true,
     errors: [],
     warnings,
     canonicalScore,
     canonicalJson,
-    byteLength: new TextEncoder().encode(canonicalJson).byteLength,
+    byteLength: canonicalByteLength,
     stats: {
       noteCount: cleanNotes.length,
       soundingCount,
@@ -994,17 +1357,87 @@ function assertId(id: string): string {
   return id;
 }
 
+function normalizeHubUser(raw: unknown): HubUser | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.csrfToken !== 'string') return null;
+  const rawHandle = typeof raw.handle === 'string' && raw.handle
+    ? raw.handle
+    : typeof raw.pseudonym === 'string' && raw.pseudonym
+      ? raw.pseudonym
+      : 'composer';
+  const handle = sanitizeSingleLineText(rawHandle, 64) || 'composer';
+  const pseudonym = typeof raw.pseudonym === 'string' ? sanitizeSingleLineText(raw.pseudonym, 64) : handle;
+  const displayName = typeof raw.displayName === 'string' && raw.displayName.trim()
+    ? sanitizeSingleLineText(raw.displayName, 64)
+    : handle;
+  const role = raw.role === 'trusted' || raw.role === 'moderator' || raw.role === 'admin' ? raw.role : 'user';
+  const out: HubUser = {
+    id: sanitizeSingleLineText(raw.id, 128),
+    handle,
+    pseudonym,
+    displayName,
+    role,
+    csrfToken: raw.csrfToken,
+  };
+  if (typeof raw.createdAt === 'string') out.createdAt = sanitizeSingleLineText(raw.createdAt, 64);
+  if (isRecord(raw.quota)) {
+    out.quota = {
+      dailyLimit: typeof raw.quota.dailyLimit === 'number' ? raw.quota.dailyLimit : undefined,
+      dailyRemaining: typeof raw.quota.dailyRemaining === 'number' ? raw.quota.dailyRemaining : undefined,
+      activeCount: typeof raw.quota.activeCount === 'number' ? raw.quota.activeCount : undefined,
+      maxActive: typeof raw.quota.maxActive === 'number' ? raw.quota.maxActive : undefined,
+    };
+  }
+  return out;
+}
+
+function normalizeModuleStats(raw: unknown): HubModuleStats {
+  const rec = isRecord(raw) ? raw : {};
+  const out: HubModuleStats = {
+    noteCount: typeof rec.noteCount === 'number' && Number.isFinite(rec.noteCount) ? rec.noteCount : 0,
+    soundingCount: typeof rec.soundingCount === 'number' && Number.isFinite(rec.soundingCount) ? rec.soundingCount : 0,
+    maxPolyphony: typeof rec.maxPolyphony === 'number' && Number.isFinite(rec.maxPolyphony) ? rec.maxPolyphony : 0,
+    durationSec: typeof rec.durationSec === 'number' && Number.isFinite(rec.durationSec) ? rec.durationSec : 0,
+    minHz: typeof rec.minHz === 'number' && Number.isFinite(rec.minHz) ? rec.minHz : null,
+    maxHz: typeof rec.maxHz === 'number' && Number.isFinite(rec.maxHz) ? rec.maxHz : null,
+    heavyWarning: rec.heavyWarning === true,
+  };
+  if (typeof rec.tuningLabel === 'string') out.tuningLabel = sanitizeSingleLineText(rec.tuningLabel, 40);
+  if (rec.ratioSignature === null || typeof rec.ratioSignature === 'string') {
+    out.ratioSignature = typeof rec.ratioSignature === 'string' ? sanitizeSingleLineText(rec.ratioSignature, 48) : null;
+  }
+  if (Array.isArray(rec.pitchClassesCents)) {
+    out.pitchClassesCents = rec.pitchClassesCents
+      .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n < 1200)
+      .slice(0, 24);
+  }
+  if (typeof rec.peakOnsetsPerSec === 'number' && Number.isFinite(rec.peakOnsetsPerSec)) {
+    out.peakOnsetsPerSec = rec.peakOnsetsPerSec;
+  }
+  return out;
+}
+
 function normalizeModuleSummary(item: HubModuleSummary): HubModuleSummary {
-  return {
+  const out: HubModuleSummary = {
     ...item,
     title: sanitizeSingleLineText(item.title, 120),
-    description: sanitizePlainText(item.description, 1000),
+    description: typeof item.description === 'string' ? sanitizePlainText(item.description, 1000) : '',
     authorHandle: sanitizeSingleLineText(item.authorHandle, 64),
-    license: sanitizeSingleLineText(item.license, 32) as HubLicense,
+    license: (sanitizeSingleLineText(item.license, 32) || PUBLIC_HUB_LICENSE) as HubLicense,
     tags: Array.isArray(item.tags)
       ? item.tags.map((t) => sanitizeSingleLineText(t, 40)).filter(Boolean).slice(0, 20)
       : [],
+    stats: normalizeModuleStats(item.stats),
   };
+  if (typeof item.privateTitle === 'string') {
+    out.privateTitle = sanitizeSingleLineText(item.privateTitle, 120);
+  }
+  if (typeof item.privateNotes === 'string') {
+    out.privateNotes = sanitizePlainText(item.privateNotes, 1000);
+  }
+  if (typeof item.structureSha256 === 'string') {
+    out.structureSha256 = sanitizeSingleLineText(item.structureSha256, 128);
+  }
+  return out;
 }
 
 function normalizeModPendingItem(item: ModQueuePendingItem): ModQueuePendingItem {
@@ -1033,13 +1466,21 @@ async function readBoundedResponseUtf8(resp: Response, maxBytes: number): Promis
     const declared = Number(lenHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
       try { await resp.body?.cancel(); } catch {}
-      throw new Error(`Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`);
+      throw new HubApiError(
+        `Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`,
+        resp.status || 502,
+        { code: 'RESPONSE_TOO_LARGE' },
+      );
     }
   }
   if (!resp.body) {
     const buf = await resp.arrayBuffer();
     if (buf.byteLength > maxBytes) {
-      throw new Error(`Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`);
+      throw new HubApiError(
+        `Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`,
+        resp.status || 502,
+        { code: 'RESPONSE_TOO_LARGE' },
+      );
     }
     return new TextDecoder().decode(buf);
   }
@@ -1055,7 +1496,11 @@ async function readBoundedResponseUtf8(resp: Response, maxBytes: number): Promis
         total += value.byteLength;
         if (total > maxBytes) {
           try { await reader.cancel(); } catch {}
-          throw new Error(`Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`);
+          throw new HubApiError(
+            `Hub response exceeds safety limit (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`,
+            resp.status || 502,
+            { code: 'RESPONSE_TOO_LARGE' },
+          );
         }
         out += decoder.decode(value, { stream: true });
       }
@@ -1069,7 +1514,9 @@ async function readBoundedResponseUtf8(resp: Response, maxBytes: number): Promis
 
 async function hubFetch<T>(path: string, init: RequestInit = {}, callerSignal?: AbortSignal): Promise<T> {
   const base = getHubApiBaseUrl();
-  if (!base) throw new Error('Community Hub endpoint is not configured yet.');
+  if (!base) {
+    throw new HubApiError('Community Hub endpoint is not configured yet.', 0, { code: 'NOT_CONFIGURED' });
+  }
   const extSignal = callerSignal ?? init.signal ?? undefined;
   const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
     ? AbortSignal.timeout(HUB_FETCH_TIMEOUT_MS)
@@ -1093,39 +1540,164 @@ async function hubFetch<T>(path: string, init: RequestInit = {}, callerSignal?: 
   }
 
   try {
-    const resp = await fetch(`${base}${path}`, {
-      ...init,
-      signal,
-      credentials: 'include',
-      headers: {
-        Accept: 'application/json',
-        ...(init.headers || {}),
-      },
-    });
+    let resp: Response;
+    try {
+      resp = await fetch(`${base}${path}`, {
+        ...init,
+        signal,
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          ...(init.headers || {}),
+        },
+      });
+    } catch (err) {
+      if (err instanceof HubApiError) throw err;
+      const msg = err instanceof Error && err.message
+        ? sanitizeSingleLineText(err.message, 300)
+        : 'Network error while contacting Community Hub.';
+      throw new HubApiError(msg || 'Network error while contacting Community Hub.', 0, {
+        code: 'NETWORK_ERROR',
+        cause: err,
+      });
+    }
+
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (resp.ok && !/\bapplication\/(?:[a-z0-9.+-]+\+)?json\b/.test(contentType)) {
       try { await resp.body?.cancel(); } catch {}
-      throw new Error(`Unexpected hub response type (${sanitizeSingleLineText(contentType || 'missing', 64)}); expected application/json.`);
+      throw new HubApiError(
+        `Unexpected hub response type (${sanitizeSingleLineText(contentType || 'missing', 64)}); expected application/json.`,
+        resp.status,
+        { code: 'INVALID_CONTENT_TYPE' },
+      );
     }
-    const text = await readBoundedResponseUtf8(resp, MAX_HUB_RESPONSE_BYTES);
+    let text: string;
+    try {
+      text = await readBoundedResponseUtf8(resp, MAX_HUB_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof HubApiError) throw err;
+      throw new HubApiError(
+        err instanceof Error && err.message ? sanitizeSingleLineText(err.message, 300) : 'Network stream error.',
+        0,
+        { code: 'NETWORK_ERROR', cause: err },
+      );
+    }
     let json: unknown = null;
     if (text.trim()) {
       const inspected = inspectJsonSafety(text, MAX_HUB_RESPONSE_BYTES, 20);
       if (inspected.ok) {
         json = inspected.value;
       } else if (resp.ok) {
-        throw new Error(`Rejected invalid hub JSON response: ${inspected.error}`);
+        throw new HubApiError(`Rejected invalid hub JSON response: ${inspected.error}`, resp.status, {
+          code: 'INVALID_JSON',
+        });
       }
     }
     if (!resp.ok) {
       const rawErr = isRecord(json) && typeof json.error === 'string' ? sanitizeSingleLineText(json.error, 300) : '';
-      throw new Error(rawErr || `Hub request failed (${resp.status})`);
+      const code = isRecord(json) && typeof json.code === 'string' && json.code.trim()
+        ? sanitizeSingleLineText(json.code, 64)
+        : undefined;
+      const hubMode = isRecord(json) && isHubMode(json.hubMode) ? json.hubMode : undefined;
+      let retryAfterSec: number | undefined;
+      if (isRecord(json) && typeof json.retryAfterSec === 'number' && Number.isFinite(json.retryAfterSec) && json.retryAfterSec > 0) {
+        retryAfterSec = Math.ceil(json.retryAfterSec);
+      } else {
+        const raHeader = resp.headers.get('retry-after');
+        const raNum = raHeader ? Number(raHeader) : NaN;
+        if (Number.isFinite(raNum) && raNum > 0) retryAfterSec = Math.ceil(raNum);
+      }
+      throw new HubApiError(rawErr || `Hub request failed (${resp.status})`, resp.status, {
+        code,
+        hubMode,
+        retryAfterSec,
+      });
     }
     return json as T;
   } finally {
     if (fallbackTimer !== null) clearTimeout(fallbackTimer);
     if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
   }
+}
+
+export interface PublicPublishPayload {
+  kind: PublicModuleKind;
+  tags: PublicHubTag[];
+  license: 'CC0-1.0';
+  consentVersion: string;
+  attestedCc0: boolean;
+  privateTitle?: string;
+  privateNotes?: string;
+  turnstileToken: string;
+  score: InputScore;
+}
+
+interface LegacyPublishPayload {
+  title: string;
+  description: string;
+  kind: HubModuleKind;
+  license: HubLicense;
+  tags: string[];
+  tuning?: string;
+  attestedOriginal: boolean;
+  turnstileToken?: string;
+  score: InputScore;
+}
+
+async function publishModuleRequest(
+  payload: PublicPublishPayload,
+  csrfToken: string,
+): Promise<{ module: HubModuleSummary; duplicate?: boolean }>;
+/** @deprecated Legacy publish payload signature kept only for transitional compilation. */
+async function publishModuleRequest(
+  payload: LegacyPublishPayload,
+  csrfToken: string,
+): Promise<{ module: HubModuleSummary; duplicate?: boolean }>;
+async function publishModuleRequest(
+  payload: PublicPublishPayload | LegacyPublishPayload,
+  csrfToken: string,
+): Promise<{ module: HubModuleSummary; duplicate?: boolean }> {
+  const res = await hubFetch<{ module: HubModuleSummary; duplicate?: boolean }>('/modules', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+    body: JSON.stringify(payload),
+  });
+  if (!isRecord(res) || !isRecord(res.module)) {
+    throw new HubApiError('Invalid publish response from Community Hub.', 502, { code: 'INVALID_RESPONSE' });
+  }
+  return {
+    module: normalizeModuleSummary(res.module as HubModuleSummary),
+    duplicate: res.duplicate === true ? true : undefined,
+  };
+}
+
+async function reportModuleRequest(
+  slug: string,
+  reason: HubReportReason,
+  csrfToken: string,
+): Promise<{ ok: boolean; reportId?: string; quarantined?: boolean }>;
+/** @deprecated Legacy 4-argument report signature; free-form details are never sent. */
+async function reportModuleRequest(
+  slug: string,
+  reason: string,
+  _legacyDetails: string,
+  csrfToken: string,
+): Promise<{ ok: boolean; reportId?: string; quarantined?: boolean }>;
+async function reportModuleRequest(
+  slug: string,
+  reason: string,
+  csrfOrLegacyDetails: string,
+  maybeCsrf?: string,
+): Promise<{ ok: boolean; reportId?: string; quarantined?: boolean }> {
+  const csrfToken = maybeCsrf !== undefined ? maybeCsrf : csrfOrLegacyDetails;
+  return hubFetch<{ ok: boolean; reportId?: string; quarantined?: boolean }>(
+    `/modules/${encodeURIComponent(assertSlug(slug))}/report`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ reason }),
+    },
+  );
 }
 
 export const remoteLibraryClient = {
@@ -1139,62 +1711,91 @@ export const remoteLibraryClient = {
     return `${base}/auth/${provider}${ret}`;
   },
   getHealth: (signal?: AbortSignal) => hubFetch<HubHealth>('/health', {}, signal),
-  getMe: (signal?: AbortSignal) => hubFetch<{ user: HubUser | null }>('/auth/me', {}, signal),
+  getMe: async (signal?: AbortSignal) => {
+    const res = await hubFetch<{ user: unknown }>('/auth/me', {}, signal);
+    return { user: isRecord(res) ? normalizeHubUser(res.user) : null };
+  },
   logout: (csrfToken: string) => hubFetch<{ ok: boolean }>('/auth/logout', {
     method: 'POST',
     headers: { 'X-CSRF-Token': csrfToken },
   }),
-  listModules: async (query: { q?: string; kind?: string; sort?: string; limit?: number; offset?: number } = {}, signal?: AbortSignal) => {
-    const sp = new URLSearchParams();
-    if (query.q) sp.set('q', query.q);
-    if (query.kind && query.kind !== 'all') sp.set('kind', query.kind);
-    if (query.sort) sp.set('sort', query.sort);
-    if (query.limit) sp.set('limit', String(query.limit));
-    if (query.offset) sp.set('offset', String(query.offset));
-    const qs = sp.toString();
-    const res = await hubFetch<{ items: HubModuleSummary[]; total: number }>(`/modules${qs ? '?' + qs : ''}`, {}, signal);
+  deleteAccount: (csrfToken: string) => hubFetch<{ ok: boolean }>('/auth/me', {
+    method: 'DELETE',
+    headers: { 'X-CSRF-Token': csrfToken },
+  }),
+  listMyModules: async (signal?: AbortSignal) => {
+    const res = await hubFetch<{ items: HubModuleSummary[] }>('/my/modules', {}, signal);
     const items = isRecord(res) && Array.isArray(res.items)
       ? res.items.filter((it): it is HubModuleSummary => isRecord(it)).map(normalizeModuleSummary)
       : [];
-    const total = isRecord(res) && typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : items.length;
-    return { items, total };
+    return { items };
+  },
+  deleteModule: (slug: string, csrfToken: string) =>
+    hubFetch<{ ok: boolean; id?: string }>(`/modules/${encodeURIComponent(assertSlug(slug))}`, {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': csrfToken },
+    }),
+  listModules: async (
+    query: {
+      q?: string;
+      kind?: string;
+      tag?: string;
+      sort?: 'newest' | 'popular';
+      limit?: number;
+      cursor?: string;
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams();
+    if (query.q) sp.set('q', query.q);
+    if (query.kind && query.kind !== 'all') sp.set('kind', query.kind);
+    if (query.tag && query.tag !== 'all') sp.set('tag', query.tag);
+    if (query.sort) sp.set('sort', query.sort);
+    if (query.limit) sp.set('limit', String(query.limit));
+    if (query.cursor) sp.set('cursor', query.cursor);
+    const qs = sp.toString();
+    const res = await hubFetch<{
+      items: HubModuleSummary[];
+      nextCursor?: string | null;
+      hasMore?: boolean;
+      total?: number;
+    }>(`/modules${qs ? '?' + qs : ''}`, {}, signal);
+    const items = isRecord(res) && Array.isArray(res.items)
+      ? res.items.filter((it): it is HubModuleSummary => isRecord(it)).map(normalizeModuleSummary)
+      : [];
+    const nextCursor = isRecord(res) && typeof res.nextCursor === 'string' && res.nextCursor.length > 0
+      ? res.nextCursor
+      : null;
+    const hasMore = isRecord(res) && typeof res.hasMore === 'boolean'
+      ? res.hasMore
+      : nextCursor !== null;
+    const total = isRecord(res) && typeof res.total === 'number' && Number.isFinite(res.total)
+      ? res.total
+      : undefined;
+    return { items, nextCursor, hasMore, ...(total !== undefined ? { total } : {}) };
   },
   getModuleVersion: async (slug: string, version?: number, signal?: AbortSignal) => {
     const safeSlug = assertSlug(slug);
     const vPath = version != null ? `/v/${assertVersion(version)}` : '/latest';
     const meta = await hubFetch<{ module: HubModuleSummary; score: InputScore }>(`/modules/${encodeURIComponent(safeSlug)}${vPath}`, {}, signal);
     if (!isRecord(meta) || !isRecord(meta.module)) {
-      throw new Error('Invalid community module response metadata.');
+      throw new HubApiError('Invalid community module response metadata.', 502, { code: 'INVALID_RESPONSE' });
     }
-    // Client-side defense in depth: re-verify even signed hub payloads and return the canonical sanitized score.
-    const check = await runModuleSafetyPreflight(meta.score, { canonicalizeExpressions: false });
-    if (!check.ok || !check.canonicalScore) throw new Error(`Blocked unsafe community module: ${check.errors[0] ?? 'Validation failed.'}`);
+    // Client-side defense in depth: re-verify and canonicalize fetched hub payloads against strict public policy!
+    const check = await runModuleSafetyPreflight(meta.score, { mode: 'public' });
+    if (!check.ok || !check.canonicalScore) {
+      throw new Error(`Blocked unsafe community module: ${check.errors[0] ?? 'Validation failed.'}`);
+    }
     return { module: normalizeModuleSummary(meta.module as HubModuleSummary), score: check.canonicalScore };
   },
-  publishModule: (payload: {
-    title: string;
-    description: string;
-    kind: HubModuleKind;
-    license: HubLicense;
-    tags: string[];
-    tuning?: string;
-    attestedOriginal: boolean;
-    turnstileToken?: string;
-    score: InputScore;
-  }, csrfToken: string) => hubFetch<{ module: HubModuleSummary }>('/modules', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-    body: JSON.stringify(payload),
-  }),
-  toggleStar: async (slug: string, csrfToken: string) => hubFetch<{ starred: boolean; starsCount: number }>(`/modules/${encodeURIComponent(assertSlug(slug))}/star`, {
-    method: 'POST',
-    headers: { 'X-CSRF-Token': csrfToken },
-  }),
-  reportModule: async (slug: string, reason: string, details: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId?: string }>(`/modules/${encodeURIComponent(assertSlug(slug))}/report`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-    body: JSON.stringify({ reason, details }),
-  }),
+  publishModule: publishModuleRequest,
+  toggleStar: async (slug: string, csrfToken: string) =>
+    hubFetch<{ starred: boolean; starsCount: number }>(`/modules/${encodeURIComponent(assertSlug(slug))}/star`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+    }),
+  reportModule: reportModuleRequest,
+  /** @deprecated Removed from unsupervised public hub UI; retained only for Wave-1 transitional typecheck. */
   getModQueue: async (signal?: AbortSignal) => {
     const res = await hubFetch<{ pending: ModQueuePendingItem[]; reports: ModQueueReportItem[] }>('/mod/queue', {}, signal);
     const pending = isRecord(res) && Array.isArray(res.pending)
@@ -1205,13 +1806,17 @@ export const remoteLibraryClient = {
       : [];
     return { pending, reports };
   },
-  decideModModule: async (moduleId: string, decision: ModDecision, reason: string, csrfToken: string) => hubFetch<{ ok: boolean; decision: ModDecision }>(`/mod/modules/${encodeURIComponent(assertId(moduleId))}/decision`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-    body: JSON.stringify({ decision, reason }),
-  }),
-  dismissModReport: async (reportId: string, csrfToken: string) => hubFetch<{ ok: boolean; reportId: string }>(`/mod/reports/${encodeURIComponent(assertId(reportId))}/dismiss`, {
-    method: 'POST',
-    headers: { 'X-CSRF-Token': csrfToken },
-  }),
+  /** @deprecated Removed from unsupervised public hub UI; retained only for Wave-1 transitional typecheck. */
+  decideModModule: async (moduleId: string, decision: ModDecision, reason: string, csrfToken: string) =>
+    hubFetch<{ ok: boolean; decision: ModDecision }>(`/mod/modules/${encodeURIComponent(assertId(moduleId))}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ decision, reason }),
+    }),
+  /** @deprecated Removed from unsupervised public hub UI; retained only for Wave-1 transitional typecheck. */
+  dismissModReport: async (reportId: string, csrfToken: string) =>
+    hubFetch<{ ok: boolean; reportId: string }>(`/mod/reports/${encodeURIComponent(assertId(reportId))}/dismiss`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+    }),
 };

@@ -21,6 +21,37 @@
  *      optional `instrumentRule`, `anchors`, and `mix` are strictly whitelisted and clamped.
  */
 
+import {
+  PUBLIC_MAX_SCORE_BYTES,
+  PUBLIC_MAX_NOTES,
+  PUBLIC_MAX_START_SEC,
+  PUBLIC_MAX_DURATION_SEC,
+  PUBLIC_MIN_NOTE_DUR_SEC,
+  PUBLIC_MAX_AMPLITUDE,
+  PUBLIC_MAX_ATTACK_SHARE,
+  PUBLIC_MAX_RELEASE_SHARE,
+  PUBLIC_MIN_REPEAT_RATIO,
+  PUBLIC_MAX_REPEAT_RATIO,
+  PUBLIC_BASE_MIN_FREQ_HZ,
+  PUBLIC_BASE_MAX_FREQ_HZ,
+  PUBLIC_BASE_MIN_DUR_SEC,
+  PUBLIC_BASE_MAX_DUR_SEC,
+  PUBLIC_BASE_MAX_START_SEC,
+  ALLOWED_PUBLIC_IR_PRESETS,
+  isAllowedPublicInstrument,
+  isAllowedPublicArticulation,
+  createVoiceSlotMapper,
+  sanitizePublicMix,
+  analyzePublicScoreEvents,
+  derivePublicModuleTitle,
+  type PublicEvaluatedNote,
+  type PublicModuleKind,
+  type PublicTuningLabel,
+  type PublicTuningSlug,
+} from '../../src/library/hub-policy.ts';
+
+export * from '../../src/library/hub-policy.ts';
+
 export const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_NOTES = 25_000;
 export const MAX_JSON_DEPTH = 16;
@@ -48,7 +79,8 @@ const SAFE_RULE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const SAFE_PRESET_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const SAFE_TIMESIG_RE = /^([1-9]\d?)\/(1|2|4|8|16|32)$/;
 const SAFE_ARTIC_RE = /^[a-z-]{1,20}$/;
-const ALLOWED_IR_PRESETS = new Set(['chamber', 'studio', 'recital', 'hall', 'cathedral', 'plate', 'algorithmic']);
+const ALLOWED_IR_PRESETS = new Set<string>(ALLOWED_PUBLIC_IR_PRESETS);
+const BOUND_EPS = 1e-9;
 
 const PROP_CANON: Readonly<Record<string, readonly [string, number]>> = Object.freeze({
   t: ['t', 0], s: ['t', 0], start: ['t', 0], startTime: ['t', 0],
@@ -67,10 +99,41 @@ export interface EdgeModuleStats {
   minHz: number | null;
   maxHz: number | null;
   heavyWarning: boolean;
+  tuningLabel?: PublicTuningLabel;
+  ratioSignature?: string | null;
+  pitchClassesCents?: number[];
+  peakOnsetsPerSec?: number;
 }
 
+export interface PublicEdgeModuleStats extends EdgeModuleStats {
+  tuningLabel: PublicTuningLabel;
+  ratioSignature: string | null;
+  pitchClassesCents: number[];
+  peakOnsetsPerSec: number;
+}
+
+export type PublicEdgeValidationResult =
+  | {
+      ok: true;
+      canonicalJson: string;
+      byteLength: number;
+      stats: PublicEdgeModuleStats;
+      derivedTitle: string;
+      tuning: PublicTuningSlug;
+      structuralCanonical: string;
+    }
+  | { ok: false; error: string };
+
 export type EdgeValidationResult =
-  | { ok: true; canonicalJson: string; byteLength: number; stats: EdgeModuleStats }
+  | {
+      ok: true;
+      canonicalJson: string;
+      byteLength: number;
+      stats: EdgeModuleStats;
+      derivedTitle?: string;
+      tuning?: PublicTuningSlug;
+      structuralCanonical?: string;
+    }
   | { ok: false; error: string };
 
 export function sanitizePlainText(raw: unknown, maxLen: number): string {
@@ -553,10 +616,26 @@ function ratToSmooth(rat: Rat): SmoothInfo | null {
   return null;
 }
 
+function ratToDouble(rat: Rat, fallback: number): number {
+  const nBits = bitLen(rat.n);
+  const dBits = bitLen(rat.d);
+  if (nBits <= 980 && dBits <= 980) {
+    const exact = Number(rat.n) / Number(rat.d);
+    if (Number.isFinite(exact)) return exact;
+  }
+  const shift = Math.max(0, Math.max(nBits, dBits) - 53);
+  if (shift > 0) {
+    const sn = Number(rat.n >> BigInt(shift));
+    const sd = Number(rat.d >> BigInt(shift));
+    if (sd !== 0 && Number.isFinite(sn / sd)) return sn / sd;
+  }
+  return fallback;
+}
+
 function valFromRat(val: number, rat: Rat): CheckedVal {
   const costBits = Math.max(1, bitLen(rat.n) + bitLen(rat.d));
   checkCostBits(costBits);
-  return { val, costBits, rat, smooth: ratToSmooth(rat), terms: 1, radDepth: 0, approx: false };
+  return { val: ratToDouble(rat, val), costBits, rat, smooth: ratToSmooth(rat), terms: 1, radDepth: 0, approx: false };
 }
 
 function combineExpDen(a: bigint, b: bigint): bigint | null {
@@ -774,7 +853,8 @@ export function sanitizeAnchors(raw: unknown): Record<string, unknown> | undefin
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function sanitizeMix(raw: unknown): Record<string, unknown> | undefined {
+export function sanitizeMix(raw: unknown, publicMode = true): Record<string, unknown> | undefined {
+  if (publicMode) return sanitizePublicMix(raw);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const src = raw as Record<string, unknown>;
   const out: Record<string, unknown> = {};
@@ -784,11 +864,12 @@ export function sanitizeMix(raw: unknown): Record<string, unknown> | undefined {
   const dt = clampFinite(src.delayTimeSec, 0.01, 2.0); if (dt !== undefined) out.delayTimeSec = dt;
   const df = clampFinite(src.delayFeedback, 0, 0.92); if (df !== undefined) out.delayFeedback = df;
   const dw = clampFinite(src.delayWet, 0, 1); if (dw !== undefined) out.delayWet = dw;
+  const sym = clampFinite(src.sympatheticAmount, 0, 0.14); if (sym !== undefined) out.sympatheticAmount = sym;
   const tilt = clampFinite(src.masterTiltDb, -6, 6); if (tilt !== undefined) out.masterTiltDb = tilt;
   const glue = clampFinite(src.masterGlue, 0, 1); if (glue !== undefined) out.masterGlue = glue;
   const ceil = clampFinite(src.masterCeilingDb, -6, -0.1); if (ceil !== undefined) out.masterCeilingDb = ceil;
   if (src.channels && typeof src.channels === 'object' && !Array.isArray(src.channels)) {
-    const chansOut: Record<string, Record<string, unknown>> = {};
+    const chansOut = Object.create(null) as Record<string, Record<string, unknown>>;
     let count = 0;
     for (const [k, v] of Object.entries(src.channels as Record<string, unknown>)) {
       if (count >= MAX_MIX_CHANNELS) break;
@@ -826,8 +907,23 @@ export function sanitizeMix(raw: unknown): Record<string, unknown> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationResult {
-  const parsed = parseSafeJson(rawJson, MAX_UPLOAD_BYTES, MAX_JSON_DEPTH);
+export function validateAndCanonicalizeScore(
+  rawJson: string,
+  opts?: { mode?: 'public'; kind?: PublicModuleKind },
+): PublicEdgeValidationResult;
+export function validateAndCanonicalizeScore(
+  rawJson: string,
+  opts: { mode: 'permissive'; kind?: PublicModuleKind },
+): EdgeValidationResult;
+export function validateAndCanonicalizeScore(
+  rawJson: string,
+  opts?: { mode?: 'public' | 'permissive'; kind?: PublicModuleKind },
+): EdgeValidationResult {
+  const isPublic = (opts?.mode ?? 'public') === 'public';
+  const maxBytes = isPublic ? PUBLIC_MAX_SCORE_BYTES : MAX_UPLOAD_BYTES;
+  const maxNotes = isPublic ? PUBLIC_MAX_NOTES : MAX_NOTES;
+
+  const parsed = parseSafeJson(rawJson, maxBytes, MAX_JSON_DEPTH);
   if (!parsed.ok) return parsed;
   const root = parsed.value;
   if (!root || typeof root !== 'object' || Array.isArray(root)) {
@@ -837,8 +933,8 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
   if (!obj.baseNote || typeof obj.baseNote !== 'object' || Array.isArray(obj.baseNote) || !Array.isArray(obj.notes)) {
     return { ok: false, error: 'Score must include object "baseNote" and array "notes".' };
   }
-  if (obj.notes.length > MAX_NOTES) {
-    return { ok: false, error: `Score exceeds maximum note count (${MAX_NOTES}).` };
+  if (obj.notes.length > maxNotes) {
+    return { ok: false, error: `Score exceeds maximum note count (${maxNotes}).` };
   }
 
   let totalFuel = MAX_TOTAL_FUEL;
@@ -858,6 +954,7 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
   const cleanBase: Record<string, unknown> = {};
   const cleanNotes: Array<Record<string, unknown>> = [];
   const seenIds = new Set<number>();
+  const mapVoiceSlot = createVoiceSlotMapper();
 
   try {
     EXPR_FIELDS.forEach((f, idx) => {
@@ -866,10 +963,26 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     });
     const bc = normalizeColor(baseIn.color);
     if (bc) cleanBase.color = bc;
-    if (typeof baseIn.instrument === 'string') {
-      const inst = baseIn.instrument.trim().toLowerCase();
-      if (FORBIDDEN_KEYS.has(inst)) return { ok: false, error: 'Forbidden instrument name.' };
-      if (SAFE_INST_RE.test(inst)) cleanBase.instrument = inst;
+    if (baseIn.instrument !== undefined && baseIn.instrument !== null) {
+      if (typeof baseIn.instrument !== 'string') {
+        if (isPublic) return { ok: false, error: 'baseNote.instrument must be a string.' };
+      } else {
+        const inst = baseIn.instrument.trim().toLowerCase();
+        if (FORBIDDEN_KEYS.has(inst)) return { ok: false, error: 'Forbidden instrument name.' };
+        if (isPublic) {
+          if (inst.length > 0) {
+            if (!isAllowedPublicInstrument(inst)) {
+              return {
+                ok: false,
+                error: `Unsupported instrument "${sanitizePlainText(baseIn.instrument, 48)}" for public hub; use a built-in instrument.`,
+              };
+            }
+            cleanBase.instrument = inst;
+          }
+        } else if (SAFE_INST_RE.test(inst)) {
+          cleanBase.instrument = inst;
+        }
+      }
     }
     if (typeof baseIn.repeat === 'string' && baseIn.repeat.trim()) {
       const b: Budget = { expr: MAX_EXPR_FUEL, total: totalFuel };
@@ -897,12 +1010,36 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
         const c = compileField(id, idx, nIn[f], `[${id}].${f}`);
         if (c !== undefined) clean[f] = c;
       });
+      if (isPublic && nIn.measure !== true) {
+        if (clean.startTime === undefined || clean.duration === undefined || clean.frequency === undefined) {
+          return {
+            ok: false,
+            error: `Note [${id}] must define startTime, duration, and frequency for public hub publishing.`,
+          };
+        }
+      }
       const col = normalizeColor(nIn.color);
       if (col) clean.color = col;
-      if (typeof nIn.instrument === 'string') {
-        const inst = nIn.instrument.trim().toLowerCase();
-        if (FORBIDDEN_KEYS.has(inst)) return { ok: false, error: 'Forbidden instrument name.' };
-        if (SAFE_INST_RE.test(inst)) clean.instrument = inst;
+      if (nIn.instrument !== undefined && nIn.instrument !== null) {
+        if (typeof nIn.instrument !== 'string') {
+          if (isPublic) return { ok: false, error: `[${id}].instrument must be a string.` };
+        } else {
+          const inst = nIn.instrument.trim().toLowerCase();
+          if (FORBIDDEN_KEYS.has(inst)) return { ok: false, error: 'Forbidden instrument name.' };
+          if (isPublic) {
+            if (inst.length > 0) {
+              if (!isAllowedPublicInstrument(inst)) {
+                return {
+                  ok: false,
+                  error: `Unsupported instrument "${sanitizePlainText(nIn.instrument, 48)}" for public hub; use a built-in instrument.`,
+                };
+              }
+              clean.instrument = inst;
+            }
+          } else if (SAFE_INST_RE.test(inst)) {
+            clean.instrument = inst;
+          }
+        }
       }
       if (nIn.measure === true) clean.measure = true;
       if (typeof nIn.timeSignature === 'string' && SAFE_TIMESIG_RE.test(nIn.timeSignature.trim())) {
@@ -911,9 +1048,19 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
       if (typeof nIn.pan === 'number' && Number.isFinite(nIn.pan)) clean.pan = Math.max(-1, Math.min(1, Math.round(nIn.pan * 1000) / 1000));
       if (typeof nIn.brightness === 'number' && Number.isFinite(nIn.brightness)) clean.brightness = Math.max(0, Math.min(1, Math.round(nIn.brightness * 1000) / 1000));
       if (typeof nIn.vibrato === 'number' && Number.isFinite(nIn.vibrato)) clean.vibrato = Math.max(0, Math.min(1, Math.round(nIn.vibrato * 1000) / 1000));
-      if (typeof nIn.articulation === 'string' && SAFE_ARTIC_RE.test(nIn.articulation)) clean.articulation = nIn.articulation;
+      if (typeof nIn.articulation === 'string') {
+        if (isPublic) {
+          const artic = nIn.articulation.trim().toLowerCase();
+          if (isAllowedPublicArticulation(artic)) clean.articulation = artic;
+        } else if (SAFE_ARTIC_RE.test(nIn.articulation)) {
+          clean.articulation = nIn.articulation;
+        }
+      }
       if (typeof nIn.sustain === 'boolean') clean.sustain = nIn.sustain;
-      if (typeof nIn.voice === 'string') {
+      if (isPublic) {
+        const slot = mapVoiceSlot(nIn.voice);
+        if (slot) clean.voice = slot;
+      } else if (typeof nIn.voice === 'string') {
         const v = sanitizePlainText(nIn.voice, 32);
         if (v) clean.voice = v;
       }
@@ -923,14 +1070,25 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     return { ok: false, error: e instanceof Error ? e.message : 'Expression validation failed.' };
   }
 
+  // Resolve inherited interpretation refs ([n].a / [n].attack / [n].release -> baseNote when omitted).
+  const resolveDep = (dep: number): number => {
+    if (nodes.has(dep)) return dep;
+    const vIdx = dep % 8;
+    if (vIdx >= 3 && dep >= 8 && nodes.has(vIdx)) return vIdx;
+    return dep;
+  };
+
   // Kahn topological sort over all (noteId, varIndex) nodes for strict cycle rejection.
   const indeg = new Map<number, number>();
   const revAdj = new Map<number, number[]>();
   for (const [key, info] of nodes) {
     let deg = 0;
-    for (const dep of info.refs) {
+    const seenDeps = new Set<number>();
+    for (const rawDep of info.refs) {
+      const dep = resolveDep(rawDep);
       if (dep === key) return { ok: false, error: 'Self-referential dependency cycle detected.' };
-      if (!nodes.has(dep)) continue;
+      if (!nodes.has(dep) || seenDeps.has(dep)) continue;
+      seenDeps.add(dep);
       deg++;
       const list = revAdj.get(dep);
       if (list) list.push(key);
@@ -963,6 +1121,10 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     if (v === 1 || v === 3) return valFromRat(1, { n: 1n, d: 1n });
     return valFromRat(0, { n: 0n, d: 1n });
   };
+  const lookupVal = (rawDep: number): CheckedVal => {
+    const dep = resolveDep(rawDep);
+    return values.get(dep) ?? defaultFor(dep);
+  };
   const FIELD_BOUNDS: ReadonlyArray<readonly [number, number]> = [
     [-3600, 86400], // startTime
     [0, 86400],     // duration
@@ -972,28 +1134,152 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     [0, 120],       // release
   ];
   const evalState: EvalBudgetState = { radOps: 0, cancelOps: 0 };
+  let repeatVal: number | undefined;
   try {
     for (const key of order) {
       const info = nodes.get(key)!;
-      const res = evalAstChecked(info.ast, (dep) => values.get(dep) ?? defaultFor(dep), evalState);
+      const res = evalAstChecked(info.ast, lookupVal, evalState);
       if (!Number.isFinite(res.val)) {
         return { ok: false, error: 'Expression evaluates to a non-finite number (Infinity/NaN or exponent overflow).' };
       }
       const vIdx = key % 8;
       const bounds = FIELD_BOUNDS[vIdx];
-      if (bounds && (res.val < bounds[0] || res.val > bounds[1])) {
+      if (bounds && (res.val < bounds[0] - BOUND_EPS || res.val > bounds[1] + BOUND_EPS)) {
         return { ok: false, error: `${EXPR_FIELDS[vIdx]} evaluates outside safe acoustic bounds [${bounds[0]}, ${bounds[1]}].` };
       }
       values.set(key, res);
     }
     if (repeatAst) {
-      const rr = evalAstChecked(repeatAst, (dep) => values.get(dep) ?? defaultFor(dep), evalState);
-      if (!Number.isFinite(rr.val) || rr.val < 0.01 || rr.val > 1000) {
+      const rr = evalAstChecked(repeatAst, lookupVal, evalState);
+      if (isPublic) {
+        if (!Number.isFinite(rr.val) || rr.val < PUBLIC_MIN_REPEAT_RATIO - BOUND_EPS || rr.val > PUBLIC_MAX_REPEAT_RATIO + BOUND_EPS) {
+          return {
+            ok: false,
+            error: `baseNote.repeat must evaluate within [${PUBLIC_MIN_REPEAT_RATIO}, ${PUBLIC_MAX_REPEAT_RATIO}] for public hub publishing.`,
+          };
+        }
+      } else if (!Number.isFinite(rr.val) || rr.val < 0.01 || rr.val > 1000) {
         return { ok: false, error: 'baseNote.repeat must evaluate to a finite interval within [0.01, 1000].' };
       }
+      repeatVal = rr.val;
     }
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : 'Expression exceeds evaluation budget.' };
+  }
+  void repeatVal;
+
+  const canonicalRoot: Record<string, unknown> = { baseNote: cleanBase, notes: cleanNotes };
+  if (typeof obj.instrumentRule === 'string') {
+    const trimmedRule = obj.instrumentRule.trim();
+    if (isPublic) {
+      if (trimmedRule === 'start-time') canonicalRoot.instrumentRule = 'start-time';
+    } else if (SAFE_RULE_RE.test(trimmedRule)) {
+      canonicalRoot.instrumentRule = trimmedRule;
+    }
+  }
+  const cleanAnchors = sanitizeAnchors(obj.anchors);
+  if (cleanAnchors) canonicalRoot.anchors = cleanAnchors;
+  const cleanMix = sanitizeMix(obj.mix, isPublic);
+  if (cleanMix) canonicalRoot.mix = cleanMix;
+
+  const canonicalJson = JSON.stringify(canonicalRoot);
+  const byteLength = new TextEncoder().encode(canonicalJson).byteLength;
+  if (byteLength > maxBytes) {
+    return { ok: false, error: `Canonical score exceeds ${maxBytes} bytes.` };
+  }
+
+  if (isPublic) {
+    const baseT = values.get(0)?.val ?? 0;
+    const baseD = values.get(1)?.val ?? 1;
+    const baseF = values.get(2)?.val ?? 440;
+    const baseA = values.get(3)?.val ?? 1;
+    const baseAtk = values.has(4) ? values.get(4)!.val : undefined;
+    const baseRel = values.has(5) ? values.get(5)!.val : undefined;
+
+    if (baseT < -BOUND_EPS || baseT > PUBLIC_BASE_MAX_START_SEC + BOUND_EPS) {
+      return { ok: false, error: `baseNote.startTime must be within [0, ${PUBLIC_BASE_MAX_START_SEC}] seconds.` };
+    }
+    if (baseD < PUBLIC_BASE_MIN_DUR_SEC - BOUND_EPS || baseD > PUBLIC_BASE_MAX_DUR_SEC + BOUND_EPS) {
+      return { ok: false, error: `baseNote.duration must be within [${PUBLIC_BASE_MIN_DUR_SEC}, ${PUBLIC_BASE_MAX_DUR_SEC}] seconds.` };
+    }
+    if (baseF < PUBLIC_BASE_MIN_FREQ_HZ - BOUND_EPS || baseF > PUBLIC_BASE_MAX_FREQ_HZ + BOUND_EPS) {
+      return { ok: false, error: `baseNote.frequency must be within [${PUBLIC_BASE_MIN_FREQ_HZ}, ${PUBLIC_BASE_MAX_FREQ_HZ}] Hz.` };
+    }
+    if (baseA < -BOUND_EPS || baseA > PUBLIC_MAX_AMPLITUDE + BOUND_EPS) {
+      return { ok: false, error: `baseNote.amplitude must be within [0, ${PUBLIC_MAX_AMPLITUDE}].` };
+    }
+    if (baseAtk !== undefined && (baseAtk < -BOUND_EPS || baseAtk > PUBLIC_MAX_ATTACK_SHARE + BOUND_EPS)) {
+      return { ok: false, error: `baseNote.attack must be within [0, ${PUBLIC_MAX_ATTACK_SHARE}].` };
+    }
+    if (baseRel !== undefined && (baseRel < -BOUND_EPS || baseRel > PUBLIC_MAX_RELEASE_SHARE + BOUND_EPS)) {
+      return { ok: false, error: `baseNote.release must be within [0, ${PUBLIC_MAX_RELEASE_SHARE}].` };
+    }
+
+    const publicEvents: PublicEvaluatedNote[] = [];
+    for (const n of cleanNotes) {
+      const id = n.id as number;
+      if (n.measure === true) {
+        if (n.startTime !== undefined) {
+          const ms = values.get(id * 8)?.val ?? 0;
+          if (ms < -BOUND_EPS || ms > PUBLIC_MAX_START_SEC + BOUND_EPS) {
+            return { ok: false, error: `Measure [${id}] startTime must be within [0, ${PUBLIC_MAX_START_SEC}] seconds.` };
+          }
+        }
+        if (n.duration !== undefined) {
+          const md = values.get(id * 8 + 1)?.val ?? 0;
+          if (md < PUBLIC_MIN_NOTE_DUR_SEC - BOUND_EPS || md > PUBLIC_MAX_DURATION_SEC + BOUND_EPS) {
+            return { ok: false, error: `Measure [${id}] duration must be within [${PUBLIC_MIN_NOTE_DUR_SEC}, ${PUBLIC_MAX_DURATION_SEC}] seconds.` };
+          }
+        }
+        continue;
+      }
+      const sEntry = values.get(id * 8)!;
+      const dEntry = values.get(id * 8 + 1)!;
+      const fEntry = values.get(id * 8 + 2)!;
+      const amp = values.has(id * 8 + 3) ? values.get(id * 8 + 3)!.val : baseA;
+      const attack = values.has(id * 8 + 4) ? values.get(id * 8 + 4)!.val : baseAtk;
+      const release = values.has(id * 8 + 5) ? values.get(id * 8 + 5)!.val : baseRel;
+      publicEvents.push({
+        id,
+        startSec: sEntry.val,
+        durSec: dEntry.val,
+        freqHz: fEntry.val,
+        amp,
+        attack,
+        release,
+        freqRat: fEntry.rat,
+      });
+    }
+
+    const analyzed = analyzePublicScoreEvents(publicEvents, {
+      baseFreqHz: baseF,
+      baseRat: values.get(2)?.rat ?? { n: 440n, d: 1n },
+    });
+    if (!analyzed.ok) return analyzed;
+    const { analysis } = analyzed;
+    const derivedTitle = derivePublicModuleTitle(opts?.kind ?? 'module', analysis);
+
+    return {
+      ok: true,
+      canonicalJson,
+      byteLength,
+      derivedTitle,
+      tuning: analysis.tuningSlug,
+      structuralCanonical: analysis.structuralCanonical,
+      stats: {
+        noteCount: cleanNotes.length,
+        soundingCount: analysis.soundingCount,
+        maxPolyphony: analysis.maxPolyphony,
+        durationSec: analysis.durationSec,
+        minHz: analysis.minHz,
+        maxHz: analysis.maxHz,
+        heavyWarning: false,
+        tuningLabel: analysis.tuningLabel,
+        ratioSignature: analysis.ratioSignature,
+        pitchClassesCents: analysis.pitchClassesCents,
+        peakOnsetsPerSec: analysis.peakOnsetsPerSec,
+      },
+    };
   }
 
   const sweep: Array<{ t: number; d: number }> = [];
@@ -1025,17 +1311,6 @@ export function validateAndCanonicalizeScore(rawJson: string): EdgeValidationRes
     if (active > maxPolyphony) maxPolyphony = active;
   }
 
-  const canonicalRoot: Record<string, unknown> = { baseNote: cleanBase, notes: cleanNotes };
-  if (typeof obj.instrumentRule === 'string' && SAFE_RULE_RE.test(obj.instrumentRule.trim())) {
-    canonicalRoot.instrumentRule = obj.instrumentRule.trim();
-  }
-  const cleanAnchors = sanitizeAnchors(obj.anchors);
-  if (cleanAnchors) canonicalRoot.anchors = cleanAnchors;
-  const cleanMix = sanitizeMix(obj.mix);
-  if (cleanMix) canonicalRoot.mix = cleanMix;
-
-  const canonicalJson = JSON.stringify(canonicalRoot);
-  const byteLength = new TextEncoder().encode(canonicalJson).byteLength;
   return {
     ok: true,
     canonicalJson,
