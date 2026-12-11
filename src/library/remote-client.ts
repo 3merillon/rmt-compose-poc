@@ -9,6 +9,9 @@
  */
 import { Module } from '../module.ts';
 import { EXPRESSION_VARS, isMeasureNote } from '../note.ts';
+import { MAX_MODULE_BYTES, MAX_MODULE_NOTES } from '../limits.ts';
+import { migrateTimeModel } from '../migrate/relational-time.ts';
+import { migrateSyntax } from '../migrate/legacy-syntax.ts';
 import { isInputScore, isRecord, type InputScore, type ModuleAnchors, type ScoreMixState, type ScoreNote } from '../model-types.ts';
 import { validateExpressionSyntax } from '../utils/safe-expression-validator.ts';
 import { isForbiddenObjectKey, sanitizeMixState, SAFE_INSTRUMENT_RE } from '../audio/mix-sanitize.ts';
@@ -81,6 +84,7 @@ export function evaluateScoreInWorker(
   return new Promise((resolve) => {
     let settled = false;
     let workerReady = false;
+    let evalTimer: ReturnType<typeof setTimeout> | null = null;
     let worker: Worker;
     try {
       worker = new Worker(new URL('./sandbox-eval-worker.ts', import.meta.url), { type: 'module' });
@@ -92,23 +96,38 @@ export function evaluateScoreInWorker(
     const finish = (res: SandboxEvalResponse) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(startupTimer);
+      if (evalTimer !== null) clearTimeout(evalTimer);
       signal?.removeEventListener('abort', onAbort);
       try { worker.terminate(); } catch {}
       resolve(res);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
+    // Separate network/module startup latency from CPU evaluation timeout so a slow script
+    // fetch (e.g. 3.4s on throttled mobile) can never race `__rmtWorkerReady` and mislabel
+    // a fast legitimate session as a stalled evaluation!
+    const startupTimeoutMs = Math.max(5_000, timeoutMs);
+    const startupTimer = setTimeout(() => {
       finish({
         ok: false,
-        error: `Score evaluation timed out (exceeded ${(timeoutMs / 1000).toFixed(1)} s safety limit).`,
-        failureKind: workerReady ? 'timeout' : 'worker_unavailable',
+        error: 'Isolated score verifier worker did not finish loading in time.',
+        failureKind: 'worker_unavailable',
       });
-    }, timeoutMs);
+    }, startupTimeoutMs);
     worker.onmessage = (ev: MessageEvent<SandboxEvalResponse | { __rmtWorkerReady?: boolean }>) => {
       const data = ev.data;
       if (data && typeof data === 'object' && '__rmtWorkerReady' in data && data.__rmtWorkerReady === true) {
-        workerReady = true;
+        if (!workerReady) {
+          workerReady = true;
+          clearTimeout(startupTimer);
+          evalTimer = setTimeout(() => {
+            finish({
+              ok: false,
+              error: `Score evaluation timed out (exceeded ${(timeoutMs / 1000).toFixed(1)} s safety limit).`,
+              failureKind: 'timeout',
+            });
+          }, timeoutMs);
+        }
         return;
       }
       finish(data as SandboxEvalResponse);
@@ -891,24 +910,41 @@ export async function runModuleSafetyPreflight(
   opts: SafetyPreflightOptions = {},
 ): Promise<SafetyCheckResult> {
   const isPublic = opts.mode === 'public';
-  const maxBytes = opts.maxBytes ?? (isPublic ? PUBLIC_MAX_SCORE_BYTES : HUB_MAX_BYTES);
-  const maxNotes = opts.maxNotes ?? (isPublic ? PUBLIC_MAX_NOTES : HUB_MAX_NOTES);
-  const maxExprLen = opts.maxExprLen ?? (isPublic ? PUBLIC_MAX_EXPR_LEN : HUB_MAX_EXPR_LEN);
+  const maxBytes = opts.maxBytes ?? (isPublic ? PUBLIC_MAX_SCORE_BYTES : MAX_MODULE_BYTES);
+  const maxNotes = opts.maxNotes ?? (isPublic ? PUBLIC_MAX_NOTES : MAX_MODULE_NOTES);
+  const maxExprLen = opts.maxExprLen ?? (isPublic ? PUBLIC_MAX_EXPR_LEN : 10_000);
+  const maxDepth = isPublic ? HUB_MAX_DEPTH : 32;
   const canonicalize = opts.canonicalizeExpressions !== false;
   const rawText = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput);
-  const inspected = inspectJsonSafety(rawText, maxBytes, HUB_MAX_DEPTH);
+  const inspected = inspectJsonSafety(rawText, maxBytes, maxDepth);
   if (!inspected.ok) {
     return { ok: false, errors: [inspected.error], warnings: [], byteLength: inspected.byteLength };
   }
-  const data = inspected.value;
-  if (!isRecord(data) || !isRecord(data.baseNote) || !Array.isArray(data.notes)) {
+  const rawParsed = inspected.value;
+  if (!isRecord(rawParsed) || !isRecord(rawParsed.baseNote) || !Array.isArray(rawParsed.notes)) {
     return { ok: false, errors: ['Module must contain object "baseNote" and array "notes".'], warnings: [], byteLength: inspected.byteLength };
   }
-  if (data.notes.length > maxNotes) {
-    return { ok: false, errors: [`Too many notes (${data.notes.length} > ${maxNotes}).`], warnings: [], byteLength: inspected.byteLength };
+  if (rawParsed.notes.length > maxNotes) {
+    return { ok: false, errors: [`Too many notes (${rawParsed.notes.length} > ${maxNotes}).`], warnings: [], byteLength: inspected.byteLength };
   }
-  if (!isInputScore(data)) {
+  if (!isInputScore(rawParsed)) {
     return { ok: false, errors: ['Every entry in "notes" must be a JSON object.'], warnings: [], byteLength: inspected.byteLength };
+  }
+  let data: InputScore = rawParsed;
+  if (!isPublic) {
+    try {
+      const tm = migrateTimeModel(data);
+      if (tm.migrated && isInputScore(tm.data)) data = tm.data;
+      const sx = migrateSyntax(data);
+      if (sx.migrated && isInputScore(sx.data)) data = sx.data;
+    } catch (e) {
+      return {
+        ok: false,
+        errors: [e instanceof Error ? e.message : String(e)],
+        warnings: [],
+        byteLength: inspected.byteLength,
+      };
+    }
   }
 
   const errors: string[] = [];
@@ -1096,10 +1132,16 @@ export async function runModuleSafetyPreflight(
     warnings.push(`Non-canonical top-level field(s) omitted for safety: ${strippedTopKeys.join(', ')}.`);
   }
 
-  // Sub-millisecond exact BigInt bit-growth + cycle guard BEFORE Module.evaluateModule() (H2).
-  const budgetRes = evaluateScoreExactBudget(canonicalScore);
-  if (!budgetRes.ok) {
-    return { ok: false, errors: [budgetRes.error], warnings, byteLength: inspected.byteLength };
+  // Public Hub preflight enforces strict symbolic/radical/GCD sharing budgets before evaluation;
+  // local "My Library" relies on bounded runtime evaluation + worker timeout watchdog so large
+  // film scores, meantone chains, and legacy/perf pieces save to My Library without Hub limits.
+  let publicBudgetRes: Extract<ReturnType<typeof evaluateScoreExactBudget>, { ok: true }> | null = null;
+  if (isPublic) {
+    const budgetRes = evaluateScoreExactBudget(canonicalScore);
+    if (!budgetRes.ok) {
+      return { ok: false, errors: [budgetRes.error], warnings, byteLength: inspected.byteLength };
+    }
+    publicBudgetRes = budgetRes;
   }
 
   // Evaluate inside an isolated timeout-killed Web Worker in browser environments (H2 defense in depth).
@@ -1108,22 +1150,27 @@ export async function runModuleSafetyPreflight(
   let maxEnd = 0;
   let minHz: number | null = null;
   let maxHz: number | null = null;
-  const workerPromise = evaluateScoreInWorker({ mode: 'stats', score: canonicalScore });
+  const workerTimeout = isPublic ? HUB_EVAL_TIMEOUT_MS : localWatchdogTimeoutMs(canonicalScore);
+  const workerPromise = evaluateScoreInWorker({ mode: 'stats', score: canonicalScore }, workerTimeout);
+  let evaluatedViaWorker = false;
   if (workerPromise) {
     const wRes = await workerPromise;
-    if (!wRes.ok) {
+    if (wRes.ok) {
+      evaluatedViaWorker = true;
+      if (wRes.mode === 'stats') {
+        errors.push(...wRes.errors);
+        warnings.push(...wRes.warnings);
+        events = wRes.events;
+        soundingCount = wRes.soundingCount;
+        maxEnd = wRes.maxEnd;
+        minHz = wRes.minHz;
+        maxHz = wRes.maxHz;
+      }
+    } else if (isPublic || wRes.failureKind !== 'worker_unavailable') {
       return { ok: false, errors: [wRes.error], warnings, byteLength: inspected.byteLength };
     }
-    if (wRes.mode === 'stats') {
-      errors.push(...wRes.errors);
-      warnings.push(...wRes.warnings);
-      events = wRes.events;
-      soundingCount = wRes.soundingCount;
-      maxEnd = wRes.maxEnd;
-      minHz = wRes.minHz;
-      maxHz = wRes.maxHz;
-    }
-  } else {
+  }
+  if (!evaluatedViaWorker) {
     const evalErrors: string[] = [];
     const prevErr = console.error;
     const prevInfo = console.info;
@@ -1197,8 +1244,8 @@ export async function runModuleSafetyPreflight(
     };
   }
 
-  if (isPublic) {
-    const { values, repeatVal } = budgetRes;
+  if (isPublic && publicBudgetRes) {
+    const { values, repeatVal } = publicBudgetRes;
     const PUBLIC_FIELD_BOUNDS: ReadonlyArray<readonly [number, number]> = [
       [-3600, 86400], // startTime
       [0, 86400],     // duration

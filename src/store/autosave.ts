@@ -422,6 +422,10 @@ export async function loadUnloadableHistory(): Promise<UnloadableSnapshotEntry[]
           !!item && typeof item === 'object' && typeof (item as UnloadableSnapshotEntry).text === 'string',
       );
     }
+    const prevSingle = await request('readonly', (s) => s.get(UNLOADABLE_KEY));
+    if (typeof prevSingle === 'string' && prevSingle.length > 0) {
+      return [{ savedAt: '', text: prevSingle }];
+    }
   } catch {}
   try {
     const raw = localStorage.getItem(`${LEGACY_KEY}:unloadable_history`);
@@ -434,8 +438,22 @@ export async function loadUnloadableHistory(): Promise<UnloadableSnapshotEntry[]
         );
       }
     }
+    const single = localStorage.getItem(`${LEGACY_KEY}:unloadable`);
+    if (typeof single === 'string' && single.length > 0) {
+      return [{ savedAt: '', text: single }];
+    }
   } catch {}
   return [];
+}
+
+/** Clear all set-aside recovery snapshots once the user has downloaded or dismissed them. */
+export async function clearUnloadableHistory(): Promise<void> {
+  try { localStorage.removeItem(`${LEGACY_KEY}:unloadable`); } catch {}
+  try { localStorage.removeItem(`${LEGACY_KEY}:unloadable_history`); } catch {}
+  try {
+    await request('readwrite', (s) => s.delete(UNLOADABLE_KEY));
+    await request('readwrite', (s) => s.delete(UNLOADABLE_HISTORY_KEY));
+  } catch {}
 }
 
 // A write that waits for a frame goes out at once when the page is hidden or left

@@ -680,7 +680,7 @@ export function detectPianoRollRaster(
 
     const numRows = rowCenters.length;
     const numCols = colCenters.length;
-    if (numRows < 4 || numCols < 6) continue;
+    if (numRows < 5 || numCols < 6) continue;
 
     const colRows = Array.from({ length: numCols }, () => new Set<number>());
     for (const n of subset) {
@@ -689,15 +689,12 @@ export function detectPianoRollRaster(
       colRows[cIdx].add(rIdx);
     }
 
-    const fullStemThreshold = numRows <= 4 ? 4 : Math.max(4, numRows - 2);
-    const crossbarMaxRows = numRows <= 4 ? 2 : 3;
+    const fullStemThreshold = Math.max(5, numRows - 2);
 
     let occupiedCells = 0;
     let nonEmptyCols = 0;
     let fullStemCols = 0;
     let thinCrossbarCols = 0;
-    let topRowCols = 0;
-    let bottomRowCols = 0;
     let maxRowsInCol = 0;
     let parity0 = 0;
     let parity1 = 0;
@@ -707,17 +704,14 @@ export function detectPianoRollRaster(
       nonEmptyCols++;
       occupiedCells += rows.size;
       if (rows.size >= fullStemThreshold) fullStemCols++;
-      if (rows.size >= 1 && rows.size <= crossbarMaxRows) thinCrossbarCols++;
-      if (rows.has(numRows - 1)) topRowCols++;
-      if (rows.has(0)) bottomRowCols++;
+      if (rows.size >= 1 && rows.size <= 3) thinCrossbarCols++;
       if (rows.size > maxRowsInCol) maxRowsInCol = rows.size;
       for (const r of rows) {
         if (((c + r) & 1) === 0) parity0++;
         else parity1++;
       }
     }
-    const minOccupied = numRows === 4 ? 18 : 24;
-    if (occupiedCells < minOccupied || nonEmptyCols < 6) continue;
+    if (occupiedCells < 24 || nonEmptyCols < 6) continue;
 
     const colGaps: number[] = [];
     for (let c = 1; c < numCols; c++) {
@@ -725,17 +719,6 @@ export function detectPianoRollRaster(
     }
     colGaps.sort((a, b) => a - b);
     const medianColStep = colGaps.length > 0 ? colGaps[colGaps.length >> 1] : medianDur;
-
-    let gridAlignedGaps = 0;
-    for (const cg of colGaps) {
-      if (
-        Math.abs(cg - medianColStep) <= 0.22 * medianColStep + 0.01
-        || Math.abs(cg - 2 * medianColStep) <= 0.25 * medianColStep + 0.015
-      ) {
-        gridAlignedGaps++;
-      }
-    }
-    const gridAlignedGapShare = colGaps.length > 0 ? gridAlignedGaps / colGaps.length : 0;
 
     let pixelBoundedCount = 0;
     let detachedCount = 0;
@@ -762,12 +745,10 @@ export function detectPianoRollRaster(
 
     const meanColDensity = occupiedCells / nonEmptyCols;
     const maxParityShare = Math.max(parity0, parity1) / occupiedCells;
-    const topRowShare = topRowCols / nonEmptyCols;
-    const bottomRowShare = bottomRowCols / nonEmptyCols;
 
-    // 1. 2D checkerboard / dither parity lattice (detached staccato pixel dots with (col + row) % 2 === const;
-    //    requiring detachedShare >= 0.75 prevents false positives on legato stepwise diatonic progressions
-    //    like passamezzo antico i-bVII-i-V where 1-step chord motion preserves (col + scaleDegree) parity):
+    // Conservative zero-false-positive automated pixel-dump rules (ratio-wheel card badges and
+    // community reports handle subjective or hand-warped drawings without risking musical false positives):
+    // 1. Detached 2D checkerboard / dither parity lattice ((col + row) % 2 === const):
     const isCheckerboard =
       numRows >= 5
       && occupiedCells >= 24
@@ -775,35 +756,32 @@ export function detectPianoRollRaster(
       && maxParityShare >= 0.82
       && meanColDensity >= 1.5;
 
-    // 2. 2D dot-matrix text / glyph banner (4-row 3x4 fonts and 5..8+ row 5x7 fonts, detached, legato,
-    //    duration-jittered, or held longer than the grid step): full-height vertical character stems
-    //    interleaved with thin crossbars on a 1x/2x column lattice sharing a cap-line & baseline.
-    //    Never matches constant-density block chords (thinCrossbarCols === 0) or melodies over chord
-    //    stabs (melody peaks do not occupy >= 35% of cap-line columns and stems don't span >= numRows - 1).
-    const minBorderShare = numRows === 4 ? 0.45 : 0.35;
-    const isGlyphBanner =
-      numCols >= 8
-      && pixelBoundedShare >= 0.80
-      && gridAlignedGapShare >= 0.80
-      && maxRowsInCol >= Math.max(4, numRows - 1)
-      && fullStemCols >= 3
-      && thinCrossbarCols >= 3
-      && topRowShare >= minBorderShare
-      && bottomRowShare >= minBorderShare
-      && (topRowShare + bottomRowShare) >= (numRows === 4 ? 1.0 : 0.85);
-
-    // 3. Uniform equal-step pitch-row pixel matrix with mixed full-height stem & crossbar columns:
+    // 2. Detached equal-step pitch-row pixel matrix (>= 6 evenly spaced pitch tracks with >= 5-row vertical stems
+    //    and thin crossbars; never fires on JI harmonies, legato accompaniment, oom-pah, or 3/4-voice voicings):
     const isUniformPixelMatrix =
-      numRows >= 5
-      && numCols >= 8
+      numRows >= 6
+      && nonEmptyCols >= 8
       && occupiedCells >= 24
       && detachedShare >= 0.75
       && uniformRowGapShare >= 0.85
-      && maxRowsInCol >= Math.max(4, numRows - 1)
+      && maxRowsInCol >= 5
       && fullStemCols >= 3
       && thinCrossbarCols >= 2;
 
-    if (isCheckerboard || isGlyphBanner || isUniformPixelMatrix) {
+    // 3. Dense adjacent-semitone chromatic bitmap banner (>= 7 consecutive ~100-cent tracks with >= 6-semitone
+    //    cluster stems interleaved with thin crossbars):
+    const isChromaticClusterBitmap =
+      numRows >= 7
+      && nonEmptyCols >= 8
+      && occupiedCells >= 30
+      && pixelBoundedShare >= 0.80
+      && uniformRowGapShare >= 0.90
+      && medianRowGap <= 125
+      && maxRowsInCol >= 6
+      && fullStemCols >= 3
+      && thinCrossbarCols >= 3;
+
+    if (isCheckerboard || isUniformPixelMatrix || isChromaticClusterBitmap) {
       return {
         raster: true,
         reason: 'Rejected non-musical 2D dot-matrix / bitmap pattern on the piano roll.',
@@ -1158,8 +1136,8 @@ export const PUBLIC_MAX_EXPR_LEN = 320;
 export const PUBLIC_MAX_EXPR_FUEL = 540;
 export const PUBLIC_MAX_TOTAL_FUEL = 90_000;
 export const PUBLIC_MAX_AST_DEPTH = 48;
-export const PUBLIC_MAX_NUMBER_DIGITS = 20;
-export const PUBLIC_MAX_BIG_GCD_BITS = 12_000;
+export const PUBLIC_MAX_NUMBER_DIGITS = 160;
+export const PUBLIC_MAX_BIG_GCD_BITS = 36_000;
 export const PUBLIC_MAX_NOTE_ID = 0xFFFFFF;
 
 export interface PublicExprBudget {

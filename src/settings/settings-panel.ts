@@ -42,6 +42,7 @@ import { moduleRepeatRatio, setModuleRepeat, repeatExprForRatio } from '../playe
 import { validateLoopRatio } from '../player/loop-transpose.ts';
 import { isRational as isRationalValue, toText as exactTextOf } from '../value/exact.ts';
 import { viewportWidth, viewportHeight } from '../utils/viewport.ts';
+import { loadUnloadableHistory, clearUnloadableHistory } from '../store/autosave.ts';
 
 // Themeable color tokens exposed as individual pickers (key + friendly label),
 // grouped for readability.
@@ -806,6 +807,40 @@ function renderTab() {
 
 function buildResetActions() {
   const wrap = document.createDocumentFragment();
+  const recoveryHost = el('div');
+  void loadUnloadableHistory().then((entries) => {
+    if (!entries.length || !recoveryHost.isConnected) return;
+    recoveryHost.appendChild(el('div', 'rmt-set-subhead', `Recovered set-aside sessions (${entries.length})`));
+    const chips = el('div', 'rmt-set-chips');
+    entries.forEach((entry, idx) => {
+      const stamp = entry.savedAt ? entry.savedAt.replace('T', ' ').slice(0, 16) : `#${idx + 1}`;
+      const dl = el('button', 'rmt-set-chip', `Download #${idx + 1} (${stamp})`);
+      dl.type = 'button';
+      dl.addEventListener('click', () => {
+        const blob = new Blob([entry.text], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `rmt-recovered-session-${idx + 1}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+      chips.appendChild(dl);
+    });
+    const clearBtn = el('button', 'rmt-set-chip', 'Clear recovered copies');
+    clearBtn.type = 'button';
+    clearBtn.addEventListener('click', () => {
+      void clearUnloadableHistory().then(() => {
+        recoveryHost.innerHTML = '';
+        updatePanelHeight();
+      });
+    });
+    chips.appendChild(clearBtn);
+    recoveryHost.appendChild(chips);
+    updatePanelHeight();
+  });
   const safeTip = el(
     'div',
     'rmt-set-note',
@@ -817,7 +852,7 @@ function buildResetActions() {
   const resetAll = el('button', 'rmt-set-btn rmt-set-btn-danger', 'Reset all');
   resetAll.addEventListener('click', confirmResetAll);
   actions.append(resetTab, resetAll);
-  wrap.append(safeTip, actions);
+  wrap.append(recoveryHost, safeTip, actions);
   return wrap;
 }
 

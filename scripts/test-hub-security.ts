@@ -3414,11 +3414,13 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
     E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
     L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
     O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+    I: ['11111', '00100', '00100', '00100', '00100', '00100', '11111'],
+    X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
   };
-  const mkHello = (step: number, dur: number, rowFreq: (r: number) => string) => {
+  const mkWord5x7 = (word: string, step: number, dur: number, rowFreq: (r: number) => string) => {
     const ev: Array<{ t: number; d: number; f: string }> = [];
     let col = 0;
-    for (const ch of 'HELLO') {
+    for (const ch of word) {
       const g = font5x7[ch];
       for (let c = 0; c < 5; c++, col++) {
         for (let r = 0; r < 7; r++) if (g[r][c] === '1') ev.push({ t: col * step, d: dur, f: rowFreq(6 - r) });
@@ -3427,45 +3429,71 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
     }
     return mkTex(ev);
   };
-  const font3x4: Record<string, string[]> = {
-    H: ['101', '111', '101', '101'],
-    I: ['111', '010', '010', '111'],
-    Y: ['101', '101', '010', '010'],
-    O: ['111', '101', '101', '111'],
-    U: ['101', '101', '101', '111'],
-  };
-  const mkWord4 = (step: number, dur: number, rowFreq: (r: number) => string) => {
+  // Pass-6 zero-false-positive musical textures on small pitch sets (oom-pah, 4-note chord + outer octave, chord + 2-step tag)
+  const oomPah = (() => {
     const ev: Array<{ t: number; d: number; f: string }> = [];
-    let col = 0;
-    for (const ch of 'HIYOU') {
-      const g = font3x4[ch];
-      for (let c = 0; c < 3; c++, col++) {
-        for (let r = 0; r < 4; r++) if (g[r][c] === '1') ev.push({ t: col * step, d: dur, f: rowFreq(3 - r) });
-      }
-      col++;
+    for (let b = 0; b < 6; b++) {
+      ev.push({ t: b, d: 0.5, f: '1' });
+      for (const f of ['2', '5/2', '3', '4']) ev.push({ t: b + 0.5, d: 0.5, f });
     }
     return mkTex(ev);
-  };
+  })();
+  const chordPlusOctave = (() => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    for (let b = 0; b < 6; b++) {
+      for (const f of ['1', '5/4', '3/2', '2']) ev.push({ t: b, d: 0.5, f });
+      for (const f of ['1', '2']) ev.push({ t: b + 0.5, d: 0.5, f });
+    }
+    return mkTex(ev);
+  })();
+  const chordPlusTag = (() => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    let t = 0;
+    for (let r = 0; r < 5; r++) {
+      for (const f of ['1', '3/2', '2', '5/2']) ev.push({ t, d: 1, f });
+      t += 1;
+      ev.push({ t, d: 0.5, f: '5/2' });
+      t += 0.5;
+      ev.push({ t, d: 0.5, f: '2' });
+      ev.push({ t, d: 0.5, f: '1' });
+      t += 0.5;
+    }
+    return mkTex(ev);
+  })();
   for (const [lbl, sc] of [
-    ['HELLO 5x7 held 0.7s on 0.5s grid 12-TET', mkHello(0.5, 0.7, (r) => `2^(${r * 2}/12)`)],
-    ['HELLO 5x7 held 0.7s on 0.5s grid JI', mkHello(0.5, 0.7, (r) => jiScale[r])],
-    ['HELLO 5x7 held 0.4s on 0.25s grid', mkHello(0.25, 0.4, (r) => `2^(${r * 2}/12)`)],
-    ['HI YOU 3x4 detached 12-TET', mkWord4(0.5, 0.25, (r) => `2^(${r * 2}/12)`)],
-    ['HI YOU 3x4 detached JI', mkWord4(0.5, 0.25, (r) => jiScale[r])],
-    ['HI YOU 3x4 legato JI', mkWord4(0.5, 0.5, (r) => jiScale[r])],
+    ['oom-pah on one chord', oomPah],
+    ['4-note chord answered by outer octave', chordPlusOctave],
+    ['repeated 4-note chord with two-step melodic tag', chordPlusTag],
+  ] as const) {
+    const vr = validateAndCanonicalizeScore(JSON.stringify(sc));
+    assert.equal(vr.ok, true, `Small-pitch-set musical texture "${lbl}" must NEVER be refused: ${vr.ok ? '' : vr.error}`);
+  }
+  for (const [lbl, sc] of [
+    ['HELLO 5x7 upright detached equal-step', mkWord5x7('HELLO', 0.5, 0.25, (r) => `2^(${r * 2}/12)`)],
+    ['XOXO 5x7 upright detached equal-step', mkWord5x7('XOXO', 0.5, 0.25, (r) => `2^(${r * 2}/12)`)],
+    ['HI 5x7 upright detached equal-step', mkWord5x7('HI', 0.5, 0.25, (r) => `2^(${r * 2}/12)`)],
   ] as const) {
     const vr = validateAndCanonicalizeScore(JSON.stringify(sc));
     const cr = await runPublicHubPreflight(JSON.stringify(sc));
-    assert.equal(vr.ok, false, `Lettering "${lbl}" must be rejected by edge validator`);
-    assert.equal(cr.ok, false, `Lettering "${lbl}" must be rejected by client preflight`);
+    assert.equal(vr.ok, false, `Detached pixel matrix "${lbl}" must be rejected by edge validator`);
+    assert.equal(cr.ok, false, `Detached pixel matrix "${lbl}" must be rejected by client preflight`);
   }
 
-  // 30E. Nacre fuel & constant rational exponents pass; BigInt GCD chain rejects in <10ms; 8 MiB 8 kHz WAV SFZ rejects BEFORE decodeAudioData!
+  // 30E. Nacre fuel, full exact ratio literals (53 fifths / 12 commas), & constant rational exponents pass; BigInt GCD chain rejects in <10ms
   const nacrePath = join(root, 'films/nacre/Nacre.rmt.json');
   if (existsSync(nacrePath)) {
     const nacreRes = validateAndCanonicalizeScore(readFileSync(nacrePath, 'utf8'));
     assert.equal(nacreRes.ok, true, `Nacre.rmt.json must pass public hub fuel budget: ${nacreRes.ok ? '' : nacreRes.error}`);
   }
+  const mercator53Score = JSON.stringify({
+    baseNote: { frequency: '220', startTime: '0', duration: '1' },
+    notes: [
+      { id: 1, startTime: '0', duration: '0.5', frequency: 'base.f * (19383245667680019896796723/19342813113834066795298816)' },
+      { id: 2, startTime: '0.5', duration: '0.5', frequency: 'base.f * (282429536481/687194767360) * 4' },
+    ],
+  });
+  assert.equal(validateAndCanonicalizeScore(mercator53Score).ok, true, '53 fifths and 12 syntonic commas written out in full must pass');
+  assert.equal((await runPublicHubPreflight(mercator53Score)).ok, true, 'Client preflight must accept 26-digit exact ratio literals');
   const constExpScore = JSON.stringify({
     baseNote: { frequency: '220', startTime: '0', duration: '1' },
     notes: [
@@ -3476,18 +3504,102 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
   assert.equal(validateAndCanonicalizeScore(constExpScore).ok, true, 'Constant rational arithmetic in exponents must pass');
   assert.equal((await runPublicHubPreflight(constExpScore)).ok, true, 'Client preflight must match constant rational exponents');
 
-  // 8 MiB, 8 kHz, 8-bit mono WAV -> upsamples 6x to ~50.33M frames (> 48M cap) at 48 kHz; rejected BEFORE `decodeAudioData` runs!
+  // 30F. Pass-6 regressions: My Library local preflight (`mylib.mjs`), delayed Worker startup-vs-eval split,
+  //      quarantine tier stability for 20-day/12-module and 40-day/3-module authors + 30-day expiry, and OGG/MP3 SFZ pre-decode caps!
+  for (const [lbl, localScore] of [
+    ['meantone-80 in My Library', meantone80],
+    ['legacy twinkle in My Library', JSON.parse(readFileSync(join(root, 'scripts/fixtures/legacy-syntax/twinkle.json'), 'utf8'))],
+    ['comma-chain-400 in My Library', JSON.parse(readFileSync(join(root, 'public/modules/perf/comma-chain-400.json'), 'utf8'))],
+  ] as const) {
+    const myLibRes = await runModuleSafetyPreflight(localScore, { canonicalizeExpressions: false });
+    assert.equal(myLibRes.ok, true, `${lbl} must pass My Library preflight: ${myLibRes.ok ? '' : myLibRes.errors.join('; ')}`);
+  }
+
+  // Delayed Worker script load (220ms script delay > 120ms evalTimeoutMs, then 10ms actual eval) MUST succeed!
+  const prevWorker2 = (globalThis as Record<string, unknown>).Worker;
+  try {
+    (globalThis as Record<string, unknown>).Worker = class MockSlowStartFastEvalWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onmessageerror: ((ev: unknown) => void) | null = null;
+      onerror: ((ev: { message?: string }) => void) | null = null;
+      postMessage() {
+        setTimeout(() => {
+          this.onmessage?.({ data: { __rmtWorkerReady: true } });
+          setTimeout(() => {
+            this.onmessage?.({ data: { ok: true, mode: 'watchdog' } });
+          }, 15);
+        }, 220);
+      }
+      terminate() {}
+    };
+    const lateReadyRes = await evaluateScoreInWorker({ mode: 'watchdog', score: meantone80 }, 120);
+    assert.ok(lateReadyRes && lateReadyRes.ok, 'Delayed worker script that evaluates quickly after __rmtWorkerReady must not falsely time out');
+  } finally {
+    if (prevWorker2 === undefined) delete (globalThis as Record<string, unknown>).Worker;
+    else (globalThis as Record<string, unknown>).Worker = prevWorker2;
+  }
+
+  // Single 4-account quarantine must NOT cut limits on a 20-day/12-module account OR a 40-day/3-module account
+  const hTier = createWorkerSqliteHarness({ MAX_UPLOADS_PER_HOUR: '500', GLOBAL_MAX_UPLOADS_PER_HOUR: '5000' });
+  for (const [gidBase, ageDays, pubCnt, expectedDaily, expectedMaxActive] of [
+    [960100, 20, 12, 6, 40],
+    [960200, 40, 3, 15, 150],
+  ] as const) {
+    hTier.setOAuthProfile({ githubId: gidBase });
+    const auth = (await hTier.signInOAuth('github', '198.51.100.55')).session!;
+    const slugs: string[] = [];
+    for (let i = 0; i < pubCnt; i++) {
+      hTier.sqlite.exec('DELETE FROM rate_limits');
+      hTier.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-40 days') WHERE id = ?").run(auth.userId);
+      hTier.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-40 days') WHERE pseudonym = ?").run(auth.pseudonym);
+      const pr = await publishValidScore(hTier, auth, makeDistinctPublicScore(gidBase + i), '198.51.100.55');
+      assert.equal(pr.status, 201);
+      slugs.push(((await pr.json()) as { module: { slug: string } }).module.slug);
+    }
+    hTier.sqlite.prepare('UPDATE users SET created_at = datetime(\'now\', ?) WHERE id = ?').run(`-${ageDays} days`, auth.userId);
+    hTier.sqlite.prepare('UPDATE account_tombstones SET first_seen_at = datetime(\'now\', ?) WHERE pseudonym = ?').run(`-${ageDays} days`, auth.pseudonym);
+
+    for (let r = 0; r < 4; r++) {
+      hTier.setOAuthProfile({ githubId: gidBase + 50 + r });
+      const rep = (await hTier.signInOAuth('github', `2001:db8:${300 + r}::1`)).session!;
+      hTier.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-40 days') WHERE id = ?").run(rep.userId);
+      hTier.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-40 days') WHERE pseudonym = ?").run(rep.pseudonym);
+      const rr = await hTier.call(new Request(`https://hub.rmt.world/api/v1/modules/${slugs[0]}/report`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://rmt.world',
+          Cookie: rep.cookie,
+          'X-CSRF-Token': rep.csrfToken,
+          'CF-Connecting-IP': `2001:db8:${300 + r}::1`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ reason: 'audio-hazard' }),
+      }));
+      assert.equal(rr.status, 201);
+    }
+    const meAfter = await (await hTier.call(new Request('https://hub.rmt.world/api/v1/auth/me', { headers: { Cookie: auth.cookie } }))).json() as {
+      user: { quota: { dailyLimit: number; maxActive: number } };
+    };
+    assert.equal(meAfter.user.quota.dailyLimit, expectedDaily, `${ageDays}d/${pubCnt}-mod author dailyLimit must stay ${expectedDaily}`);
+    assert.equal(meAfter.user.quota.maxActive, expectedMaxActive, `${ageDays}d/${pubCnt}-mod author maxActive must stay ${expectedMaxActive}`);
+    hTier.sqlite.exec('DELETE FROM rate_limits');
+    const nextPub = await publishValidScore(hTier, auth, makeDistinctPublicScore(gidBase + 99), '198.51.100.55');
+    assert.equal(nextPub.status, 201, `${ageDays}d/${pubCnt}-mod author must still be able to publish after 1 community quarantine`);
+  }
+  hTier.sqlite.close();
+
+  // 8 MiB, 8 kHz WAV + Ogg Vorbis (8 kHz, 9M granules -> 54M @ 48 kHz) + MP3 (16 kHz Xing 30k frames -> 51.84M @ 48 kHz) ALL reject BEFORE `decodeAudioData`!
   const wavTotalBytes = 8 * 1024 * 1024;
   const wavDataBytes = wavTotalBytes - 44;
   const wavAb = new ArrayBuffer(wavTotalBytes);
   const wv = new DataView(wavAb);
-  const put4 = (off: number, s: string) => {
-    for (let i = 0; i < 4; i++) wv.setUint8(off + i, s.charCodeAt(i));
+  const put4 = (view: DataView, off: number, s: string) => {
+    for (let i = 0; i < 4; i++) view.setUint8(off + i, s.charCodeAt(i));
   };
-  put4(0, 'RIFF');
+  put4(wv, 0, 'RIFF');
   wv.setUint32(4, wavTotalBytes - 8, true);
-  put4(8, 'WAVE');
-  put4(12, 'fmt ');
+  put4(wv, 8, 'WAVE');
+  put4(wv, 12, 'fmt ');
   wv.setUint32(16, 16, true);
   wv.setUint16(20, 1, true);     // PCM
   wv.setUint16(22, 1, true);     // 1 channel
@@ -3495,30 +3607,70 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
   wv.setUint32(28, 8_000, true); // byteRate
   wv.setUint16(32, 1, true);     // blockAlign
   wv.setUint16(34, 8, true);     // 8-bit PCM
-  put4(36, 'data');
+  put4(wv, 36, 'data');
   wv.setUint32(40, wavDataBytes, true);
 
-  const estAt48k = estimateAudioContainerChannelFrames(wavAb, 48_000);
-  assert.equal(estAt48k, wavDataBytes * 6, '8 kHz WAV estimate at 48 kHz must include 6x upsampling');
-  assert.ok(estAt48k! > 48_000_000, '8 MiB 8 kHz WAV must exceed 48M resampled frame cap before decode');
+  // Build synthetic 2-page Ogg Vorbis container (1 channel, 8 kHz, granule_position = 9,000,000 -> 54,000,000 @ 48 kHz)
+  const oggAb = new ArrayBuffer(128);
+  const ov = new DataView(oggAb);
+  put4(ov, 0, 'OggS');
+  ov.setUint8(4, 0);
+  ov.setUint8(26, 1);
+  ov.setUint8(27, 30);
+  ov.setUint8(28, 1);
+  put4(ov, 29, 'vorb');
+  ov.setUint8(33, 0x69);
+  ov.setUint8(34, 0x73);
+  ov.setUint32(35, 0, true);
+  ov.setUint8(39, 1);          // 1 channel
+  ov.setUint32(40, 8_000, true); // 8 kHz
+  put4(ov, 64, 'OggS');
+  ov.setUint8(68, 0);
+  ov.setUint32(70, 9_000_000, true); // granuleLo = 9M frames
+  ov.setUint32(74, 0, true);         // granuleHi = 0
+
+  // Build synthetic MPEG-2 Layer III 16 kHz mono MP3 with Xing header (30,000 MPEG frames * 576 * 3x = 51,840,000 @ 48 kHz)
+  // Header: 0xFF 0xF3 (MPEG-2, Layer III, no CRC), 0x88 (64 kbps idx=8, 16 kHz idx=2, pad=0 -> frameBytes=288), 0xC0 (mono)
+  const mp3Ab = new ArrayBuffer(576);
+  const mv = new DataView(mp3Ab);
+  for (const frameOff of [0, 288]) {
+    mv.setUint8(frameOff, 0xff);
+    mv.setUint8(frameOff + 1, 0xf3);
+    mv.setUint8(frameOff + 2, 0x88);
+    mv.setUint8(frameOff + 3, 0xc0);
+  }
+  // MPEG-2 mono side-info is 9 bytes -> Xing at offset 4 + 9 = 13
+  put4(mv, 13, 'Xing');
+  mv.setUint32(17, 1, false);      // frames flag
+  mv.setUint32(21, 30_000, false); // 30,000 frames
+
+  assert.equal(estimateAudioContainerChannelFrames(wavAb, 48_000), wavDataBytes * 6);
+  assert.equal(estimateAudioContainerChannelFrames(oggAb, 48_000), 54_000_000);
+  assert.equal(estimateAudioContainerChannelFrames(mp3Ab, 48_000), 51_840_000);
 
   let decodeAudioDataCalls = 0;
   const mockCtx48k = {
     sampleRate: 48_000,
     decodeAudioData: async () => {
       decodeAudioDataCalls++;
-      throw new Error('decodeAudioData must NOT be called for oversized resampled WAV');
+      throw new Error('decodeAudioData must NOT be called for oversized resampled audio');
     },
   } as unknown as BaseAudioContext;
-  const sfzFile = new File(['<region> sample=lowrate.wav key=60\n'], 'lowrate.sfz', { type: 'text/plain' });
-  const wavFile = new File([wavAb], 'lowrate.wav', { type: 'audio/wav' });
-  await assert.rejects(
-    () => loadLocalSfzFiles(mockCtx48k, [sfzFile, wavFile]),
-    /maximum decoded PCM memory budget/,
-  );
-  assert.equal(decodeAudioDataCalls, 0, '8 MiB 8 kHz WAV must be rejected BEFORE ctx.decodeAudioData allocates 192 MiB');
+  for (const [ext, mime, buf] of [
+    ['wav', 'audio/wav', wavAb],
+    ['ogg', 'audio/ogg', oggAb],
+    ['mp3', 'audio/mpeg', mp3Ab],
+  ] as const) {
+    const sfzFile = new File([`<region> sample=lowrate.${ext} key=60\n`], `lowrate-${ext}.sfz`, { type: 'text/plain' });
+    const sampleFile = new File([buf], `lowrate.${ext}`, { type: mime });
+    await assert.rejects(
+      () => loadLocalSfzFiles(mockCtx48k, [sfzFile, sampleFile]),
+      /maximum decoded PCM memory budget/,
+    );
+  }
+  assert.equal(decodeAudioDataCalls, 0, 'Oversized resampled WAV, OGG, and MP3 must ALL be rejected BEFORE ctx.decodeAudioData runs');
 
-  console.log('  ✓ 30. Pass-5 audit regressions (local load decoupled from Hub caps, worker_unavailable fail-open, 5-slot unloadable_history, q+popular search paging, bitmap 9 textures + passamezzo antico vs 5x7 held & 3x4 fonts, 1-report delete non-griefing vs 1-note-tweak quarantine block + strike, Nacre fuel + BigInt GCD cap, and 8 kHz SFZ pre-decode resample cap) verified');
+  console.log('  ✓ 30. Pass-5 & Pass-6 audit regressions (local load & My Library decoupled from Hub caps, startup-vs-eval Worker timeout split, 5-slot unloadable_history + UI recovery, q+popular search paging, zero-false-positive bitmap guard, quarantine tier stability + 1-note-tweak block, 26-digit ratio literals + Nacre/La Veilleuse budgets, and WAV/FLAC/OGG/MP3 SFZ pre-decode resample caps) verified');
 }
 
 console.log('\nAll 30 community hub adversarial security & full-stack parity suites passed.');

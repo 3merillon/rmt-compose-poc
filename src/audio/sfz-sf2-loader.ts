@@ -573,6 +573,185 @@ export function estimateAudioContainerChannelFrames(ab: ArrayBuffer, targetSampl
         return Math.ceil(totalSamples * channels * scaleForRate(sampleRate));
       }
     }
+  } else if (magic === 'OggS' && ab.byteLength >= 58) {
+    // Ogg Vorbis / Ogg Opus: read identification header on first page + final 64-bit granule_position on last page
+    if (view.getUint8(4) === 0) {
+      const segCount0 = view.getUint8(26);
+      const pkt0 = 27 + segCount0;
+      let channels = 0;
+      let sampleRate = 0;
+      let preSkip = 0;
+      if (
+        pkt0 + 16 <= ab.byteLength
+        && view.getUint8(pkt0) === 1
+        && fourcc(pkt0 + 1) === 'vorb'
+        && view.getUint8(pkt0 + 5) === 0x69
+        && view.getUint8(pkt0 + 6) === 0x73
+      ) {
+        channels = view.getUint8(pkt0 + 11);
+        sampleRate = view.getUint32(pkt0 + 12, true);
+      } else if (pkt0 + 19 <= ab.byteLength && fourcc(pkt0) === 'Opus' && fourcc(pkt0 + 4) === 'Head') {
+        channels = view.getUint8(pkt0 + 9);
+        preSkip = view.getUint16(pkt0 + 10, true);
+        sampleRate = 48_000; // RFC 7845: Opus granule positions are always 48 kHz PCM frames
+      }
+      if (channels > 0 && sampleRate > 0) {
+        const minScan = Math.max(0, ab.byteLength - 65_536);
+        for (let p = ab.byteLength - 27; p >= minScan; p--) {
+          if (
+            view.getUint8(p) === 0x4f
+            && view.getUint8(p + 1) === 0x67
+            && view.getUint8(p + 2) === 0x67
+            && view.getUint8(p + 3) === 0x53
+            && view.getUint8(p + 4) === 0
+          ) {
+            const granLo = view.getUint32(p + 6, true);
+            const granHi = view.getUint32(p + 10, true);
+            if (granLo === 0xffffffff && granHi === 0xffffffff) continue;
+            if ((granHi & 0x80000000) !== 0) continue;
+            const totalFrames = Math.max(0, granHi * 0x100000000 + granLo - preSkip);
+            if (totalFrames > 0) {
+              return Math.ceil(totalFrames * channels * scaleForRate(sampleRate));
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // MP3 (optional ID3v2 header(s) followed by MPEG-1 / MPEG-2 / MPEG-2.5 Layer I/II/III frames)
+    let pos = 0;
+    while (
+      pos + 10 <= ab.byteLength
+      && view.getUint8(pos) === 0x49
+      && view.getUint8(pos + 1) === 0x44
+      && view.getUint8(pos + 2) === 0x33
+    ) {
+      const flags = view.getUint8(pos + 5);
+      const tagSize =
+        ((view.getUint8(pos + 6) & 0x7f) << 21)
+        | ((view.getUint8(pos + 7) & 0x7f) << 14)
+        | ((view.getUint8(pos + 8) & 0x7f) << 7)
+        | (view.getUint8(pos + 9) & 0x7f);
+      pos += 10 + tagSize + ((flags & 0x10) !== 0 ? 10 : 0);
+    }
+    const MP3_SR: Readonly<Record<number, readonly [number, number, number]>> = {
+      3: [44_100, 48_000, 32_000], // MPEG-1
+      2: [22_050, 24_000, 16_000], // MPEG-2
+      0: [11_025, 12_000, 8_000],  // MPEG-2.5
+    };
+    const BR_MPEG1_L1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448];
+    const BR_MPEG1_L2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+    const BR_MPEG1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const BR_MPEG2_L1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
+    const BR_MPEG2_L23 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+    const parseMpegHeader = (off: number) => {
+      if (off + 4 > ab.byteLength) return null;
+      const b0 = view.getUint8(off);
+      const b1 = view.getUint8(off + 1);
+      if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return null;
+      const ver = (b1 >> 3) & 0x03;
+      const layer = (b1 >> 1) & 0x03;
+      if (ver === 1 || layer === 0) return null;
+      const b2 = view.getUint8(off + 2);
+      const brIdx = (b2 >> 4) & 0x0f;
+      const srIdx = (b2 >> 2) & 0x03;
+      const pad = (b2 >> 1) & 0x01;
+      if (brIdx === 0 || brIdx === 15 || srIdx === 3) return null;
+      const sampleRate = MP3_SR[ver][srIdx];
+      const kbps = ver === 3
+        ? (layer === 3 ? BR_MPEG1_L1[brIdx] : layer === 2 ? BR_MPEG1_L2[brIdx] : BR_MPEG1_L3[brIdx])
+        : (layer === 3 ? BR_MPEG2_L1[brIdx] : BR_MPEG2_L23[brIdx]);
+      if (!kbps || !sampleRate) return null;
+      const b3 = view.getUint8(off + 3);
+      const channels = ((b3 >> 6) & 0x03) === 3 ? 1 : 2;
+      let samplesPerFrame: number;
+      let frameBytes: number;
+      if (layer === 3) {
+        samplesPerFrame = 384;
+        frameBytes = (Math.floor((12_000 * kbps) / sampleRate) + pad) * 4;
+      } else if (layer === 2) {
+        samplesPerFrame = 1152;
+        frameBytes = Math.floor((144_000 * kbps) / sampleRate) + pad;
+      } else {
+        samplesPerFrame = ver === 3 ? 1152 : 576;
+        const coeff = ver === 3 ? 144_000 : 72_000;
+        frameBytes = Math.floor((coeff * kbps) / sampleRate) + pad;
+      }
+      if (frameBytes < 4) return null;
+      return { ver, layer, sampleRate, channels, samplesPerFrame, frameBytes };
+    };
+
+    const searchLimit = Math.min(ab.byteLength - 4, pos + 4096);
+    let firstHdr: ReturnType<typeof parseMpegHeader> = null;
+    let firstOff = -1;
+    for (let s = pos; s <= searchLimit; s++) {
+      const h = parseMpegHeader(s);
+      if (!h) continue;
+      // Confirm next frame sync (or EOF) to avoid false sync words in padding
+      const nextOff = s + h.frameBytes;
+      if (nextOff + 4 > ab.byteLength || parseMpegHeader(nextOff) !== null) {
+        firstHdr = h;
+        firstOff = s;
+        break;
+      }
+    }
+
+    if (firstHdr && firstOff >= 0) {
+      const scale = scaleForRate(firstHdr.sampleRate);
+      // 1) Check VBR Xing / Info / VBRI total-frame headers inside the first frame
+      if (firstHdr.layer === 1) {
+        const sideLen = firstHdr.ver === 3
+          ? (firstHdr.channels === 1 ? 17 : 32)
+          : (firstHdr.channels === 1 ? 9 : 17);
+        const xingOff = firstOff + 4 + sideLen;
+        if (xingOff + 12 <= ab.byteLength) {
+          const tag = fourcc(xingOff);
+          if ((tag === 'Xing' || tag === 'Info') && (view.getUint32(xingOff + 4, false) & 1) !== 0) {
+            const mpegFrames = view.getUint32(xingOff + 8, false);
+            if (mpegFrames > 0) {
+              return Math.ceil(mpegFrames * firstHdr.samplesPerFrame * firstHdr.channels * scale);
+            }
+          }
+        }
+        const vbriOff = firstOff + 4 + 32;
+        if (vbriOff + 18 <= ab.byteLength && fourcc(vbriOff) === 'VBRI') {
+          const mpegFrames = view.getUint32(vbriOff + 14, false);
+          if (mpegFrames > 0) {
+            return Math.ceil(mpegFrames * firstHdr.samplesPerFrame * firstHdr.channels * scale);
+          }
+        }
+      }
+      // 2) Exact frame-header jump walk (handles both CBR and headerless VBR in < 1 ms for 32 MiB)
+      let cur = firstOff;
+      let totalSampleFrames = 0;
+      let walkedBytes = 0;
+      let maxCh = firstHdr.channels;
+      let audioEnd = ab.byteLength;
+      if (
+        audioEnd >= 128
+        && view.getUint8(audioEnd - 128) === 0x54
+        && view.getUint8(audioEnd - 127) === 0x41
+        && view.getUint8(audioEnd - 126) === 0x47
+      ) {
+        audioEnd -= 128; // Strip trailing ID3v1 tag
+      }
+      while (cur + 4 <= audioEnd) {
+        const h = parseMpegHeader(cur);
+        if (!h) break;
+        totalSampleFrames += h.samplesPerFrame;
+        walkedBytes += h.frameBytes;
+        if (h.channels > maxCh) maxCh = h.channels;
+        cur += h.frameBytes;
+      }
+      if (totalSampleFrames > 0 && walkedBytes > 0) {
+        const remaining = Math.max(0, audioEnd - cur);
+        const extrapolated = remaining > 64
+          ? totalSampleFrames + Math.ceil((remaining / walkedBytes) * totalSampleFrames)
+          : totalSampleFrames;
+        return Math.ceil(extrapolated * maxCh * scale);
+      }
+    }
   }
   return null;
 }

@@ -1043,14 +1043,22 @@ async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQu
     `SELECT COUNT(*) AS active_cnt,
             COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS pub_cnt,
             COALESCE(SUM(CASE WHEN status = 'quarantined' THEN 1 ELSE 0 END), 0) AS quar_cnt,
+            COALESCE(SUM(CASE WHEN status = 'quarantined' AND COALESCE(quarantine_reason, '') = 'auto_report_threshold' AND (quarantined_at IS NULL OR quarantined_at >= datetime('now', '-30 days')) THEN 1 ELSE 0 END), 0) AS recent_auto_quar_cnt,
             COALESCE(SUM(CASE WHEN status = 'quarantined' AND COALESCE(quarantine_reason, '') != 'auto_report_threshold' THEN 1 ELSE 0 END), 0) AS admin_quar_cnt
      FROM modules
      WHERE author_id = ? AND status IN ('published', 'quarantined')`,
-  ).bind(user.id).first<{ active_cnt: number; pub_cnt: number; quar_cnt: number; admin_quar_cnt?: number }>();
+  ).bind(user.id).first<{
+    active_cnt: number;
+    pub_cnt: number;
+    quar_cnt: number;
+    recent_auto_quar_cnt?: number;
+    admin_quar_cnt?: number;
+  }>();
 
   const activeCount = Number(counts?.active_cnt ?? 0);
   const publishedCount = Number(counts?.pub_cnt ?? 0);
   const quarantinedCount = Number(counts?.quar_cnt ?? 0);
+  const recentAutoQuarCount = Number(counts?.recent_auto_quar_cnt ?? 0);
   const adminQuarCount = Number(counts?.admin_quar_cnt ?? 0);
   const strikes = Number(tombstone?.quarantine_strikes ?? 0);
   let effectiveStartMs: number;
@@ -1069,18 +1077,19 @@ async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQu
 
   const ageDays = Math.max(0, (Date.now() - effectiveStartMs) / 86_400_000);
   const isPrivileged = user.role === 'trusted' || user.role === 'moderator' || user.role === 'admin';
-  // Single community auto-quarantine (kept or withdrawn) must NOT brigade-demote a proven veteran
-  // author (`ageDays >= 30 && publishedCount >= 3`), while 3+ community quarantines/withdrawals
-  // or any explicit admin quarantine/takedown strike (`+3`) immediately drops the account to 'new'.
-  const maxAllowedFlags = ageDays >= 30 && publishedCount >= 3 ? 3 : 1;
-  const cleanRecord = adminQuarCount === 0 && (strikes + quarantinedCount) < maxAllowedFlags;
+  // 1 or 2 unverified community auto-quarantines (or withdrawals) must NEVER demote any established
+  // or veteran author, and unreviewed auto-quarantines older than 30 days age out automatically.
+  // 3+ recent community quarantines/withdrawals or any explicit admin quarantine/strike (+3) drops to 'new'.
+  const cleanRecord = adminQuarCount === 0 && (strikes + recentAutoQuarCount) < 3;
+  const autoQuarTotal = Math.max(0, quarantinedCount - adminQuarCount);
+  const veteranModuleCount = publishedCount >= 2 ? publishedCount + Math.min(2, autoQuarTotal) : publishedCount;
 
   let tier: 'new' | 'established' | 'veteran';
   if (isPrivileged) {
     tier = cleanRecord ? 'veteran' : 'new';
   } else if (!cleanRecord || ageDays < 7) {
     tier = 'new';
-  } else if (ageDays >= 30 && publishedCount >= 3) {
+  } else if (ageDays >= 30 && veteranModuleCount >= 3) {
     tier = 'veteran';
   } else {
     tier = 'established';
