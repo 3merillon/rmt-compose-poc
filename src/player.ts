@@ -906,21 +906,75 @@ document.addEventListener('DOMContentLoaded', async function() {
     }
 
     // Load the last session if there is one (src/store/autosave.js: IndexedDB, or a
-    // module left in localStorage); otherwise load the default module
+    // module left in localStorage); otherwise load the default module.
+    // Supports ?safe=1 (URL safe mode) and a sessionStorage boot-eval sentinel so a
+    // slow/malformed autosaved score can never trap the user across reloads or require
+    // clearing site data (which would wipe local library uploads).
+    const BOOT_EVAL_SENTINEL_KEY = 'rmt:bootEvalInFlight';
+    const bootSearch = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const safeModeRequested = bootSearch?.get('safe') === '1'
+      || bootSearch?.get('safe') === 'true'
+      || bootSearch?.get('safemode') === '1';
+    let previousBootInterrupted = false;
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(BOOT_EVAL_SENTINEL_KEY) === '1') {
+        previousBootInterrupted = true;
+        sessionStorage.removeItem(BOOT_EVAL_SENTINEL_KEY);
+      }
+    } catch {}
+
     let savedSnapshot: unknown = null;
     let saved = null;
+    let bootSafeModeNotice: string | null = null;
     try {
       saved = await loadSavedModuleText();
-      savedSnapshot = saved ? JSON.parse(saved.text) : null;
-      // Validate the snapshot has proper expression strings (not legacy function format)
-      if (isRecord(savedSnapshot) && isRecord(savedSnapshot.baseNote)) {
-        const testExpr = savedSnapshot.baseNote.frequency || savedSnapshot.baseNote.duration;
-        // Check if any expression contains legacy function wrapper patterns
-        if (testExpr && (typeof testExpr !== 'string' || testExpr.includes('newFunc') || testExpr.includes('__evalExpr'))) {
-          console.warn('[RMT] Detected legacy localStorage snapshot format, clearing...');
-          await clearSavedModule();
-          savedSnapshot = null;
-          saved = null;
+      if (safeModeRequested) {
+        savedSnapshot = null;
+        if (saved) {
+          bootSafeModeNotice = 'Safe Mode (?safe=1): skipped restoring last autosaved piece. Your local library is intact.';
+        }
+      } else if (previousBootInterrupted && saved) {
+        await keepUnloadable(saved.text);
+        await clearSavedModule();
+        savedSnapshot = null;
+        saved = null;
+        bootSafeModeNotice = 'Recovered from an interrupted session restore — started default piece while preserving your local library.';
+      } else {
+        savedSnapshot = saved ? JSON.parse(saved.text) : null;
+        // Validate the snapshot has proper expression strings (not legacy function format)
+        if (isRecord(savedSnapshot) && isRecord(savedSnapshot.baseNote)) {
+          const testExpr = savedSnapshot.baseNote.frequency || savedSnapshot.baseNote.duration;
+          // Check if any expression contains legacy function wrapper patterns
+          if (testExpr && (typeof testExpr !== 'string' || testExpr.includes('newFunc') || testExpr.includes('__evalExpr'))) {
+            console.warn('[RMT] Detected legacy localStorage snapshot format, clearing...');
+            await clearSavedModule();
+            savedSnapshot = null;
+            saved = null;
+          }
+        }
+        if (savedSnapshot && isInputScore(savedSnapshot)) {
+          const budget = checkScoreExactBudget(savedSnapshot);
+          if (!budget.ok) {
+            console.warn('[RMT Security] Saved autosave exceeded exact budget; stashing & booting default:', budget.error);
+            if (saved) await keepUnloadable(saved.text);
+            await clearSavedModule();
+            savedSnapshot = null;
+            saved = null;
+            bootSafeModeNotice = `Skipped restoring an oversized autosaved piece (${budget.error}).`;
+          } else {
+            const workerBootCheck = evaluateScoreInWorker({ mode: 'stats', score: savedSnapshot }, 2_500);
+            if (workerBootCheck) {
+              const verdict = await workerBootCheck;
+              if (!verdict.ok) {
+                console.warn('[RMT Security] Saved autosave timed out or failed worker preflight:', verdict.error);
+                if (saved) await keepUnloadable(saved.text);
+                await clearSavedModule();
+                savedSnapshot = null;
+                saved = null;
+                bootSafeModeNotice = `Recovered from a stalled autosaved piece (${verdict.error}). Your local library is intact.`;
+              }
+            }
+          }
         }
       }
     } catch {
@@ -928,12 +982,18 @@ document.addEventListener('DOMContentLoaded', async function() {
     }
     // Use Module for binary expression evaluation (performance optimization)
     let myModule: Module;
+    if (savedSnapshot) {
+      try { sessionStorage.setItem(BOOT_EVAL_SENTINEL_KEY, '1'); } catch {}
+    }
     try {
       myModule = await Module.loadFromJSON(savedSnapshot || 'modules/defaultModule.json');
       // A session found in localStorage moves to IndexedDB now, edited or not
-      if (saved && saved.source === 'localStorage') saveModuleTextNow(saved.text, 'migration');
+      if (savedSnapshot && saved && saved.source === 'localStorage') saveModuleTextNow(saved.text, 'migration');
     } catch (e) {
-      if (!savedSnapshot || !saved) throw e;
+      if (!savedSnapshot || !saved) {
+        try { sessionStorage.removeItem(BOOT_EVAL_SENTINEL_KEY); } catch {}
+        throw e;
+      }
       // The last session could not be loaded (for instance a module of the old
       // time model the conversion refuses). Keep it under its own key before
       // the autosave replaces the snapshot, and start from the default module.
@@ -944,8 +1004,16 @@ document.addEventListener('DOMContentLoaded', async function() {
     console.log('[RMT] Loaded Module with binary expression system');
     setModule(myModule);
     updateNotesPointerEvents();
-    let evaluatedNotes = myModule.evaluateModule();
+    let evaluatedNotes: EvaluationCache;
+    try {
+      evaluatedNotes = myModule.evaluateModule();
+    } finally {
+      try { sessionStorage.removeItem(BOOT_EVAL_SENTINEL_KEY); } catch {}
+    }
     setEvaluatedNotes(evaluatedNotes);
+    if (bootSafeModeNotice) {
+      setTimeout(() => { try { notify(bootSafeModeNotice!, 'info', 5500); } catch {} }, 250);
+    }
     try { eventBus.emit('score:mutated', { reason: 'init' }); } catch {}
     // Ensure a true baseline exists before any first user action (color edit, drag, etc.)
     // (as the text, which also leaves each note's text kept for the first edit)
@@ -1524,25 +1592,23 @@ if (canvasEl) {
     const looksLikeModule = isRecord(data) && !!(data.baseNote || data.notes || data.filename);
     if (!looksLikeModule) return;
 
-    if (!isInternalDrag) {
-      if (!isInputScore(data)) {
-        try { notify('Dropped JSON is not a valid RMT module score.', 'error'); } catch {}
+    if (!isInputScore(data)) {
+      try { notify('Dropped JSON is not a valid RMT module score.', 'error'); } catch {}
+      return;
+    }
+    const budget = checkScoreExactBudget(data);
+    if (!budget.ok) {
+      try { notify(`Rejected dropped module: ${budget.error}`, 'error'); } catch {}
+      return;
+    }
+    const workerCheck = evaluateScoreInWorker({ mode: 'stats', score: data });
+    if (workerCheck) {
+      const origMod = myModule;
+      const verdict = await workerCheck;
+      if (sandboxState || myModule !== origMod) return;
+      if (!verdict.ok) {
+        try { notify(`Rejected dropped module: ${verdict.error}`, 'error'); } catch {}
         return;
-      }
-      const budget = checkScoreExactBudget(data);
-      if (!budget.ok) {
-        try { notify(`Rejected dropped module: ${budget.error}`, 'error'); } catch {}
-        return;
-      }
-      const workerCheck = evaluateScoreInWorker({ mode: 'stats', score: data });
-      if (workerCheck) {
-        const origMod = myModule;
-        const verdict = await workerCheck;
-        if (sandboxState || myModule !== origMod) return;
-        if (!verdict.ok) {
-          try { notify(`Rejected dropped module: ${verdict.error}`, 'error'); } catch {}
-          return;
-        }
       }
     }
 
@@ -1614,6 +1680,15 @@ if (canvasEl) {
         clearActivePreview();
 
         try {
+            if (!isInputScore(moduleData)) {
+                try { notify('Invalid module score payload.', 'error'); } catch {}
+                return;
+            }
+            const importBudget = checkScoreExactBudget(moduleData);
+            if (!importBudget.ok) {
+                try { notify(`Rejected module: ${importBudget.error}`, 'error'); } catch {}
+                return;
+            }
             const importedScore = isRecord(moduleData) ? moduleData : null;
             const filename = importedScore && typeof importedScore.filename === 'string' ? importedScore.filename : null;
             const libSettings = settingsStore.get('library');
@@ -4486,13 +4561,32 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                     console.error('[RMT Security] Module file failed structure validation');
                     return;
                 }
+                if (!isInputScore(moduleData)) {
+                    notify('Invalid module file structure', 'error');
+                    return;
+                }
+                const loadBudget = checkScoreExactBudget(moduleData);
+                if (!loadBudget.ok) {
+                    notify(`Rejected module file: ${loadBudget.error}`, 'error');
+                    console.error('[RMT Security] Module file failed exact budget:', loadBudget.error);
+                    return;
+                }
                 if (isRecord(moduleData) && 'mix' in moduleData && moduleData.mix !== undefined) {
                     const cleanMix = sanitizeMixState(moduleData.mix);
                     if (cleanMix) moduleData.mix = cleanMix;
                     else delete moduleData.mix;
                 }
 
-                Module.loadFromJSON(moduleData).then(newModule => {
+                const loadOrigMod = myModule;
+                const workerLoadCheck = evaluateScoreInWorker({ mode: 'stats', score: moduleData }, 2_500);
+                (workerLoadCheck ?? Promise.resolve({ ok: true as const })).then((verdict) => {
+                    if (sandboxState || myModule !== loadOrigMod) return null;
+                    if (!verdict.ok) {
+                        throw new Error('error' in verdict ? verdict.error : 'Module evaluation timed out.');
+                    }
+                    return Module.loadFromJSON(moduleData);
+                }).then(newModule => {
+                    if (!newModule) return;
                     if (sandboxState) return;
                     if (isRecord(moduleData) && moduleData.mix !== undefined) {
                         (newModule as unknown as { mix?: unknown }).mix = moduleData.mix;

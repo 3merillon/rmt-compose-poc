@@ -12,6 +12,8 @@ import { INTERVAL_CATALOG, compileIntervalScore } from './interval-catalog.ts';
 import { CHORD_SHAPE_MAP, PROGRESSION_MAP } from './harmony-templates.ts';
 import { compileChordScore, compileProgressionScore } from './template-compiler.ts';
 import { eventBus } from '../utils/event-bus.ts';
+import { getPlayerBridge } from '../store/player-bridge.ts';
+import { HubApiError, remoteLibraryClient } from './remote-client.ts';
 
 export type PinKind = 'interval' | 'chord' | 'progression' | 'shipped' | 'local' | 'community';
 
@@ -74,6 +76,12 @@ function sanitizePinnedTile(tile: PinnedTile): PinnedTile {
   const accent = sanitizeAccentColor(tile.accent);
   if (accent) out.accent = accent;
   else delete out.accent;
+  // Never persist an inline score copy on community pins so taken-down or quarantined
+  // community modules cannot survive takedown in localStorage.
+  if (tile.kind === 'community') {
+    delete out.scoreCache;
+    return out;
+  }
   if (tile.scoreCache !== undefined) {
     let keep = false;
     if (isInputScore(tile.scoreCache)) {
@@ -197,8 +205,29 @@ export async function resolvePinnedTileScore(tile: PinnedTile): Promise<InputSco
     const item = await getLocalUserModule(tile.refId);
     return item ? item.score : null;
   }
-  if (tile.kind === 'community' && isInputScore(tile.scoreCache)) {
-    return tile.scoreCache;
+  if (tile.kind === 'community') {
+    const m = tile.refId.match(/^([a-z0-9-]{2,64})(?:@v(\d+))?$/);
+    if (!m) return null;
+    const slug = m[1];
+    const ver = m[2] ? Number(m[2]) : undefined;
+    try {
+      const loaded = await remoteLibraryClient.getModuleVersion(slug, ver);
+      return loaded.score;
+    } catch (err) {
+      if (err instanceof HubApiError && err.status === 404) {
+        // Auto-evict pinned community tiles whose Hub module was deleted or quarantined.
+        const remaining = loadPinnedTiles().filter((p) => p.id !== tile.id);
+        savePinnedTiles(remaining);
+        getPlayerBridge()?.notify(`Removed pin "${tile.label}" — module is no longer available on the Community Hub.`, 'info', 3500);
+        return null;
+      }
+      getPlayerBridge()?.notify(
+        err instanceof Error ? err.message : `Could not load pinned community module "${tile.label}".`,
+        'error',
+        3200,
+      );
+      return null;
+    }
   }
   return null;
 }

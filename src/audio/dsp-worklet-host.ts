@@ -429,7 +429,7 @@ export function collectBounceEvents(mod: Module): { events: OfflineBounceEvent[]
     const s = X.toNumber(n.getExactVariable('startTime'), NaN);
     const d = X.toNumber(n.getExactVariable('duration'), NaN);
     const end = s + d;
-    if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d) || !Number.isFinite(end) || f <= 0 || d <= 0 || s < 0 || s > MAX_BOUNCE_SEC) continue;
+    if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d) || !Number.isFinite(end) || f < 16 || f > 20000 || d <= 0 || s < 0 || s > MAX_BOUNCE_SEC) continue;
     const clampedEnd = Math.min(MAX_BOUNCE_SEC, end);
     if (clampedEnd <= s) continue;
     const amp = Math.min(4, Math.max(0, X.toNumber(mod.findAmplitude(n), 1)));
@@ -508,6 +508,9 @@ export async function renderScoreOfflineStereo(
 
   const loopFrames = Math.ceil(pieceEndSec * sr);
   const totalFrames = Math.min(sr * MAX_BOUNCE_SEC, loopFrames + Math.ceil(tailSec * sr)); // cap 10 min in-memory bounce
+  if (totalFrames * 8 > MAX_TOTAL_BOUNCE_BYTES) {
+    throw new Error('Offline stereo bounce exceeds the 256 MiB in-memory buffer limit. Try 48 kHz or a shorter excerpt.');
+  }
   let outL: Float32Array = new Float32Array(totalFrames);
   let outR: Float32Array = new Float32Array(totalFrames);
 
@@ -560,8 +563,21 @@ export async function renderScoreOfflineStereo(
 }
 
 export async function renderScoreWav(mod: Module, opts: OfflineBounceOptions = {}): Promise<Uint8Array> {
+  const bitDepth = opts.bitDepth ?? 24;
+  if (bitDepth !== 16 && bitDepth !== 24 && bitDepth !== 32) {
+    throw new RangeError(`Unsupported WAV bitDepth: ${String(bitDepth)} (expected 16, 24, or 32).`);
+  }
+  const sr = Math.round(finiteClamp(opts.sampleRate, 8000, 192000, 48000));
+  const tailSec = finiteClamp(opts.tailSec, 0.2, 8, 1.8);
+  const { pieceEndSec } = collectBounceEvents(mod);
+  const loopFrames = Math.ceil(pieceEndSec * sr);
+  const estFrames = Math.min(sr * MAX_BOUNCE_SEC, opts.loopWrap ? loopFrames : loopFrames + Math.ceil(tailSec * sr));
+  const estWavBytes = estFrames * 2 * (bitDepth / 8) + (bitDepth === 32 ? 58 : 44);
+  if (estWavBytes > MAX_TOTAL_BOUNCE_BYTES || estFrames * 8 > MAX_TOTAL_BOUNCE_BYTES) {
+    throw new Error('WAV bounce would exceed the 256 MiB offline bounce limit. Try a lower sample rate (e.g. 48 kHz), 16/24-bit depth, or a shorter excerpt.');
+  }
   const rendered = await renderScoreOfflineStereo(mod, opts);
-  return encodeStereoWav(rendered.left, rendered.right, rendered.sampleRate, opts.bitDepth ?? 24);
+  return encodeStereoWav(rendered.left, rendered.right, rendered.sampleRate, bitDepth);
 }
 
 export async function renderScoreStemsZip(mod: Module, opts: OfflineBounceOptions = {}): Promise<{ bytes: Uint8Array; files: string[] }> {

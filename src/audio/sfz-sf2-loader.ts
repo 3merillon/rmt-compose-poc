@@ -18,9 +18,32 @@ const MAX_SF2_SHDR = 4096;
 const MAX_SF2_TOTAL_FRAMES = 32_000_000;
 export const MAX_LOCAL_SF2_BYTES = 128 * 1024 * 1024;
 const MAX_LOCAL_SFZ_SAMPLE_BYTES = 32 * 1024 * 1024;
+const MAX_LOCAL_SFZ_TOTAL_RAW_BYTES = 64 * 1024 * 1024;
 const MAX_LOCAL_SFZ_TOTAL_FRAMES = 48_000_000;
+const MAX_REMOTE_PACK_TOTAL_FRAMES = 48_000_000;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_ASSET_BYTES = 16 * 1024 * 1024;
+
+const KNOWN_SFZ_OPCODES: ReadonlySet<string> = new Set([
+  'default_path',
+  'sample',
+  'key',
+  'lokey',
+  'hikey',
+  'pitch_keycenter',
+  'lovel',
+  'hivel',
+  'seq_length',
+  'seq_position',
+  'tune',
+  'volume',
+  'loop_mode',
+  'loop_start',
+  'loop_end',
+  'ampeg_attack',
+  'ampeg_release',
+  'trigger',
+]);
 
 function emptyOps(): Record<string, string> {
   return Object.create(null) as Record<string, string>;
@@ -42,14 +65,15 @@ function isIdentChar(c: number): boolean {
   return isHeaderStart(c) || (c >= 48 && c <= 57);
 }
 
-/** Match `<[a-z_][a-z0-9_]*>` anchored at `start`; returns index past `>`, or -1. */
+/** Match `<[a-z_][a-z0-9_]{0,22}>` anchored at `start`; O(1) bounded scan returns index past `>`, or -1. */
 function matchSfzHeaderEnd(text: string, start: number): number {
   const n = text.length;
   if (start + 2 >= n || text.charCodeAt(start) !== 60 || !isHeaderStart(text.charCodeAt(start + 1))) {
     return -1;
   }
+  const limit = Math.min(n, start + 24);
   let j = start + 2;
-  while (j < n && isIdentChar(text.charCodeAt(j))) j++;
+  while (j < limit && isIdentChar(text.charCodeAt(j))) j++;
   return j < n && text.charCodeAt(j) === 62 ? j + 1 : -1;
 }
 
@@ -116,9 +140,12 @@ export function parseSfzText(text: string): SfzRegion[] {
 
   const flush = () => {
     if (!curRegion) return;
+    if (regions.length >= MAX_SFZ_REGIONS) {
+      curRegion = null;
+      return;
+    }
     const merged = Object.assign(emptyOps(), globalOps, masterOps, groupOps, curRegion);
     curRegion = null;
-    if (regions.length >= MAX_SFZ_REGIONS) return;
     if (!merged.sample) return;
     const rawSample = (defaultPath + merged.sample.trim()).replace(/\\/g, '/').replace(/^\.\//, '');
     if (!isSafeRelativeAssetPath(rawSample)) return;
@@ -228,7 +255,7 @@ export function parseSfzText(text: string): SfzRegion[] {
         nextI = vEnd;
       }
       const v = text.slice(vStart, vEnd).trim();
-      if (!isForbiddenObjectKey(k) && section !== 'other') {
+      if (KNOWN_SFZ_OPCODES.has(k) && !isForbiddenObjectKey(k) && section !== 'other') {
         if (k === 'default_path') defaultPath = v;
         else if (section === '<global>') globalOps[k] = v;
         else if (section === '<master>') masterOps[k] = v;
@@ -238,7 +265,8 @@ export function parseSfzText(text: string): SfzRegion[] {
       i = nextI;
       continue;
     }
-    i++;
+    // Advance past the entire non-`key=` identifier token in one jump to prevent O(N^2) re-scanning.
+    i = kEnd > i ? kEnd : i + 1;
   }
   flush();
   return regions;
@@ -430,6 +458,98 @@ export function parseSf2Zones(ctx: BaseAudioContext, arrayBuffer: ArrayBuffer, m
   });
 }
 
+/**
+ * Pre-decode header inspection for RIFF WAVE and AIFF/AIFC files so oversized
+ * uncompressed PCM files are rejected BEFORE `ctx.decodeAudioData()` allocates
+ * hundreds of megabytes on the audio decode heap.
+ */
+export function estimateAudioContainerChannelFrames(ab: ArrayBuffer): number | null {
+  if (ab.byteLength < 36) return null;
+  const view = new DataView(ab);
+  const fourcc = (off: number) => String.fromCharCode(
+    view.getUint8(off),
+    view.getUint8(off + 1),
+    view.getUint8(off + 2),
+    view.getUint8(off + 3),
+  );
+  const magic = fourcc(0);
+  if (magic === 'RIFF' && fourcc(8) === 'WAVE') {
+    let formatTag = 0;
+    let channels = 0;
+    let bitsPerSample = 0;
+    let factSampleFrames = 0;
+    let dataBytes = 0;
+    let pos = 12;
+    while (pos + 8 <= ab.byteLength) {
+      const id = fourcc(pos);
+      const size = view.getUint32(pos + 4, true);
+      const body = pos + 8;
+      if (id === 'fmt ' && size >= 16 && body + 16 <= ab.byteLength) {
+        formatTag = view.getUint16(body, true);
+        channels = view.getUint16(body + 2, true);
+        bitsPerSample = view.getUint16(body + 14, true);
+      } else if (id === 'fact' && size >= 4 && body + 4 <= ab.byteLength) {
+        factSampleFrames = view.getUint32(body, true);
+      } else if (id === 'data') {
+        dataBytes += Math.max(0, Math.min(size, ab.byteLength - body));
+      }
+      const next = body + size + (size & 1);
+      if (next <= pos) break;
+      pos = next;
+    }
+    if (channels > 0 && dataBytes > 0) {
+      if (formatTag === 1 || formatTag === 3 || formatTag === 0xfffe) {
+        const bytesPerSample = Math.max(1, bitsPerSample >> 3);
+        const sampleFrames = Math.floor(dataBytes / Math.max(1, channels * bytesPerSample));
+        return sampleFrames * channels;
+      }
+      if (formatTag === 6 || formatTag === 7) {
+        return dataBytes; // 8-bit A-law / mu-law: 1 byte per channel-sample
+      }
+      const bitEst = bitsPerSample > 0 ? Math.floor((dataBytes * 8) / bitsPerSample) : dataBytes * 4;
+      return Math.max(factSampleFrames * channels, bitEst);
+    }
+  } else if (magic === 'FORM') {
+    const formType = fourcc(8);
+    if (formType === 'AIFF' || formType === 'AIFC') {
+      let pos = 12;
+      while (pos + 8 <= ab.byteLength) {
+        const id = fourcc(pos);
+        const size = view.getUint32(pos + 4, false);
+        const body = pos + 8;
+        if (id === 'COMM' && size >= 18 && body + 18 <= ab.byteLength) {
+          const channels = view.getUint16(body, false);
+          const sampleFrames = view.getUint32(body + 2, false);
+          if (channels > 0) return sampleFrames * channels;
+        }
+        const next = body + size + (size & 1);
+        if (next <= pos) break;
+        pos = next;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Scrub non-finite (`NaN` / `±Infinity`) and extreme (`|x| > 4`) sample values
+ * in-place so a single corrupt float32 WAV sample can never poison Web Audio's
+ * stateful IIR biquad filters, delay feedback loop, convolver, or compressor.
+ */
+export function sanitizeAudioBufferSamples(buf: AudioBuffer): AudioBuffer {
+  const numCh = Math.max(0, buf.numberOfChannels | 0);
+  for (let c = 0; c < numCh; c++) {
+    const ch = buf.getChannelData(c);
+    for (let i = 0; i < ch.length; i++) {
+      const v = ch[i];
+      if (!Number.isFinite(v)) ch[i] = 0;
+      else if (v > 4) ch[i] = 4;
+      else if (v < -4) ch[i] = -4;
+    }
+  }
+  return buf;
+}
+
 /** Load an uploaded local `.sfz` + accompanying audio files as a playable LoadedZoneInstrument. */
 export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList | File[]): Promise<{ name: string; instrument: LoadedZoneInstrument; zoneCount: number }> {
   const list = [...files];
@@ -443,23 +563,37 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
   for (const f of list) {
     const rel = (f.webkitRelativePath || f.name).replace(/\\/g, '/').toLowerCase();
     byRel.set(rel, f);
+    const parts = rel.split('/');
+    for (let s = 1; s < parts.length; s++) {
+      const suffix = parts.slice(s).join('/');
+      if (!byRel.has(suffix)) byRel.set(suffix, f);
+    }
     byRel.set(f.name.toLowerCase(), f);
   }
   const decodedCache = new Map<File, AudioBuffer>();
   let cumulativeFrames = 0;
+  let cumulativeRawBytes = 0;
   const zones: DecodedZone[] = [];
   for (const r of regions.slice(0, 96)) {
     const want = r.sample.toLowerCase();
     const base = want.split('/').pop() ?? want;
-    const match = [...byRel.entries()].find(([k]) => k.endsWith('/' + want) || k === want)?.[1] ?? byRel.get(base);
+    const match = byRel.get(want) ?? byRel.get(base);
     if (!match) continue;
     if (match.size > MAX_LOCAL_SFZ_SAMPLE_BYTES) {
       throw new Error(`SFZ sample "${match.name}" exceeds the ${Math.round(MAX_LOCAL_SFZ_SAMPLE_BYTES / (1024 * 1024))} MiB per-file limit.`);
     }
     let buf = decodedCache.get(match);
     if (!buf) {
+      if (cumulativeRawBytes + match.size > MAX_LOCAL_SFZ_TOTAL_RAW_BYTES) {
+        throw new Error('SFZ instrument exceeds the maximum decoded PCM memory budget.');
+      }
+      const rawAb = await match.arrayBuffer();
+      const preEstFrames = estimateAudioContainerChannelFrames(rawAb);
+      if (preEstFrames !== null && cumulativeFrames + preEstFrames > MAX_LOCAL_SFZ_TOTAL_FRAMES) {
+        throw new Error('SFZ instrument exceeds the maximum decoded PCM memory budget.');
+      }
       try {
-        buf = await ctx.decodeAudioData(await match.arrayBuffer());
+        buf = sanitizeAudioBufferSamples(await ctx.decodeAudioData(rawAb));
       } catch (err) {
         console.warn(`[sfz-loader] Skipping undecodable sample "${match.name}":`, err);
         continue;
@@ -469,6 +603,7 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
         throw new Error('SFZ instrument exceeds the maximum decoded PCM memory budget.');
       }
       cumulativeFrames += nextFrames;
+      cumulativeRawBytes += rawAb.byteLength;
       decodedCache.set(match, buf);
     }
     const loopStart = finiteClamp(r.loopStart, 0, buf.length, 0);
@@ -687,12 +822,23 @@ export async function loadRemoteStudioPack(
   }
 
   const decodedCache = new Map<string, AudioBuffer>();
+  let remoteCumulativeFrames = 0;
   for (let i = 0; i < uniqueUrls.length; i++) {
     const assetUrl = uniqueUrls[i];
     onProgress?.({ stage: 'downloading', loaded: i, total: uniqueUrls.length });
     const bytes = await fetchCachedBytes(assetUrl, expectedOrigin, MAX_ASSET_BYTES);
+    const preEstFrames = estimateAudioContainerChannelFrames(bytes);
+    if (preEstFrames !== null && remoteCumulativeFrames + preEstFrames > MAX_REMOTE_PACK_TOTAL_FRAMES) {
+      throw new Error(`Sample pack "${pack.name}" exceeds the maximum decoded PCM memory budget.`);
+    }
     onProgress?.({ stage: 'decoding', loaded: i + 1, total: uniqueUrls.length });
-    decodedCache.set(assetUrl, await ctx.decodeAudioData(bytes));
+    const decoded = sanitizeAudioBufferSamples(await ctx.decodeAudioData(bytes));
+    const nextFrames = decoded.length * Math.max(1, decoded.numberOfChannels);
+    if (remoteCumulativeFrames + nextFrames > MAX_REMOTE_PACK_TOTAL_FRAMES) {
+      throw new Error(`Sample pack "${pack.name}" exceeds the maximum decoded PCM memory budget.`);
+    }
+    remoteCumulativeFrames += nextFrames;
+    decodedCache.set(assetUrl, decoded);
   }
 
   const zones: DecodedZone[] = [];

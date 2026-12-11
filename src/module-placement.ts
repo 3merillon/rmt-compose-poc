@@ -340,27 +340,7 @@ interface ProbeEntry {
   color: string;
 }
 
-async function evaluateWithBase(
-  score: InputScore,
-  baseStart: string,
-  baseDur: string,
-  baseFreq: string,
-): Promise<{ mod: Module; entries: Map<number, ProbeEntry> }> {
-  const clone: InputScore = {
-    baseNote: {
-      ...score.baseNote,
-      startTime: baseStart,
-      duration: baseDur,
-      frequency: baseFreq,
-    },
-    notes: score.notes,
-  };
-  delete clone.baseNote.repeat;
-  const mod = await Module.loadFromJSON(clone);
-  if (hasDependencyCycle(mod)) {
-    return { mod, entries: new Map() };
-  }
-  mod.evaluateModule();
+function snapshotProbeEntries(mod: Module): Map<number, ProbeEntry> {
   const entries = new Map<number, ProbeEntry>();
   for (const key of Object.keys(mod.notes)) {
     const id = Number(key);
@@ -373,8 +353,47 @@ async function evaluateWithBase(
     const color = typeof rawColor === 'string' ? rawColor : 'rgba(255,168,0,0.75)';
     entries.set(id, { id, start, dur, freq, isMeasure: isMeasureNote(note), color });
   }
-  return { mod, entries };
+  return entries;
 }
+
+async function createProbeModule(
+  score: InputScore,
+  baseStart: string,
+  baseDur: string,
+  baseFreq: string,
+): Promise<{ mod: Module; hasCycle: boolean }> {
+  const clone: InputScore = {
+    baseNote: {
+      ...score.baseNote,
+      startTime: baseStart,
+      duration: baseDur,
+      frequency: baseFreq,
+    },
+    notes: score.notes,
+    ...(score.instrumentRule !== undefined ? { instrumentRule: score.instrumentRule } : {}),
+  };
+  delete clone.baseNote.repeat;
+  const mod = await Module.loadFromJSON(clone);
+  return { mod, hasCycle: hasDependencyCycle(mod) };
+}
+
+function runProbeOnModule(
+  mod: Module,
+  baseStart: string,
+  baseDur: string,
+  baseFreq: string,
+): Map<number, ProbeEntry> {
+  mod.batchSetExpressions([
+    { noteId: 0, varName: 'startTime', expr: baseStart },
+    { noteId: 0, varName: 'duration', expr: baseDur },
+    { noteId: 0, varName: 'frequency', expr: baseFreq },
+  ]);
+  mod.evaluateModule();
+  return snapshotProbeEntries(mod);
+}
+
+const placementAnalysisCache = new WeakMap<object, Map<string, ModulePlacementAnalysis>>();
+const placementRecvEntriesCache = new WeakMap<ModulePlacementAnalysis, Map<number, ProbeEntry>>();
 
 function summarizeProbe(entries: Map<number, ProbeEntry>, anchors: ModuleAnchors | null) {
   const timed: ProbeEntry[] = [];
@@ -447,15 +466,40 @@ export async function analyzeModulePlacement(
   if (!isInputScore(moduleData)) {
     throw new Error('Invalid module score payload');
   }
-  const anchors = parseAnchors(moduleData.anchors);
   const recvDurText = X.toText(receivingBaseDur) || '1';
-  const [p1, p2, p3, pRecv, pShift] = await Promise.all([
-    evaluateWithBase(moduleData, '0', '1', '1'),
-    evaluateWithBase(moduleData, '0', '2', '1'),
-    evaluateWithBase(moduleData, '0', '3', '1'),
-    evaluateWithBase(moduleData, '0', recvDurText, '1'),
-    evaluateWithBase(moduleData, '10', '1', '1'),
-  ]);
+  const cachedByDur = placementAnalysisCache.get(moduleData);
+  const cached = cachedByDur?.get(recvDurText);
+  if (cached) return cached;
+
+  const anchors = parseAnchors(moduleData.anchors);
+  const { mod, hasCycle } = await createProbeModule(moduleData, '0', '1', '1');
+  let p1Entries: Map<number, ProbeEntry>;
+  let p2Entries: Map<number, ProbeEntry>;
+  let p3Entries: Map<number, ProbeEntry>;
+  let pRecvEntries: Map<number, ProbeEntry>;
+  let pShiftEntries: Map<number, ProbeEntry>;
+  if (hasCycle) {
+    p1Entries = new Map();
+    p2Entries = p1Entries;
+    p3Entries = p1Entries;
+    pRecvEntries = p1Entries;
+    pShiftEntries = p1Entries;
+  } else {
+    mod.evaluateModule();
+    p1Entries = snapshotProbeEntries(mod);
+    p2Entries = runProbeOnModule(mod, '0', '2', '1');
+    p3Entries = runProbeOnModule(mod, '0', '3', '1');
+    if (recvDurText === '1') pRecvEntries = p1Entries;
+    else if (recvDurText === '2') pRecvEntries = p2Entries;
+    else if (recvDurText === '3') pRecvEntries = p3Entries;
+    else pRecvEntries = runProbeOnModule(mod, '0', recvDurText, '1');
+    pShiftEntries = runProbeOnModule(mod, '10', '1', '1');
+  }
+  const p1 = { entries: p1Entries };
+  const p2 = { entries: p2Entries };
+  const p3 = { entries: p3Entries };
+  const pRecv = { entries: pRecvEntries };
+  const pShift = { entries: pShiftEntries };
   const s1 = summarizeProbe(p1.entries, anchors);
   const s2 = summarizeProbe(p2.entries, anchors);
   const s3 = summarizeProbe(p3.entries, anchors);
@@ -514,7 +558,7 @@ export async function analyzeModulePlacement(
     });
   }
 
-  return {
+  const result: ModulePlacementAnalysis = {
     minT: minTR.linear,
     maxEnd: maxEndR.linear,
     span: spanR.linear,
@@ -533,6 +577,15 @@ export async function analyzeModulePlacement(
     nonLinearTiming: minTR.nonLinear || maxEndR.nonLinear || spanR.nonLinear || faR.nonLinear,
     silhouettes,
   };
+  let byDur = placementAnalysisCache.get(moduleData);
+  if (!byDur) {
+    byDur = new Map();
+    placementAnalysisCache.set(moduleData, byDur);
+  }
+  if (byDur.size >= 16) byDur.clear();
+  byDur.set(recvDurText, result);
+  placementRecvEntriesCache.set(result, pRecv.entries);
+  return result;
 }
 
 function expressionRefsTime(source: string, hostModule?: Module): { hasBaseT: boolean; hasOtherT: boolean; hasAnyDur: boolean } {
@@ -764,7 +817,6 @@ export async function planModulePlacement(
   if (hasDependencyCycle(importedModule)) {
     return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot place module: dependency cycle detected.');
   }
-  importedModule.evaluateModule();
   if (X.compare(analysis.spanVal, ZERO) < 0) {
     return emptyFailure(mode, pitchAnchor, targetNoteId, 'Cannot place module: evaluated span is negative.');
   }
@@ -1194,10 +1246,15 @@ export async function planModulePlacement(
     }
     const checkMod = await Module.loadFromJSON({ baseNote: baseNoteProbe, notes: tempProbeNotes });
     checkMod.evaluateModule();
-    const origRecv = await evaluateWithBase(moduleData, '0', X.toText(baseDurVal) || '1', '1');
+    const origRecvEntries = placementRecvEntriesCache.get(analysis) ?? (await (async () => {
+      const probe = await createProbeModule(moduleData, '0', X.toText(baseDurVal) || '1', '1');
+      if (probe.hasCycle) return new Map<number, ProbeEntry>();
+      probe.mod.evaluateModule();
+      return snapshotProbeEntries(probe.mod);
+    })());
     for (const n of importedNotes) {
       const ev = checkMod.notes[n.id];
-      const orig = origRecv.entries.get(n.oldId);
+      const orig = origRecvEntries.get(n.oldId);
       if (!ev || !orig || orig.start == null || orig.dur == null) continue;
       const wantT = X.add(baseStartVal, X.mul(X.sub(orig.start, analysis.minTVal), compressScale));
       const wantD = X.mul(orig.dur, compressScale);

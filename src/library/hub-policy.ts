@@ -384,15 +384,28 @@ function bigAbs(n: bigint): bigint {
   return n < 0n ? -n : n;
 }
 
-function bigGcd(a: bigint, b: bigint): bigint {
-  let x = bigAbs(a);
-  let y = bigAbs(b);
-  while (y !== 0n) {
+function smallPolicyGcd(a: number, b: number): number {
+  let x = a;
+  let y = b;
+  while (y !== 0) {
     const t = x % y;
     x = y;
     y = t;
   }
-  return x === 0n ? 1n : x;
+  return x || 1;
+}
+
+function bigGcd(a: bigint, b: bigint): bigint {
+  let x = bigAbs(a);
+  let y = bigAbs(b);
+  if (x < y) { const tmp = x; x = y; y = tmp; }
+  while (y > 0x1fffffffffffffn) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  if (y === 0n) return x === 0n ? 1n : x;
+  return BigInt(smallPolicyGcd(Number(y), Number(x % y)));
 }
 
 function reducePosRat(n: bigint, d: bigint): ExactRatio {
@@ -436,15 +449,28 @@ function recoverExactSmallRatio(x: number, maxDen = 4096): ExactRatio | null {
   return null;
 }
 
-const JI_PRIMES = [2n, 3n, 5n, 7n, 11n, 13n] as const;
+const JI_ODD_POWERS: ReadonlyArray<readonly [number, bigint, bigint]> = [
+  [3, 3n, 847_288_609_443n],       // 3^25
+  [5, 5n, 762_939_453_125n],       // 5^17
+  [7, 7n, 678_223_072_849n],       // 7^14
+  [11, 11n, 285_311_670_611n],     // 11^11
+  [13, 13n, 137_858_491_849n],     // 13^10
+];
 
 function factorUpTo13(val: bigint): { maxPrime: number; cofactor: bigint } {
   let n = bigAbs(val);
   let maxPrime = 1;
-  for (const p of JI_PRIMES) {
-    if (n % p === 0n) {
-      maxPrime = Number(p);
-      while (n % p === 0n) n /= p;
+  if (n > 0n && (n & 1n) === 0n) {
+    maxPrime = 2;
+    while ((n & 0xffffffffn) === 0n) n >>= 32n;
+    while ((n & 1n) === 0n) n >>= 1n;
+  }
+  for (const [pNum, pBig, pChunk] of JI_ODD_POWERS) {
+    if (n === 1n) break;
+    if (n % pBig === 0n) {
+      maxPrime = pNum;
+      while (n >= pChunk && n % pChunk === 0n) n /= pChunk;
+      while (n % pBig === 0n) n /= pBig;
     }
   }
   return { maxPrime, cofactor: n };
@@ -483,7 +509,9 @@ function classifyTuningAndSignature(
     const baseD = minNote.freqRat.d;
     for (const n of sounding) {
       const r = n.freqRat!;
-      relRats.push(reducePosRat(r.n * baseD, r.d * baseN));
+      const g1 = bigGcd(r.n, baseN);
+      const g2 = bigGcd(baseD, r.d);
+      relRats.push({ n: (r.n / g1) * (baseD / g2), d: (r.d / g2) * (baseN / g1) });
     }
   } else {
     for (const n of sounding) {
@@ -587,34 +615,21 @@ export function detectPianoRollRaster(
     if (endSec > maxEnd) maxEnd = endSec;
   }
   const totalSpan = Math.max(0.01, maxEnd - minStart);
-  const maxPixelDur = Math.max(0.22 + EPS, Math.min(4.0, totalSpan / 5 + EPS));
+  const maxPixelDur = Math.max(0.55 + EPS, Math.min(4.0, totalSpan / 4 + EPS));
 
-  // Build candidate uniform-duration subsets:
-  //   1. Sub-220ms staccato subset (dilution-proof: evaluated regardless of long pedal/drone notes)
-  //   2. Dominant log-duration clusters (catches zoomed-out >= 0.23s pixel banners across 15s-180s)
+  // Evaluate 2D pitch×time glyph/lattice geometry without requiring uniform note durations
+  // (defeating duration-jittered dot-matrix text like "HELLO" with 0.21-0.50s notes) while
+  // never rejecting ordinary staccato or detached 3/4-voice chord progressions:
+  //   1. Sub-250ms staccato subset (dilution-proof against long pedal/drone notes)
+  //   2. All bounded cell notes (<= maxPixelDur)
   const candidates: PublicEvaluatedNote[][] = [];
-  const shortNotes = sounding.filter((n) => n.durSec <= 0.22 + EPS);
+  const shortNotes = sounding.filter((n) => n.durSec <= 0.25 + EPS);
   if (shortNotes.length >= 24) {
     candidates.push(shortNotes);
   }
-
-  const logBins = new Map<number, PublicEvaluatedNote[]>();
-  for (const n of sounding) {
-    if (n.durSec > maxPixelDur) continue;
-    const b = Math.round(Math.log2(Math.max(1e-4, n.durSec)) * 12);
-    let arr = logBins.get(b);
-    if (!arr) {
-      arr = [];
-      logBins.set(b, arr);
-    }
-    arr.push(n);
-  }
-  for (const [b, arr] of logBins.entries()) {
-    // Merge adjacent bin (b + 1) to avoid boundary splits around ~4% duration jitter
-    const merged = [...arr, ...(logBins.get(b + 1) ?? [])];
-    if (merged.length >= 24) {
-      candidates.push(merged);
-    }
+  const cellNotes = sounding.filter((n) => n.durSec <= maxPixelDur);
+  if (cellNotes.length >= 24 && cellNotes.length !== shortNotes.length) {
+    candidates.push(cellNotes);
   }
 
   const findNearestIdx = (centers: ReadonlyArray<number>, val: number): number => {
@@ -634,28 +649,18 @@ export function detectPianoRollRaster(
   for (const subset of candidates) {
     if (subset.length < 24) continue;
 
-    let sumDur = 0;
-    for (const n of subset) sumDur += n.durSec;
-    const meanDur = sumDur / subset.length;
-    const quantStep = Math.max(0.005, meanDur * 0.04);
-    const durBins = new Map<number, number>();
-    let maxBinCount = 0;
-    let varSum = 0;
-    for (const n of subset) {
-      const bin = Math.round(n.durSec / quantStep);
-      const next = (durBins.get(bin) ?? 0) + 1;
-      durBins.set(bin, next);
-      if (next > maxBinCount) maxBinCount = next;
-      const diff = n.durSec - meanDur;
-      varSum += diff * diff;
-    }
-    const cv = meanDur > 0 ? Math.sqrt(varSum / subset.length) / meanDur : 0;
-    const modeShare = maxBinCount / subset.length;
-    if (cv >= 0.15 && modeShare < 0.78) continue;
-
     const sortedDurs = subset.map((n) => n.durSec).sort((a, b) => a - b);
     const medianDur = sortedDurs[sortedDurs.length >> 1];
-    const colTolSec = Math.max(0.012, 0.25 * medianDur);
+
+    const onsetsSorted = subset.map((n) => n.startSec).sort((a, b) => a - b);
+    const posOnsetGaps: number[] = [];
+    for (let i = 1; i < onsetsSorted.length; i++) {
+      const gap = onsetsSorted[i] - onsetsSorted[i - 1];
+      if (gap > 0.02) posOnsetGaps.push(gap);
+    }
+    posOnsetGaps.sort((a, b) => a - b);
+    const medianOnsetGap = posOnsetGaps.length > 0 ? posOnsetGaps[posOnsetGaps.length >> 1] : medianDur;
+    const colTolSec = Math.max(0.015, Math.min(0.12, 0.25 * Math.min(medianDur, medianOnsetGap)));
 
     const pitchCentsSorted = subset
       .map((n) => 1200 * Math.log2(n.freqHz))
@@ -667,7 +672,6 @@ export function detectPianoRollRaster(
       }
     }
 
-    const onsetsSorted = subset.map((n) => n.startSec).sort((a, b) => a - b);
     const colCenters: number[] = [];
     for (const t of onsetsSorted) {
       if (colCenters.length === 0 || t - colCenters[colCenters.length - 1] > colTolSec) {
@@ -687,22 +691,26 @@ export function detectPianoRollRaster(
     }
 
     let occupiedCells = 0;
-    let colsWith3Plus = 0;
+    let colsWith4Plus = 0;
     let colsWith5Plus = 0;
     let maxRowsInCol = 0;
+    let minNonEmptyColRows = Infinity;
     let parity0 = 0;
     let parity1 = 0;
     for (let c = 0; c < numCols; c++) {
       const rows = colRows[c];
+      if (rows.size === 0) continue;
       occupiedCells += rows.size;
-      if (rows.size >= 3) colsWith3Plus++;
+      if (rows.size >= 4) colsWith4Plus++;
       if (rows.size >= 5) colsWith5Plus++;
       if (rows.size > maxRowsInCol) maxRowsInCol = rows.size;
+      if (rows.size < minNonEmptyColRows) minNonEmptyColRows = rows.size;
       for (const r of rows) {
         if (((c + r) & 1) === 0) parity0++;
         else parity1++;
       }
     }
+    if (occupiedCells < 24) continue;
 
     const colGaps: number[] = [];
     for (let c = 1; c < numCols; c++) {
@@ -710,24 +718,54 @@ export function detectPianoRollRaster(
     }
     colGaps.sort((a, b) => a - b);
     const medianColStep = colGaps.length > 0 ? colGaps[colGaps.length >> 1] : medianDur;
-    const dutyCycle = medianColStep > EPS ? medianDur / medianColStep : 1;
+
+    let cellBoundedCount = 0;
+    let detachedCount = 0;
+    const cellDurLimit = Math.max(0.55 + EPS, 1.35 * medianColStep + EPS);
+    const detachedDurLimit = Math.max(0.22 + EPS, 0.72 * medianColStep + EPS);
+    for (const n of subset) {
+      if (n.durSec <= cellDurLimit) cellBoundedCount++;
+      if (n.durSec <= detachedDurLimit) detachedCount++;
+    }
+    const cellBoundedShare = cellBoundedCount / subset.length;
+    const detachedShare = detachedCount / subset.length;
+
+    const rowGaps: number[] = [];
+    for (let r = 1; r < numRows; r++) {
+      rowGaps.push(rowCenters[r] - rowCenters[r - 1]);
+    }
+    rowGaps.sort((a, b) => a - b);
+    const medianRowGap = rowGaps[rowGaps.length >> 1] ?? 100;
+    let uniformRowGaps = 0;
+    for (const rg of rowGaps) {
+      if (Math.abs(rg - medianRowGap) <= 10) uniformRowGaps++;
+    }
+    const uniformRowGapShare = rowGaps.length > 0 ? uniformRowGaps / rowGaps.length : 0;
 
     const meanColDensity = occupiedCells / numCols;
-    const maxParityShare = occupiedCells > 0 ? Math.max(parity0, parity1) / occupiedCells : 0;
-    const isCheckerboard = occupiedCells >= 24 && maxParityShare >= 0.88 && meanColDensity >= 1.5;
+    const maxParityShare = Math.max(parity0, parity1) / occupiedCells;
 
-    // Micro-staccato grids (<= 220ms) or zoomed-out detached pixel dots (dutyCycle <= 0.68):
-    const isDetachedPixelGrid =
-      (medianDur <= 0.22 + EPS || dutyCycle <= 0.68) &&
-      (meanColDensity >= 2.0 || colsWith3Plus >= 5 || isCheckerboard);
+    // 1. 2D checkerboard / dither parity lattice (e.g. (col + row) % 2 === 0):
+    const isCheckerboard = maxParityShare >= 0.82 && meanColDensity >= 1.5;
 
-    // Zoomed-out touching-column glyph/bitmap matrices (distinguished from normal 3/4-voice legato block chords
-    // by tall 5+ pixel vertical character stems across >= 7 pitch rows & >= 8 columns, or checkerboard parity):
-    const isDenseBitmapBanner =
-      isCheckerboard ||
-      (numRows >= 7 && numCols >= 8 && occupiedCells >= 30 && (colsWith5Plus >= 3 || (maxRowsInCol >= 6 && colsWith3Plus >= 6)));
+    // 2. 2D dot-matrix text / glyph banner (vertical character stems of >= 5 rows mixed with
+    //    crossbars across >= 8 columns, independent of duration jitter — never matches 3/4-voice chords):
+    const isGlyphBanner =
+      numCols >= 8
+      && cellBoundedShare >= 0.75
+      && colsWith5Plus >= 3
+      && (minNonEmptyColRows <= 3 || (numRows >= 7 && occupiedCells >= 30));
 
-    if (isDetachedPixelGrid || isDenseBitmapBanner) {
+    // 3. Uniform equal-step pitch-row pixel matrix with mixed stem/crossbar column heights:
+    const isUniformPixelMatrix =
+      numCols >= 8
+      && detachedShare >= 0.75
+      && uniformRowGapShare >= 0.85
+      && maxRowsInCol >= 4
+      && colsWith4Plus >= 3
+      && minNonEmptyColRows <= 2;
+
+    if (isCheckerboard || isGlyphBanner || isUniformPixelMatrix) {
       return {
         raster: true,
         reason: 'Rejected non-musical 2D dot-matrix / bitmap pattern on the piano roll.',
@@ -949,7 +987,16 @@ export function analyzePublicScoreEvents(
   // Subtracting log2(minHz) first eliminates common scale drift before taking the mean,
   // while remaining algebraically identical to `1200 * log2(freqHz_i) - meanCents`.
   const relCents = sounding.map((n) => {
-    if (n.freqRat && minNote.freqRat && n.freqRat.n > 0n && minNote.freqRat.n > 0n) {
+    if (
+      n.freqRat
+      && minNote.freqRat
+      && n.freqRat.n > 0n
+      && minNote.freqRat.n > 0n
+      && n.freqRat.n <= 0xffffffffffffffffn
+      && n.freqRat.d <= 0xffffffffffffffffn
+      && minNote.freqRat.n <= 0xffffffffffffffffn
+      && minNote.freqRat.d <= 0xffffffffffffffffn
+    ) {
       const rr = reducePosRat(n.freqRat.n * minNote.freqRat.d, n.freqRat.d * minNote.freqRat.n);
       if (rr.n <= 9_007_199_254_740_991n && rr.d <= 9_007_199_254_740_991n) {
         return 1200 * Math.log2(Number(rr.n) / Number(rr.d));
@@ -1044,9 +1091,9 @@ export function computeStructureSha256(structuralCanonical: string): Promise<str
 
 // ---- Shared zero-dependency fuel-capped canonical DSL expression parser/emitter ----
 
-export const PUBLIC_MAX_EXPR_LEN = 2_000;
-export const PUBLIC_MAX_EXPR_FUEL = 1_200;
-export const PUBLIC_MAX_TOTAL_FUEL = 1_500_000;
+export const PUBLIC_MAX_EXPR_LEN = 360;
+export const PUBLIC_MAX_EXPR_FUEL = 540;
+export const PUBLIC_MAX_TOTAL_FUEL = 28_000;
 export const PUBLIC_MAX_AST_DEPTH = 48;
 export const PUBLIC_MAX_NUMBER_DIGITS = 256;
 export const PUBLIC_MAX_NOTE_ID = 0xFFFFFF;

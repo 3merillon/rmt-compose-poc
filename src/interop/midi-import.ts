@@ -186,8 +186,9 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
     let trackName = `Track ${t + 1}`;
     let firstProgram = 0;
     let sawProgram = false;
-    // O(1) index of notes opened on the current tick per channel for same-tick pitch-bend binding.
-    const openedAtTick: Array<{ tick: number; notes: ParsedMidiNote[] }> = Array.from({ length: 16 }, () => ({ tick: -1, notes: [] }));
+    // O(1) deferred index of notes opened on the current tick per channel for same-tick pitch-bend binding.
+    const openedAtTick: Array<{ tick: number; dirty: boolean; notes: ParsedMidiNote[] }> =
+      Array.from({ length: 16 }, () => ({ tick: -1, dirty: false, notes: [] }));
     const chProgram = new Uint8Array(16);
     const chBend = new Float64Array(16); // normalized [-1..1]
     let lowerZoneCount = format === 1 && capturedTrack0Defaults ? t0LowerZoneCount : 0;
@@ -214,9 +215,18 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
     };
     const refreshSameTickBend = (c: number) => {
       const bucket = openedAtTick[c];
-      if (bucket.tick === tick) {
-        const bendSemi = effectiveBendSemi(c);
-        for (const n of bucket.notes) n.bendSemitones = bendSemi;
+      if (bucket.tick === tick && bucket.notes.length > 0) {
+        bucket.dirty = true;
+      }
+    };
+    const flushSameTickBends = () => {
+      for (let c = 0; c < 16; c++) {
+        const bucket = openedAtTick[c];
+        if (bucket.dirty && bucket.tick === tick) {
+          const bendSemi = effectiveBendSemi(c);
+          for (const n of bucket.notes) n.bendSemitones = bendSemi;
+          bucket.dirty = false;
+        }
       }
     };
     const applyRpnBendRange = (c: number, msb: number | null, lsb: number | null) => {
@@ -267,7 +277,11 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
     };
 
     while (ref.pos < end) {
-      tick += readVlq(bytes, ref, end);
+      const delta = readVlq(bytes, ref, end);
+      if (delta > 0) {
+        flushSameTickBends();
+        tick += delta;
+      }
       if (ref.pos >= end) break;
       let status = bytes[ref.pos];
       if (status < 0x80) {
@@ -345,7 +359,7 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
         active.set(k, q);
         const bucket = openedAtTick[ch];
         if (bucket.tick === tick) bucket.notes.push(n);
-        else { bucket.tick = tick; bucket.notes = [n]; }
+        else { bucket.tick = tick; bucket.dirty = false; bucket.notes = [n]; }
       } else if (hi === 0x80 || (hi === 0x90 && d2 === 0)) {
         closeNote(ch, d1, tick);
       } else if (hi === 0xC0) {
@@ -440,7 +454,8 @@ export function parseMidiBytes(bytes: Uint8Array): ParsedMidiFile {
         }
       }
     }
-    // Flush unterminated active/sustained notes cleanly.
+    // Flush deferred same-tick pitch bends and unterminated active/sustained notes cleanly.
+    flushSameTickBends();
     for (const q of active.values()) {
       for (const n of q) { n.endTick = Math.max(n.startTick + 1, tick); pushRawNote(n); }
     }
@@ -607,8 +622,14 @@ export function interpretMidiToRmt(parsed: ParsedMidiFile, opts: MidiInterpretOp
     .slice(0, maxNotes);
   const hasTempoMap = parsed.smpteTicksPerSec != null || parsed.tempos.length > 1;
 
-  const tonicMidi = opts.tonicMidi != null ? opts.tonicMidi : estimateTonicMidi(chosen);
-  const tonicHz = Math.round(a4 * Math.pow(2, (tonicMidi - 69) / 12) * 1000) / 1000;
+  const MIDI_MIN_HZ = 16.35;  // C0 — prevents sub-audible / DC oscillator output on extreme RPN bends
+  const MIDI_MAX_HZ = 16744;  // C10
+  const clampMidiHz = (hz: number): number => (
+    Number.isFinite(hz) ? Math.max(MIDI_MIN_HZ, Math.min(MIDI_MAX_HZ, hz)) : 440
+  );
+
+  const tonicMidi = Math.max(12, Math.min(120, opts.tonicMidi != null ? opts.tonicMidi : estimateTonicMidi(chosen)));
+  const tonicHz = Math.round(clampMidiHz(a4 * Math.pow(2, (tonicMidi - 69) / 12)) * 1000) / 1000;
   const beatSec = 60 / Math.max(10, parsed.bpm);
   const beatNum = Math.max(1, Math.round(beatSec * 10000));
   const bg = gcd(beatNum, 10000);
@@ -694,57 +715,61 @@ export function interpretMidiToRmt(parsed: ParsedMidiFile, opts: MidiInterpretOp
         startExpr = fmtBeatsExpr(sn, sd, 'base.t');
       }
       const durExpr = fmtBeatsExpr(dn, dd, '');
-      const origMidiFloat = mn.key + mn.bendSemitones;
-      const origHz = a4 * Math.pow(2, (origMidiFloat - 69) / 12);
+      const origMidiFloat = Math.max(12, Math.min(132, mn.key + mn.bendSemitones));
+      const origHz = clampMidiHz(a4 * Math.pow(2, (origMidiFloat - 69) / 12));
 
       let freqExpr: string;
       let interpHz: number;
       if (pitchMode === 'tet-12') {
-        const diff = mn.key - (i === 0 ? tonicMidi : rootMidi);
+        const clampedKey = Math.max(12, Math.min(132, mn.key));
+        const diff = clampedKey - (i === 0 ? tonicMidi : Math.max(12, Math.min(132, rootMidi)));
         const ref = i === 0 ? 'base.f' : `[${sliceRootId}].f`;
         const p2 = reducedPower2(diff);
         freqExpr = p2 === '1' ? ref : `${p2} * ${ref}`;
-        interpHz = (i === 0 ? tonicHz : sliceRootHz) * Math.pow(2, diff / 12);
+        interpHz = clampMidiHz((i === 0 ? tonicHz : sliceRootHz) * Math.pow(2, diff / 12));
         exactCount++;
       } else if (pitchMode === 'mpe-rational') {
         const ratioFromBase = origHz / tonicHz;
         const [rn, rd] = bestRationalApprox(ratioFromBase, 128);
         const approxHz = tonicHz * (rn / rd);
         const errC = Math.abs(1200 * Math.log2(approxHz / origHz));
-        if (errC <= tolCents) {
+        if (errC <= tolCents && approxHz >= MIDI_MIN_HZ && approxHz <= MIDI_MAX_HZ) {
           freqExpr = rn === rd ? 'base.f' : `(${rn}/${rd}) * base.f`;
           interpHz = approxHz;
           exactCount++;
         } else {
-          const scaled = Math.max(1, Math.round(ratioFromBase * 100_000));
+          const minScaled = Math.ceil((MIDI_MIN_HZ / tonicHz) * 100_000);
+          const maxScaled = Math.floor((MIDI_MAX_HZ / tonicHz) * 100_000);
+          const scaled = Math.max(1, minScaled, Math.min(maxScaled, Math.round(ratioFromBase * 100_000)));
           freqExpr = `~(${scaled}/100000) * base.f`;
-          interpHz = origHz;
+          interpHz = clampMidiHz(tonicHz * (scaled / 100_000));
         }
       } else {
         // Adaptive Pure Just Intonation
+        const clampedKey = Math.max(12, Math.min(132, mn.key));
         if (i === 0) {
-          const semiFromRef = mn.key - (!tonicAnchored && lastRootId != null ? Math.round(69 + 12 * Math.log2(lastRootHz / a4)) : tonicMidi);
+          const semiFromRef = clampedKey - (!tonicAnchored && lastRootId != null ? Math.round(69 + 12 * Math.log2(lastRootHz / a4)) : tonicMidi);
           const oct = Math.floor(semiFromRef / 12);
           const pc = ((semiFromRef % 12) + 12) % 12;
           const [rn, rd] = ratioOctShift([...table[pc]], oct);
           if (!tonicAnchored && lastRootId != null) {
             freqExpr = rn === rd ? `[${lastRootId}].f` : `(${rn}/${rd}) * [${lastRootId}].f`;
-            interpHz = lastRootHz * (rn / rd);
+            interpHz = clampMidiHz(lastRootHz * (rn / rd));
           } else {
             freqExpr = rn === rd ? 'base.f' : `(${rn}/${rd}) * base.f`;
-            interpHz = tonicHz * (rn / rd);
+            interpHz = clampMidiHz(tonicHz * (rn / rd));
             lastRootRatioNum = rn;
             lastRootRatioDen = rd;
           }
           lastRootId = id;
           lastRootHz = interpHz;
         } else {
-          const semiFromRoot = mn.key - rootMidi;
+          const semiFromRoot = clampedKey - Math.max(12, Math.min(132, rootMidi));
           const oct = Math.floor(semiFromRoot / 12);
           const pc = ((semiFromRoot % 12) + 12) % 12;
           const [rn, rd] = ratioOctShift([...table[pc]], oct);
           freqExpr = rn === rd ? `[${sliceRootId}].f` : `(${rn}/${rd}) * [${sliceRootId}].f`;
-          interpHz = sliceRootHz * (rn / rd);
+          interpHz = clampMidiHz(sliceRootHz * (rn / rd));
         }
         exactCount++;
       }

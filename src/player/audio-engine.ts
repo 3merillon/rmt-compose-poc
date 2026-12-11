@@ -918,6 +918,10 @@ export class AudioEngine {
     const frequency = k === 1
       ? ((this.graph.temperedEnabled && noteData.temperedFrequency != null && noteData.temperedFrequency > 0) ? noteData.temperedFrequency : noteData.frequency)
       : (this.graph.temperedEnabled ? temperedFrequency(noteData.frequency * k, this._baseF || 440) : noteData.frequency * k);
+    // Reject sub-audible / DC (< 16 Hz) and ultrasonic (> 20 kHz) frequencies so imported files
+    // cannot hold speaker cones at sustained DC offset.
+    if (!Number.isFinite(frequency) || frequency < 16 || frequency > 20000) return;
+    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(start)) return;
 
     // Create the voice (may be a bare OscillatorNode or a wrapper) + envelope.
     const voice = this.instrumentManager.createOscillator(noteData.instrument, frequency);
@@ -928,7 +932,10 @@ export class AudioEngine {
     // The note's amplitude scales the envelope peak. `?? 1` keeps callers that
     // build noteData without it (and every module that never sets amplitude)
     // at exactly the old peak: x * 1 === x. Channel strip gain lives on AudioGraph's instrument bus.
-    const peak = initialVolume * (noteData.amplitude ?? 1);
+    const rawAmp = noteData.amplitude ?? 1;
+    const safeAmp = Number.isFinite(rawAmp) ? Math.max(0, Math.min(4, rawAmp)) : 1;
+    if (safeAmp <= 0) return;
+    const peak = initialVolume * safeAmp;
 
     // A line (src/players.js): a bowed note that starts exactly where the previous
     // note of its line ends is slurred from it, unless it repeats its pitch (a new

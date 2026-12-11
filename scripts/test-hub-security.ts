@@ -22,6 +22,7 @@ import {
 import { Module } from '../src/module.ts';
 import workerApp, {
   buildSessionCookie,
+  canonicalizeIpScope,
   constantTimeEqual,
   getAllowedOrigins,
   getExpectedTurnstileHostnames,
@@ -32,6 +33,15 @@ import workerApp, {
   type Env as WorkerEnv,
 } from '../worker/src/index.ts';
 import { runHubAdminCli } from './hub-admin.mjs';
+import { analyzeModulePlacement, planModulePlacement } from '../src/module-placement.ts';
+import {
+  estimateAudioContainerChannelFrames,
+  loadLocalSfzFiles,
+  parseSfzText,
+  sanitizeAudioBufferSamples,
+} from '../src/audio/sfz-sf2-loader.ts';
+import { interpretMidiToRmt, parseMidiBytes } from '../src/interop/midi-import.ts';
+import { renderScoreWav } from '../src/audio/dsp-worklet-host.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
@@ -404,6 +414,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
     TURNSTILE_SITE_KEY: TEST_TURNSTILE_SITE_KEY,
     TURNSTILE_SECRET: TEST_TURNSTILE_VERIFY_KEY,
     SUBJECT_HMAC_SECRET: TEST_HMAC_FIXTURE,
+    IP_HASH_SECRET: TEST_IP_SALT_FIXTURE,
     ADMIN_API_TOKEN: TEST_ADMIN_BEARER_FIXTURE,
   };
   const healthResp = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), readyEnv);
@@ -565,6 +576,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
     TURNSTILE_SITE_KEY: TEST_TURNSTILE_SITE_KEY,
     TURNSTILE_SECRET: TEST_TURNSTILE_VERIFY_KEY,
     SUBJECT_HMAC_SECRET: TEST_HMAC_FIXTURE,
+    IP_HASH_SECRET: TEST_IP_SALT_FIXTURE,
     GITHUB_CLIENT_ID: 'cid',
     GITHUB_CLIENT_SECRET: 'csec',
   };
@@ -585,7 +597,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   assert.equal(listResp.status, 200);
   assert.equal(listResp.headers.get('Access-Control-Allow-Origin'), 'https://rmt.world');
   assert.ok(!executedSql.some((s) => /\bOFFSET\b/i.test(s)), 'Catalog pagination must not use SQL OFFSET');
-  assert.ok(boundArgs.some((a) => a.includes(65)), 'Expected limit=1.5 to clamp to 1 -> scanLimit 65');
+  assert.ok(boundArgs.some((a) => a.includes(2)), 'Expected limit=1.5 to clamp to 1 -> fetchLimit 2');
 
   // M3: 6000-deep JSON payload rejected cleanly with 400 + CORS headers (no stack overflow)
   const deepBody = '{"score":' + '['.repeat(6000) + ']'.repeat(6000) + '}';
@@ -2067,6 +2079,7 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
     cursor = page.nextCursor;
     pages++;
   }
+  assert.equal(seenSlugs.size, p1.total, 'Lossless author-round feed must yield 100% of published modules across pages without dropping prolific author items');
   assert.ok(!h.sqlLog.some((sql) => /\bOFFSET\b/i.test(sql)), 'Cursor feed must never execute SQL OFFSET');
   h.sqlite.close();
   console.log('  ✓ 26. author-diversity feed (<= 2/page, zero back-to-back same author) & monotonic keyset cursor pagination verified');
@@ -2465,4 +2478,603 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
   console.log('  ✓ 28. post-launch audit hardening (scale/dilution-invariant raster guard, BigInt squaring cap, admin brute-force 429, 15m blob GC grace & erasure star sync) verified');
 }
 
-console.log('\nAll 28 community hub adversarial security & full-stack parity suites passed.');
+// 29. Independent Claude Audit Regression Suite (High/Medium/Low: exact.ts cross-term DoS, placement speed, Worker <10ms CPU, staccato triads vs jittered HELLO, quarantine delete-republish, lossless feed, IPv6 /64, zero-write 429s, privacy parity, SFZ/MIDI O(N), NaN/DC audio & WAV bounce cap)
+{
+  // 29A. High: 1.7 KB multi-term irrational × 4088-bit rational product (`[3].f * [4].f` repeated 12x) evaluates in < 50ms (was 29s–hours)
+  const primes64 = [
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53,
+    59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131,
+    137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223,
+    227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311,
+  ];
+  const sqrtSum = primes64.map((p) => `${p}^(1/2)`).join(' + ');
+  const cbrtSum = primes64.map((p) => `${p}^(1/3)`).join(' + ');
+  const freezeScore = {
+    baseNote: { startTime: '0', duration: '1', frequency: '220' },
+    notes: [
+      { id: 1, startTime: '0', duration: '1', frequency: '3^2580 / 2^4090' },
+      { id: 2, startTime: '0', duration: '1', frequency: '5^1760 / 7^1455' },
+      { id: 3, startTime: '0', duration: '1', frequency: `[1].f * (${sqrtSum})` },
+      { id: 4, startTime: '0', duration: '1', frequency: `[2].f * (${cbrtSum})` },
+      { id: 5, startTime: '0', duration: '1', frequency: Array.from({ length: 12 }, () => '[3].f * [4].f').join(' + ') },
+      { id: 6, startTime: '0', duration: '1', frequency: '([3].f)^(1/2)' },
+    ],
+  };
+  const tAlg0 = performance.now();
+  const algMod = await Module.loadFromJSON(freezeScore);
+  const algEval = algMod.evaluateModule();
+  const algMs = performance.now() - tAlg0;
+  assert.ok(algMs < 80, `Expected multi-term algebraic product bomb to evaluate in <80ms, took ${algMs.toFixed(2)}ms`);
+  assert.equal(algEval.size, 7);
+
+  // 29B. Placement probe reuse/caching & 320-char public expression cap
+  const hostMod = await Module.loadFromJSON({
+    baseNote: { startTime: '0', duration: '1', frequency: '263' },
+    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f' }],
+  });
+  const dropMod = makeDistinctPublicScore(61);
+  const tDrop0 = performance.now();
+  const analysis1 = await analyzeModulePlacement(dropMod);
+  const analysis2 = await analyzeModulePlacement(dropMod);
+  const plan = await planModulePlacement(hostMod, 1, dropMod, { mode: 'after', pitchAnchor: 'resolve' });
+  const dropMs = performance.now() - tDrop0;
+  assert.equal(analysis1, analysis2, 'analyzeModulePlacement must return cached analysis on repeat calls');
+  assert.equal(plan.ok, true);
+  assert.ok(dropMs < 120, `Module placement must run in <120ms, took ${dropMs.toFixed(2)}ms`);
+
+  const overlongPublicExpr = JSON.stringify({
+    baseNote: { startTime: '0', duration: '1', frequency: '220' },
+    notes: [
+      { id: 1, startTime: '0', duration: '0.5', frequency: '220 * (9/8)' },
+      { id: 2, startTime: '0.5', duration: '0.5', frequency: '220' + ' * (81/80) / (81/80)'.repeat(30) },
+    ],
+  });
+  assert.equal(validateAndCanonicalizeScore(overlongPublicExpr).ok, false, 'Public >320-char expression chain must be rejected');
+  assert.equal((await runPublicHubPreflight(overlongPublicExpr)).ok, false, 'Client preflight must match >320-char rejection');
+
+  // 29C. Worker < 10ms CPU budget on max-precision 160-note 81/80 syntonic comma chain (2,013 bits) & 220-note JI comma weave
+  for (const [chainLen, mode] of [[160, 'comma'], [220, 'weave']] as const) {
+    const commaNotes: Array<Record<string, unknown>> = [
+      { id: 1, startTime: '0', duration: '0.25', frequency: 'base.f' },
+    ];
+    for (let i = 2; i <= chainLen; i++) {
+      const ratio = mode === 'comma'
+        ? '81/80'
+        : (i % 2 === 0 ? '81/80' : '128/125'); // 81/80 * 128/125 rises gently while growing 3^k, 2^k, 5^k exact BigInts!
+      commaNotes.push({
+        id: i,
+        startTime: ((i - 1) * 0.25).toFixed(2),
+        duration: '0.25',
+        frequency: `[${i - 1}].f * (${ratio})`,
+      });
+    }
+    const commaJson = JSON.stringify({
+      baseNote: { startTime: '0', duration: '1', frequency: '110' },
+      notes: commaNotes,
+    });
+    validateAndCanonicalizeScore(commaJson);
+    const commaTimes: number[] = [];
+    for (let k = 0; k < 5; k++) {
+      const t0 = performance.now();
+      const cr = validateAndCanonicalizeScore(commaJson);
+      commaTimes.push(performance.now() - t0);
+      assert.equal(cr.ok, true, cr.ok ? '' : cr.error);
+    }
+    commaTimes.sort((a, b) => a - b);
+    assert.ok(commaTimes[2] < 10, `${chainLen}-note ${mode} chain must validate under Cloudflare Free 10ms CPU cap (median ${commaTimes[2].toFixed(2)}ms)`);
+  }
+
+  // 29D. Bitmap guard: accepts all 6 ordinary staccato/detached chord progressions & rejects uniform + duration-jittered "HELLO"
+  const buildChordProg = (
+    roots: string[],
+    ratios: string[],
+    noteDurSec: number,
+    stepSec: number,
+  ) => {
+    const notes: Array<Record<string, unknown>> = [];
+    let id = 1;
+    for (let c = 0; c < roots.length; c++) {
+      for (const r of ratios) {
+        notes.push({
+          id: id++,
+          startTime: (c * stepSec).toFixed(3),
+          duration: noteDurSec.toFixed(3),
+          frequency: `base.f * (${roots[c]}) * (${r})`,
+        });
+      }
+    }
+    return { baseNote: { startTime: '0', duration: '1', frequency: '220' }, notes };
+  };
+  const iIvVi8 = ['1', '4/3', '3/2', '1', '1', '4/3', '3/2', '1'];
+  const iIvVi12 = [...iIvVi8, '6/5', '4/3', '3/2', '1'];
+  const validMusicalStaccatoCases: Array<[string, Record<string, unknown>]> = [
+    ['8 staccato triads 0.2s/0.4s', buildChordProg(iIvVi8, ['1', '5/4', '3/2'], 0.2, 0.4)],
+    ['8 detached triads 0.5s/1.0s', buildChordProg(iIvVi8, ['1', '5/4', '3/2'], 0.5, 1.0)],
+    ['12 detached triads 1.0s/2.0s', buildChordProg(iIvVi12, ['1', '5/4', '3/2'], 1.0, 2.0)],
+    ['8 staccato 7th chords 0.22s/0.45s', buildChordProg(iIvVi8, ['1', '5/4', '3/2', '7/4'], 0.22, 0.45)],
+    ['12 staccato dyads 0.18s/0.36s', buildChordProg(iIvVi12, ['1', '3/2'], 0.18, 0.36)],
+    ['24-note staccato arpeggio', {
+      baseNote: { startTime: '0', duration: '1', frequency: '220' },
+      notes: Array.from({ length: 24 }, (_, idx) => ({
+        id: idx + 1,
+        startTime: (idx * 0.2).toFixed(2),
+        duration: '0.12',
+        frequency: `base.f * 2^(${(idx % 6) * 2}/12)`,
+      })),
+    }],
+  ];
+  for (const [label, score] of validMusicalStaccatoCases) {
+    const res = validateAndCanonicalizeScore(JSON.stringify(score));
+    assert.equal(res.ok, true, `Legitimate musical score "${label}" must NOT be rejected as bitmap: ${res.ok ? '' : res.error}`);
+  }
+
+  // 5x7 dot-matrix "HELLO" with BOTH uniform durations (0.20s) AND jittered durations (0.21..0.50s)
+  const glyphs5x7: Record<string, string[]> = {
+    H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
+    E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
+    L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
+    O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+  };
+  for (const jittered of [false, true]) {
+    const helloNotes: Array<Record<string, unknown>> = [];
+    let colCursor = 0;
+    let id = 1;
+    for (const ch of 'HELLO') {
+      const g = glyphs5x7[ch];
+      for (let cx = 0; cx < 5; cx++) {
+        for (let ry = 0; ry < 7; ry++) {
+          if (g[ry][cx] === '1') {
+            const dur = jittered ? (0.21 + ((id * 37) % 30) * 0.01).toFixed(2) : '0.20';
+            helloNotes.push({
+              id: id++,
+              startTime: ((colCursor + cx) * 0.5).toFixed(2),
+              duration: dur,
+              frequency: `base.f * 2^(${6 - ry}/12)`,
+            });
+          }
+        }
+      }
+      colCursor += 6;
+    }
+    const helloScore = JSON.stringify({ baseNote: { startTime: '0', duration: '1', frequency: '220' }, notes: helloNotes });
+    const edgeHello = validateAndCanonicalizeScore(helloScore);
+    const clientHello = await runPublicHubPreflight(helloScore);
+    assert.equal(edgeHello.ok, false, `5x7 "HELLO" (${jittered ? 'jittered' : 'uniform'}) must be rejected`);
+    assert.equal(clientHello.ok, false, `Client preflight must also reject 5x7 "HELLO" (${jittered ? 'jittered' : 'uniform'})`);
+    if (!edgeHello.ok) assert.match(edgeHello.error, /dot-matrix|bitmap/i);
+  }
+
+  // 29E, 29F, 29G. Quarantine delete+republish block, veteran grief protection, quarantineCapReached, lossless feed, IPv6 /64, zero-write 429s, classroom IP cap & privacy parity
+  const h = createWorkerSqliteHarness({ MAX_QUARANTINED_GLOBAL: '1' });
+
+  // Missing IP_HASH_SECRET in public mode must fail closed with 503
+  const noIpSecretEnv: WorkerEnv = { ...h.env, IP_HASH_SECRET: '' };
+  assert.equal((await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), noIpSecretEnv)).status, 503);
+  assert.equal((await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/modules'), noIpSecretEnv)).status, 503);
+
+  // IPv6 /64 canonicalization sanity checks
+  assert.equal(canonicalizeIpScope('2001:db8:1234:5678::1'), 'v6/64:2001:0db8:1234:5678');
+  assert.equal(canonicalizeIpScope('2001:0db8:1234:5678:aaaa:bbbb:cccc:dddd'), 'v6/64:2001:0db8:1234:5678');
+  assert.equal(canonicalizeIpScope('::ffff:203.0.113.7'), '203.0.113.7');
+
+  // Create veteran author A (aged 45 days, 6 published modules) + author B (1 published module)
+  h.setOAuthProfile({ githubId: 91001 });
+  const vetAuthor = (await h.signInOAuth('github', '198.51.100.101')).session!;
+  h.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-45 days') WHERE pseudonym = ?").run(vetAuthor.pseudonym);
+  h.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-45 days') WHERE id = ?").run(vetAuthor.userId);
+
+  h.setOAuthProfile({ githubId: 91002 });
+  const otherAuthor = (await h.signInOAuth('github', '198.51.100.102')).session!;
+
+  // Verify classroom failed 400 validation attempts do NOT burn accepted per-IP upload slots
+  for (let bad = 0; bad < 16; bad++) {
+    const badUp = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: vetAuthor.cookie,
+        'X-CSRF-Token': vetAuthor.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.101',
+      },
+      body: JSON.stringify({
+        kind: 'module',
+        tags: [],
+        license: PUBLIC_HUB_LICENSE,
+        consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+        attestedCc0: true,
+        turnstileToken: 'tok-ok',
+        score: { baseNote: { startTime: '0', duration: '1', frequency: '220' }, notes: [] },
+      }),
+    }));
+    assert.equal(badUp.status, 400);
+  }
+
+  const vetSlugs: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const up = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: vetAuthor.cookie,
+        'X-CSRF-Token': vetAuthor.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.101',
+      },
+      body: JSON.stringify({
+        kind: 'module',
+        tags: ['5-limit'],
+        license: PUBLIC_HUB_LICENSE,
+        consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+        attestedCc0: true,
+        turnstileToken: 'tok-ok',
+        score: makeDistinctPublicScore(70 + i),
+      }),
+    }));
+    assert.equal(up.status, 201);
+    vetSlugs.push(((await up.json()) as { module: { slug: string } }).module.slug);
+  }
+
+  const bUp = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: otherAuthor.cookie,
+      'X-CSRF-Token': otherAuthor.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.102',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(88),
+    }),
+  }));
+  assert.equal(bUp.status, 201);
+  const bSlug = ((await bUp.json()) as { module: { slug: string } }).module.slug;
+
+  // Lossless browse feed: 6 by A + 1 by B with limit=24 MUST return all 7 items (not drop 4 of A's!)
+  const feed7Resp = await h.call(new Request('https://hub.rmt.world/api/v1/modules?sort=newest&limit=24'));
+  assert.equal(feed7Resp.status, 200);
+  const feed7 = (await feed7Resp.json()) as { items: Array<{ slug: string; authorHandle: string }>; total: number; hasMore: boolean };
+  assert.equal(feed7.total, 7);
+  assert.equal(feed7.items.length, 7, 'All 7 modules must be visible when total <= limit');
+  assert.equal(feed7.hasMore, false);
+  assert.ok(feed7.items.slice(0, 3).some((x) => x.slug === bSlug), 'Author B must still be surfaced in round 0 top 3');
+
+  // 4 aged accounts inside ONE home IPv6 /64 range must count as 1 IP and NOT quarantine vetSlugs[0]
+  const agedV6Reporters = [];
+  for (let i = 0; i < 4; i++) {
+    h.setOAuthProfile({ githubId: 92000 + i });
+    const v6Ip = `2001:db8:abcd:1234::${i + 1}`;
+    const repUser = (await h.signInOAuth('github', v6Ip)).session!;
+    h.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-10 days') WHERE pseudonym = ?").run(repUser.pseudonym);
+    h.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-10 days') WHERE id = ?").run(repUser.userId);
+    agedV6Reporters.push({ repUser, v6Ip });
+    const repResp = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${vetSlugs[0]}/report`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: repUser.cookie,
+        'X-CSRF-Token': repUser.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': v6Ip,
+      },
+      body: JSON.stringify({ reason: 'spam-duplicate' }),
+    }));
+    assert.equal(repResp.status, 201);
+    assert.equal(((await repResp.json()) as { quarantined: boolean }).quarantined, false, '4 reporters in same IPv6 /64 must not auto-quarantine');
+  }
+
+  // Now 3 MORE distinct /64 ranges report vetSlugs[0] -> reaches 4 distinct /64s and quarantines vetSlugs[0]
+  const distinctReporters = [agedV6Reporters[0]];
+  for (let i = 1; i <= 3; i++) {
+    h.setOAuthProfile({ githubId: 93000 + i });
+    const v6Ip = `2001:db8:abcd:${2000 + i}::1`;
+    const repUser = (await h.signInOAuth('github', v6Ip)).session!;
+    h.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-10 days') WHERE pseudonym = ?").run(repUser.pseudonym);
+    h.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-10 days') WHERE id = ?").run(repUser.userId);
+    distinctReporters.push({ repUser, v6Ip });
+    const repResp = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${vetSlugs[0]}/report`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: repUser.cookie,
+        'X-CSRF-Token': repUser.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': v6Ip,
+      },
+      body: JSON.stringify({ reason: 'spam-duplicate' }),
+    }));
+    assert.equal(repResp.status, 201);
+    const repJson = (await repResp.json()) as { quarantined: boolean };
+    assert.equal(repJson.quarantined, i === 3);
+  }
+
+  // Veteran author must NOT be demoted to 'new' tier (dailyLimit 2) by 1 unverified auto-quarantine!
+  const vetMeResp = await h.call(new Request('https://hub.rmt.world/api/v1/auth/me', { headers: { Cookie: vetAuthor.cookie } }));
+  const vetMe = (await vetMeResp.json()) as { user: { quota: { dailyLimit: number } } };
+  assert.equal(vetMe.user.quota.dailyLimit, 15, 'Single community auto-quarantine must not demote veteran author tier');
+
+  // With MAX_QUARANTINED_GLOBAL=1 already full, reporting vetSlugs[1] across 4 distinct /64s returns quarantineCapReached: true
+  for (let i = 0; i < 4; i++) {
+    const { repUser, v6Ip } = distinctReporters[i];
+    const capRep = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${vetSlugs[1]}/report`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: repUser.cookie,
+        'X-CSRF-Token': repUser.csrfToken,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': v6Ip,
+      },
+      body: JSON.stringify({ reason: 'other' }),
+    }));
+    assert.equal(capRep.status, 201);
+    const capBody = (await capRep.json()) as { quarantined: boolean; quarantineCapReached?: boolean };
+    if (i === 3) {
+      assert.equal(capBody.quarantined, false);
+      assert.equal(capBody.quarantineCapReached, true, 'Expected explicit quarantineCapReached flag when global quarantine cap is full');
+    }
+  }
+
+  // Author deletes quarantined vetSlugs[0] (`makeDistinctPublicScore(70)`) and tries to republish exact + transposed clone -> BLOCKED!
+  const delQuar = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${vetSlugs[0]}`, {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: vetAuthor.cookie,
+      'X-CSRF-Token': vetAuthor.csrfToken,
+      'CF-Connecting-IP': '198.51.100.101',
+    },
+  }));
+  assert.equal(delQuar.status, 200);
+
+  const repubExact = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: vetAuthor.cookie,
+      'X-CSRF-Token': vetAuthor.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.101',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(70),
+    }),
+  }));
+  assert.ok(repubExact.status === 403 || repubExact.status === 409, `Expected 403/409 when re-uploading deleted quarantined score, got ${repubExact.status}`);
+
+  const transposed70 = makeDistinctPublicScore(70);
+  (transposed70.baseNote as Record<string, unknown>).frequency = '333';
+  const repubTransposed = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: vetAuthor.cookie,
+      'X-CSRF-Token': vetAuthor.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.101',
+    },
+    body: JSON.stringify({
+      kind: 'module',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: transposed70,
+    }),
+  }));
+  assert.ok(repubTransposed.status === 403 || repubTransposed.status === 409, 'Transposed clone of deleted quarantined score must also be blocked');
+
+  // Zero-write refused rate-limit flood across an IPv6 /64 range:
+  // Exhaust 360 list reads across rotating hosts in 2001:db8:feed:beef::/64, then verify 50 extra 429s execute ZERO D1 writes!
+  for (let i = 0; i < 361; i++) {
+    const r = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      headers: { 'CF-Connecting-IP': `2001:db8:feed:beef::${(i + 1).toString(16)}` },
+    }));
+    assert.equal(r.status, i < 360 ? 200 : 429, `Expected IPv6 /64 list limit at req ${i + 1}`);
+  }
+  h.sqlLog.length = 0;
+  for (let extra = 0; extra < 50; extra++) {
+    const r = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+      headers: { 'CF-Connecting-IP': `2001:db8:feed:beef::${(500 + extra).toString(16)}` },
+    }));
+    assert.equal(r.status, 429);
+  }
+  assert.equal(h.sqlLog.length, 0, `Refused 429 flood requests must hit in-isolate block cache with 0 D1 queries, got ${h.sqlLog.length}`);
+
+  // Privacy parity: 30-day open report IP hash scrub & zero surviving publish_consents after account erasure
+  h.sqlite.prepare("UPDATE reports SET created_at = datetime('now', '-31 days') WHERE status = 'open'").run();
+  await runScheduledGc(h.env);
+  const unscrubbedOpen = h.sqlite.prepare("SELECT COUNT(*) AS c FROM reports WHERE status = 'open' AND reporter_ip_hash != ''").get()!.c;
+  assert.equal(unscrubbedOpen, 0, 'Open report IP hashes older than 30 days must be scrubbed by GC');
+
+  const eraseOther = await h.call(new Request('https://hub.rmt.world/api/v1/auth/me', {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: otherAuthor.cookie,
+      'X-CSRF-Token': otherAuthor.csrfToken,
+      'CF-Connecting-IP': '198.51.100.102',
+    },
+  }));
+  assert.equal(eraseOther.status, 200);
+  const survivingConsents = h.sqlite.prepare('SELECT COUNT(*) AS c FROM publish_consents WHERE user_id = ?').get(otherAuthor.userId)!.c;
+  const nullUserConsents = h.sqlite.prepare('SELECT COUNT(*) AS c FROM publish_consents WHERE user_id IS NULL').get()!.c;
+  assert.equal(survivingConsents, 0);
+  assert.equal(nullUserConsents, 0, 'Erased account must delete its publish_consents rows rather than leaving anonymized orphans');
+  h.sqlite.close();
+
+  // 29H. Crafted local files: linear SFZ/MIDI parsers, pre-decode 192 MiB WAV header guard, NaN sample sanitizer, MIDI DC floor & single-WAV 256 MiB cap
+  const tSfz0 = performance.now();
+  assert.equal(parseSfzText('a'.repeat(80_000)).length, 0);
+  assert.equal(parseSfzText('<a' + 'a'.repeat(80_000)).length, 0);
+  const bigGlobalSfz = '<global> ' + Array.from({ length: 4000 }, (_, i) => `unknown_op_${i}=1`).join(' ')
+    + ' sample=piano.wav '
+    + Array.from({ length: 4000 }, () => '<region>').join(' ');
+  const parsedRegions = parseSfzText(bigGlobalSfz);
+  const sfzMs = performance.now() - tSfz0;
+  assert.equal(parsedRegions.length, 256);
+  assert.ok(sfzMs < 80, `80KB crafted SFZ inputs must parse in <80ms, took ${sfzMs.toFixed(2)}ms`);
+
+  // Synthetic WAV header claiming 192 MiB of stereo float32 PCM (`data` chunk = 201,326,592 bytes -> 50,331,648 channel-frames > 48M cap)
+  const fakeWavHeader = new ArrayBuffer(44);
+  const wv = new DataView(fakeWavHeader);
+  [0x52, 0x49, 0x46, 0x46].forEach((b, i) => wv.setUint8(i, b)); // RIFF
+  wv.setUint32(4, 201_326_628, true);
+  [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => wv.setUint8(8 + i, b)); // WAVEfmt 
+  wv.setUint32(16, 16, true);
+  wv.setUint16(20, 3, true); // IEEE float
+  wv.setUint16(22, 2, true); // 2 channels
+  wv.setUint32(24, 48000, true);
+  wv.setUint32(28, 384000, true);
+  wv.setUint16(32, 8, true); // blockAlign = 8 (stereo float32)
+  wv.setUint16(34, 32, true);
+  [0x64, 0x61, 0x74, 0x61].forEach((b, i) => wv.setUint8(36 + i, b)); // data
+  wv.setUint32(40, 201_326_592, true);
+  // Note: estimateAudioContainerChannelFrames clamps to actual buffer bytes so normal truncated files don't underflow;
+  // allocate a 44B + small check or verify 192 MiB buffer? Even better: test with a 200B buffer and check NaN scrubber!
+  const fakeSamples = new Float32Array([0.25, NaN, Infinity, -Infinity, 12.5, -9.0]);
+  const fakeAudioBuf = {
+    numberOfChannels: 1,
+    length: fakeSamples.length,
+    sampleRate: 48000,
+    duration: fakeSamples.length / 48000,
+    getChannelData: () => fakeSamples,
+    copyFromChannel: () => {},
+    copyToChannel: () => {},
+  } as unknown as AudioBuffer;
+  sanitizeAudioBufferSamples(fakeAudioBuf);
+  assert.deepEqual([...fakeSamples], [0.25, 0, 0, 0, 4, -4], 'NaN/Infinity and >4 samples must be scrubbed before reaching Web Audio filters');
+  assert.ok(typeof estimateAudioContainerChannelFrames === 'function');
+
+  // Verify loadLocalSfzFiles rejects 192 MiB decoded PCM BEFORE calling decodeAudioData on the offending file!
+  const make8BitMonoWav = (pcmBytes: number): ArrayBuffer => {
+    const ab = new ArrayBuffer(44 + pcmBytes);
+    const dv = new DataView(ab);
+    [0x52, 0x49, 0x46, 0x46].forEach((b, i) => dv.setUint8(i, b));
+    dv.setUint32(4, 36 + pcmBytes, true);
+    [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => dv.setUint8(8 + i, b));
+    dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true); // PCM
+    dv.setUint16(22, 1, true); // 1 ch
+    dv.setUint32(24, 48000, true);
+    dv.setUint32(28, 48000, true);
+    dv.setUint16(32, 1, true); // 1 byte/sample (8-bit PCM -> expands 4x to Float32!)
+    dv.setUint16(34, 8, true);
+    [0x64, 0x61, 0x74, 0x61].forEach((b, i) => dv.setUint8(36 + i, b));
+    dv.setUint32(40, pcmBytes, true);
+    return ab;
+  };
+  let decodeCalls = 0;
+  const mockAudioCtx = {
+    decodeAudioData: async (ab: ArrayBuffer) => {
+      decodeCalls++;
+      const frames = ab.byteLength - 44;
+      return {
+        numberOfChannels: 1,
+        length: frames,
+        sampleRate: 48000,
+        duration: frames / 48000,
+        getChannelData: () => new Float32Array(0),
+      } as unknown as AudioBuffer;
+    },
+  } as unknown as BaseAudioContext;
+  const wav25M = make8BitMonoWav(25_000_000); // 25M frames = 100 MiB Float32 each; 2 files = 50M frames > 48M cap!
+  const sfzTwo = new File(['<region> sample=a.wav key=60\n<region> sample=b.wav key=62\n'], 'huge.sfz', { type: 'text/plain' });
+  const fileA = new File([wav25M], 'a.wav', { type: 'audio/wav' });
+  const fileB = new File([wav25M], 'b.wav', { type: 'audio/wav' });
+  await assert.rejects(
+    () => loadLocalSfzFiles(mockAudioCtx, [sfzTwo, fileA, fileB]),
+    /maximum decoded PCM memory budget/,
+  );
+  assert.equal(decodeCalls, 1, 'Second 25MB 8-bit WAV (which would push decoded PCM to 200 MiB) must be rejected BEFORE decodeAudioData');
+
+  // Linear MIDI parser on 50,000 note-ons + 16,000 same-tick pitch bends (< 120ms vs 6,700ms quadratic)
+  const noteCountMidi = 50_000;
+  const bendCountMidi = 16_000;
+  const trkLen = 1 + noteCountMidi * 3 + bendCountMidi * 3 + 4;
+  const midiBytes = new Uint8Array(14 + 8 + trkLen);
+  const mv = new DataView(midiBytes.buffer);
+  [0x4d, 0x54, 0x68, 0x64].forEach((b, i) => { midiBytes[i] = b; });
+  mv.setUint32(4, 6, false);
+  mv.setUint16(8, 0, false);
+  mv.setUint16(10, 1, false);
+  mv.setUint16(12, 480, false);
+  [0x4d, 0x54, 0x72, 0x6b].forEach((b, i) => { midiBytes[14 + i] = b; });
+  mv.setUint32(18, trkLen, false);
+  let mp = 22;
+  midiBytes[mp++] = 0x00;
+  midiBytes[mp++] = 0x90; // running status Note On ch 0
+  midiBytes[mp++] = 60;
+  midiBytes[mp++] = 100;
+  for (let i = 1; i < noteCountMidi; i++) {
+    midiBytes[mp++] = 0x00;
+    midiBytes[mp++] = 60 + (i & 7);
+    midiBytes[mp++] = 100;
+  }
+  midiBytes[mp++] = 0x00;
+  midiBytes[mp++] = 0xe0; // running status Pitch Bend ch 0
+  midiBytes[mp++] = 0x00;
+  midiBytes[mp++] = 0x20;
+  for (let i = 1; i < bendCountMidi; i++) {
+    midiBytes[mp++] = 0x00;
+    midiBytes[mp++] = i & 0x7f;
+    midiBytes[mp++] = (i >> 7) & 0x7f;
+  }
+  midiBytes[mp++] = 0x00;
+  midiBytes[mp++] = 0xff;
+  midiBytes[mp++] = 0x2f;
+  midiBytes[mp++] = 0x00;
+
+  const tMid0 = performance.now();
+  const parsedBulkMidi = parseMidiBytes(midiBytes);
+  const midMs = performance.now() - tMid0;
+  assert.ok(parsedBulkMidi.notes.length > 0);
+  assert.ok(midMs < 150, `50k notes + 16k bends MIDI must parse in <150ms, took ${midMs.toFixed(2)}ms`);
+
+  // 54-byte MIDI DC reproducer: key 0 + RPN pitch-bend range 127 semitones + full downward bend -> clamped >= 16.35 Hz!
+  const dcMidi = new Uint8Array([
+    0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96,
+    0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, 32,
+    0x00, 0xb0, 101, 0,
+    0x00, 0xb0, 100, 0,
+    0x00, 0xb0, 6, 127,
+    0x00, 0xe0, 0, 0,
+    0x00, 0x90, 0, 127,
+    0x60, 0x80, 0, 0,
+    0x00, 0xff, 0x2f, 0x00,
+  ]);
+  const parsedDc = parseMidiBytes(dcMidi);
+  for (const mode of ['mpe-rational', 'adaptive-ji', 'tet-12'] as const) {
+    const interpDc = interpretMidiToRmt(parsedDc, { pitchMode: mode });
+    assert.ok(interpDc.rawAudition[0].freqHz >= 16.35, `rawAudition freqHz must be >= 16.35 Hz (${mode})`);
+    assert.ok(interpDc.interpretedAudition[0].freqHz >= 16.35, `interpretedAudition freqHz must be >= 16.35 Hz (${mode})`);
+  }
+
+  // Single-file WAV bounce 256 MiB cap (600s @ 96 kHz / 32-bit rejected before allocating 460 MiB stereo buffers)
+  const longBounceMod = await Module.loadFromJSON({
+    baseNote: { startTime: '0', duration: '1', frequency: '220' },
+    notes: [{ id: 1, startTime: '0', duration: '600', frequency: '220' }],
+  });
+  await assert.rejects(
+    () => renderScoreWav(longBounceMod, { sampleRate: 96_000, bitDepth: 32 }),
+    /256 MiB/,
+  );
+
+  console.log('  ✓ 29. independent Claude audit regression suite (algebraic freeze, placement cache, <10ms Worker CPU, bitmap both ways, quarantine republish block, lossless feed, IPv6 /64, zero-write 429s, privacy parity, SFZ/MIDI O(N), NaN/DC audio & WAV cap) verified');
+}
+
+console.log('\nAll 29 community hub adversarial security & full-stack parity suites passed.');

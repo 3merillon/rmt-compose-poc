@@ -41,6 +41,8 @@ interface Term {
 
 export const MAX_TERMS = 64;
 export const MAX_INT_POW = 8;
+const MAX_MUL_CROSS_TERMS = 256;
+const MAX_MULTITERM_COEFF_BITS = 1024;
 const FACTOR_LIMIT = 65536n;
 const MAX_POW_EXPONENT = 65536n;
 const MAX_POW_RESULT_BITS = 16384n;
@@ -119,7 +121,10 @@ export function kindOf(v: MaybeValue) {
 
 function bigBitLen(n: bigint): number {
   const a = n < 0n ? -n : n;
-  return a === 0n ? 0 : a.toString(2).length;
+  if (a === 0n) return 0;
+  if (a <= 0xffffffffn) return 32 - Math.clz32(Number(a));
+  if (a <= 0xffffffffffffffffn) return 64 - Math.clz32(Number(a >> 32n));
+  return a.toString(2).length;
 }
 
 function exceedsRatBits(f: Fraction): boolean {
@@ -260,9 +265,20 @@ const termsOf = (v: Algebraic): Term[] => (isIrrational(v) ? v.terms : (v.n === 
 
 // Factor a rational scale out of a sum. This makes an anchored period (e.g.
 // 440 + 440√2) match the same period written as a ratio (1 + √2).
-function splitSum(v: Irrational): [Fraction, Irrational] {
+function splitSum(v: Irrational): [Fraction, Irrational] | null {
   const c = v.terms[0].c.abs();
-  return [c, c.equals(1) ? v : new Irrational(v.terms.map(t => makeTermKeyed(t.c.div(c), t.rad, t.key)))];
+  if (exceedsRatBits(c)) return null;
+  if (c.equals(1)) return [c, v];
+  const bitCap = v.terms.length > 4 ? MAX_MULTITERM_COEFF_BITS : MAX_MUL_INPUT_BITS;
+  const cBits = bigBitLen(c.n) + bigBitLen(c.d);
+  const scaledTerms: Term[] = [];
+  for (const t of v.terms) {
+    if (bigBitLen(t.c.n) + bigBitLen(t.c.d) + cBits > bitCap) return null;
+    const nextC = t.c.div(c);
+    if (exceedsRatBits(nextC)) return null;
+    scaledTerms.push(makeTermKeyed(nextC, t.rad, t.key));
+  }
+  return [c, new Irrational(scaledTerms)];
 }
 
 function multiplicands(v: Algebraic, other: Algebraic): Term[] {
@@ -270,12 +286,15 @@ function multiplicands(v: Algebraic, other: Algebraic): Term[] {
   if (isIrrational(v) && v.terms.length > 1 && isIrrational(other)) {
     const factors = (other.product ? [other.product] : other.terms).flatMap(t => t.rad).filter(([b]) => typeof b !== 'bigint');
     if (factors.length) {
-      const [c, period] = splitSum(v);
-      for (const [b] of factors) {
-        if (typeof b === 'bigint') continue;
-        if (equals(b, period)) return [makeTerm(c, [[b, ONE]])];
-        if (b.terms[0].c.s !== period.terms[0].c.s && equals(b, neg(period)))
-          return [makeTerm(c.neg(), [[b, ONE]])];
+      const split = splitSum(v);
+      if (split) {
+        const [c, period] = split;
+        for (const [b] of factors) {
+          if (typeof b === 'bigint') continue;
+          if (equals(b, period)) return [makeTerm(c, [[b, ONE]])];
+          if (b.terms[0].c.s !== period.terms[0].c.s && equals(b, neg(period)))
+            return [makeTerm(c.neg(), [[b, ONE]])];
+        }
       }
     }
   }
@@ -546,10 +565,15 @@ function multiply(a: ExactValue, b: ExactValue, collectPeriods: boolean): ExactV
   if (a.kind === 'approx' || b.kind === 'approx') return safeApproxMul(a, b);
   const ta = collectPeriods ? multiplicands(a, b) : termsOf(a);
   const tb = collectPeriods ? multiplicands(b, a) : termsOf(b);
-  if (ta.length * tb.length > MAX_TERMS * MAX_TERMS) return safeApproxMul(a, b);
-  const out = [];
+  const crossCount = ta.length * tb.length;
+  if (crossCount > MAX_MUL_CROSS_TERMS) return safeApproxMul(a, b);
+  const coeffBitCap = crossCount > 4 ? MAX_MULTITERM_COEFF_BITS : MAX_MUL_INPUT_BITS;
+  const out: Term[] = [];
+  const seenKeys = crossCount > MAX_TERMS ? new Set<string>() : null;
+  let remaining = crossCount;
   for (const x of ta) for (const y of tb) {
-    if (bigBitLen(x.c.n) + bigBitLen(y.c.n) + bigBitLen(x.c.d) + bigBitLen(y.c.d) > MAX_MUL_INPUT_BITS) {
+    remaining--;
+    if (bigBitLen(x.c.n) + bigBitLen(y.c.n) + bigBitLen(x.c.d) + bigBitLen(y.c.d) > coeffBitCap) {
       return safeApproxMul(a, b);
     }
     const t = normalizeTerm(x.c.mul(y.c), [...x.rad, ...y.rad]);
@@ -558,8 +582,19 @@ function multiply(a: ExactValue, b: ExactValue, collectPeriods: boolean): ExactV
       const expanded = expandPeriods(t);
       if (ta.length === 1 && tb.length === 1) return expanded;
       if (isApprox(expanded)) return safeApproxMul(a, b);
-      out.push(...termsOf(expanded));
-    } else out.push(t);
+      const expTerms = termsOf(expanded);
+      if (out.length + expTerms.length > MAX_MUL_CROSS_TERMS) return safeApproxMul(a, b);
+      for (const et of expTerms) {
+        out.push(et);
+        seenKeys?.add(et.key);
+      }
+    } else {
+      out.push(t);
+      seenKeys?.add(t.key);
+    }
+    if (seenKeys && seenKeys.size - remaining > MAX_TERMS) {
+      return safeApproxMul(a, b);
+    }
   }
   return fromTerms(out) ?? safeApproxMul(a, b);
 }
@@ -682,7 +717,9 @@ export function pow(a: ExactValue, e: ExactValue): ExactValue {
   if (sign === 0 || (sign < 0 && e.d % 2n === 0n))
     return approxFromNumber(Math.pow(toNumber(a, NaN), toNumber(e, NaN)));
   const positive = sign > 0 ? a : new Irrational(a.terms.map(t => makeTermKeyed(t.c.neg(), t.rad, t.key)));
-  const [scale, period] = splitSum(positive);
+  const split = splitSum(positive);
+  if (!split) return approxFromNumber(Math.pow(toNumber(a, NaN), toNumber(e, NaN)));
+  const [scale, period] = split;
   let depth = 1;
   for (const t of period.terms) for (const [b] of t.rad) {
     if (typeof b !== 'bigint') depth = Math.max(depth, 1 + (periodDepths.get(b) ?? 0));

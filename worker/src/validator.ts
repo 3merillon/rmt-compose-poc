@@ -24,6 +24,9 @@
 import {
   PUBLIC_MAX_SCORE_BYTES,
   PUBLIC_MAX_NOTES,
+  PUBLIC_MAX_EXPR_LEN,
+  PUBLIC_MAX_EXPR_FUEL,
+  PUBLIC_MAX_TOTAL_FUEL,
   PUBLIC_MAX_START_SEC,
   PUBLIC_MAX_DURATION_SEC,
   PUBLIC_MIN_NOTE_DUR_SEC,
@@ -248,20 +251,37 @@ function bigAbs(n: bigint): bigint {
   return n < 0n ? -n : n;
 }
 
-function bigGcd(a: bigint, b: bigint): bigint {
-  let x = bigAbs(a);
-  let y = bigAbs(b);
-  while (y !== 0n) {
+function smallGcd(a: number, b: number): number {
+  let x = a;
+  let y = b;
+  while (y !== 0) {
     const t = x % y;
     x = y;
     y = t;
   }
-  return x === 0n ? 1n : x;
+  return x || 1;
+}
+
+function bigGcd(a: bigint, b: bigint): bigint {
+  let x = bigAbs(a);
+  let y = bigAbs(b);
+  if (x < y) { const tmp = x; x = y; y = tmp; }
+  while (y > 0x1fffffffffffffn) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  if (y === 0n) return x === 0n ? 1n : x;
+  const rem = Number(x % y);
+  return BigInt(smallGcd(Number(y), rem));
 }
 
 function bitLen(n: bigint): number {
   const a = bigAbs(n);
-  return a === 0n ? 0 : a.toString(2).length;
+  if (a === 0n) return 0;
+  if (a <= 0xffffffffn) return 32 - Math.clz32(Number(a));
+  if (a <= 0xffffffffffffffffn) return 64 - Math.clz32(Number(a >> 32n));
+  return a.toString(2).length;
 }
 
 function normalizeNumRaw(raw: string): string {
@@ -357,9 +377,13 @@ function foldCanonicalAst(node: AstNode, inApprox = false, wrapFrac = false): As
   return { t: 'bin', op: node.op, l, r };
 }
 
-export function canonicalizeExpressionFuelCapped(src: string, budget: Budget): { canonical: string; refs: number[]; ast: AstNode } {
+export function canonicalizeExpressionFuelCapped(
+  src: string,
+  budget: Budget,
+  maxExprLen = MAX_EXPR_LEN,
+): { canonical: string; refs: number[]; ast: AstNode } {
   if (src.length === 0) throw new Error('Empty expression.');
-  if (src.length > MAX_EXPR_LEN) throw new Error(`Expression exceeds ${MAX_EXPR_LEN} chars.`);
+  if (src.length > maxExprLen) throw new Error(`Expression exceeds ${maxExprLen} chars.`);
   const toks: Tok[] = [];
   const refs: number[] = [];
   let i = 0;
@@ -580,13 +604,14 @@ export function normalizeColor(raw: unknown): string | undefined {
   return undefined;
 }
 
+const POW3_20 = 3_486_784_401n;
 interface Rat { n: bigint; d: bigint }
 interface SmoothInfo { cBits: number; p2: number; p3: number; expDen: bigint }
 interface CheckedVal {
   val: number;
   costBits: number;
   rat: Rat | null;
-  smooth: SmoothInfo | null;
+  smooth: SmoothInfo | null | undefined;
   terms: number;
   radDepth: number;
   approx: boolean;
@@ -605,15 +630,25 @@ function ratToSmooth(rat: Rat): SmoothInfo | null {
   let ad = rat.d;
   let p2 = 0;
   let p3 = 0;
-  while ((an & 1n) === 0n) { an >>= 1n; p2++; }
-  while ((ad & 1n) === 0n) { ad >>= 1n; p2--; }
-  while (an % 3n === 0n) { an /= 3n; p3++; }
-  while (ad % 3n === 0n) { ad /= 3n; p3--; }
+  while ((an & 0xffffffffn) === 0n) { an >>= 32n; p2 += 32; if (p2 > MAX_SMOOTH_EXP) return null; }
+  while ((an & 1n) === 0n) { an >>= 1n; p2++; if (p2 > MAX_SMOOTH_EXP) return null; }
+  while ((ad & 0xffffffffn) === 0n) { ad >>= 32n; p2 -= 32; if (p2 < -MAX_SMOOTH_EXP) return null; }
+  while ((ad & 1n) === 0n) { ad >>= 1n; p2--; if (p2 < -MAX_SMOOTH_EXP) return null; }
+  while (an % POW3_20 === 0n) { an /= POW3_20; p3 += 20; if (p3 > MAX_SMOOTH_EXP) return null; }
+  while (an % 3n === 0n) { an /= 3n; p3++; if (p3 > MAX_SMOOTH_EXP) return null; }
+  while (ad % POW3_20 === 0n) { ad /= POW3_20; p3 -= 20; if (p3 < -MAX_SMOOTH_EXP) return null; }
+  while (ad % 3n === 0n) { ad /= 3n; p3--; if (p3 < -MAX_SMOOTH_EXP) return null; }
   const cBits = (an > 1n ? bitLen(an) : 0) + (ad > 1n ? bitLen(ad) : 0);
   if (cBits <= MAX_SMOOTH_EXP && Math.abs(p2) <= MAX_SMOOTH_EXP && Math.abs(p3) <= MAX_SMOOTH_EXP) {
     return { cBits, p2, p3, expDen: 1n };
   }
   return null;
+}
+
+function getSmooth(v: CheckedVal): SmoothInfo | null {
+  if (v.smooth !== undefined) return v.smooth;
+  v.smooth = v.rat ? ratToSmooth(v.rat) : null;
+  return v.smooth;
 }
 
 function ratToDouble(rat: Rat, fallback: number): number {
@@ -635,7 +670,7 @@ function ratToDouble(rat: Rat, fallback: number): number {
 function valFromRat(val: number, rat: Rat): CheckedVal {
   const costBits = Math.max(1, bitLen(rat.n) + bitLen(rat.d));
   checkCostBits(costBits);
-  return { val: ratToDouble(rat, val), costBits, rat, smooth: ratToSmooth(rat), terms: 1, radDepth: 0, approx: false };
+  return { val: ratToDouble(rat, val), costBits, rat, smooth: undefined, terms: 1, radDepth: 0, approx: false };
 }
 
 function combineExpDen(a: bigint, b: bigint): bigint | null {
@@ -648,18 +683,38 @@ function makeApproxVal(val: number): CheckedVal {
   return { val, costBits: 1, rat: null, smooth: null, terms: 1, radDepth: 0, approx: true };
 }
 
+function makeRatCheckedNoGcd(rn: bigint, rd: bigint): Rat {
+  if (bitLen(rn) + bitLen(rd) > MAX_EXACT_BITS) {
+    throw new Error(`Expression exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
+  }
+  return { n: rn, d: rd };
+}
+
+function mulReducedRats(a: Rat, b: Rat): Rat {
+  if (a.n === 0n || b.n === 0n) return { n: 0n, d: 1n };
+  const g1 = bigGcd(a.n, b.d);
+  const g2 = bigGcd(b.n, a.d);
+  return makeRatCheckedNoGcd((a.n / g1) * (b.n / g2), (a.d / g2) * (b.d / g1));
+}
+
+function divReducedRats(a: Rat, b: Rat): Rat {
+  if (b.n === 0n) throw new Error('Division by zero in expression.');
+  if (a.n === 0n) return { n: 0n, d: 1n };
+  const sign = b.n < 0n ? -1n : 1n;
+  const bn = b.n * sign;
+  const bd = b.d * sign;
+  const g1 = bigGcd(a.n, bn);
+  const g2 = bigGcd(bd, a.d);
+  return makeRatCheckedNoGcd((a.n / g1) * (bd / g2), (a.d / g2) * (bn / g1));
+}
+
 function makeRat(n: bigint, d: bigint): Rat {
   if (d === 0n) throw new Error('Division by zero in expression.');
   const sign = d < 0n ? -1n : 1n;
   const sn = n * sign;
   const sd = d * sign;
   const g = bigGcd(sn, sd);
-  const rn = sn / g;
-  const rd = sd / g;
-  if (bitLen(rn) + bitLen(rd) > MAX_EXACT_BITS) {
-    throw new Error(`Expression exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
-  }
-  return { n: rn, d: rd };
+  return makeRatCheckedNoGcd(sn / g, sd / g);
 }
 
 function decimalToRat(raw: string): Rat {
@@ -718,16 +773,18 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
         if (approx) return makeApproxVal(outVal);
         if (l.rat && r.rat) {
           const rat = node.op === '*'
-            ? makeRat(l.rat.n * r.rat.n, l.rat.d * r.rat.d)
-            : makeRat(l.rat.n * r.rat.d, l.rat.d * r.rat.n);
+            ? mulReducedRats(l.rat, r.rat)
+            : divReducedRats(l.rat, r.rat);
           return valFromRat(outVal, rat);
         }
-        if (l.smooth && r.smooth) {
-          const expDen = combineExpDen(l.smooth.expDen, r.smooth.expDen);
+        const lSmooth = getSmooth(l);
+        const rSmooth = getSmooth(r);
+        if (lSmooth && rSmooth) {
+          const expDen = combineExpDen(lSmooth.expDen, rSmooth.expDen);
           if (expDen === null) throw new Error('Mixed fractional exponent denominators exceed precision budget.');
-          const cBits = l.smooth.cBits + r.smooth.cBits;
-          const p2 = node.op === '*' ? l.smooth.p2 + r.smooth.p2 : l.smooth.p2 - r.smooth.p2;
-          const p3 = node.op === '*' ? l.smooth.p3 + r.smooth.p3 : l.smooth.p3 - r.smooth.p3;
+          const cBits = lSmooth.cBits + rSmooth.cBits;
+          const p2 = node.op === '*' ? lSmooth.p2 + rSmooth.p2 : lSmooth.p2 - rSmooth.p2;
+          const p3 = node.op === '*' ? lSmooth.p3 + rSmooth.p3 : lSmooth.p3 - rSmooth.p3;
           if (cBits <= MAX_SMOOTH_EXP && Math.abs(p2) <= MAX_SMOOTH_EXP && Math.abs(p3) <= MAX_SMOOTH_EXP) {
             const costBits = Math.max(1, cBits + Math.ceil(Math.abs(p2)) + Math.ceil(Math.abs(p3) * 1.6));
             return { val: outVal, costBits, rat: null, smooth: { cBits, p2, p3, expDen }, terms: 1, radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
@@ -786,7 +843,8 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
       }
       const ceilExpBig = (absN + den - 1n) / den; // exact BigInt ceil(|n|/d), guaranteed in [1, MAX_EXACT_POW_ABS]
       const ceilExp = Number(ceilExpBig);
-      const isUnitSmooth = l.smooth !== null && l.smooth.cBits === 0;
+      const lSmooth = getSmooth(l);
+      const isUnitSmooth = lSmooth !== null && lSmooth.cBits === 0;
       if (den > 1n) {
         if (!isUnitSmooth || den > 1200n || absN > 1_200n) {
           if (++state.radOps > MAX_RAD_OPS) {
@@ -801,19 +859,19 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
           throw new Error('Fractional power numerator exceeds exact precision budget.');
         }
       }
-      if (l.smooth) {
-        const g = bigGcd(absN, l.smooth.expDen);
-        const expDen = (l.smooth.expDen / g) * den;
+      if (lSmooth) {
+        const g = bigGcd(absN, lSmooth.expDen);
+        const expDen = (lSmooth.expDen / g) * den;
         if (bitLen(expDen) > MAX_SMOOTH_EXP_DEN_BITS) {
           throw new Error('Fractional exponent denominator exceeds precision budget.');
         }
-        const nextCBitsBig = BigInt(l.smooth.cBits) * (den > 1n ? absN : ceilExpBig);
+        const nextCBitsBig = BigInt(lSmooth.cBits) * (den > 1n ? absN : ceilExpBig);
         if (nextCBitsBig > BigInt(MAX_EXACT_BITS)) {
           throw new Error(`Exponentiation exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
         }
         const nextCBits = Number(nextCBitsBig);
-        const nextP2 = l.smooth.p2 * expNum;
-        const nextP3 = l.smooth.p3 * expNum;
+        const nextP2 = lSmooth.p2 * expNum;
+        const nextP3 = lSmooth.p3 * expNum;
         const nextCost = Math.max(1, nextCBits + Math.ceil(Math.abs(nextP2)) + Math.ceil(Math.abs(nextP3) * 1.6));
         checkCostBits(nextCost);
         const nextSmooth = (nextCBits <= MAX_SMOOTH_EXP && Math.abs(nextP2) <= MAX_SMOOTH_EXP && Math.abs(nextP3) <= MAX_SMOOTH_EXP)
@@ -937,14 +995,16 @@ export function validateAndCanonicalizeScore(
     return { ok: false, error: `Score exceeds maximum note count (${maxNotes}).` };
   }
 
-  let totalFuel = MAX_TOTAL_FUEL;
+  const maxExprLen = isPublic ? PUBLIC_MAX_EXPR_LEN : MAX_EXPR_LEN;
+  const maxExprFuel = isPublic ? PUBLIC_MAX_EXPR_FUEL : MAX_EXPR_FUEL;
+  let totalFuel = isPublic ? PUBLIC_MAX_TOTAL_FUEL : MAX_TOTAL_FUEL;
   const nodes = new Map<number, { refs: number[]; ast: AstNode }>();
   let repeatAst: AstNode | null = null;
   const compileField = (noteId: number, vIdx: number, raw: unknown, label: string): string | undefined => {
     if (raw === undefined || raw === null || raw === '') return undefined;
     if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error(`${label} must be a string.`);
-    const budget: Budget = { expr: MAX_EXPR_FUEL, total: totalFuel };
-    const res = canonicalizeExpressionFuelCapped(String(raw).trim(), budget);
+    const budget: Budget = { expr: maxExprFuel, total: totalFuel };
+    const res = canonicalizeExpressionFuelCapped(String(raw).trim(), budget, maxExprLen);
     totalFuel = budget.total;
     nodes.set(noteId * 8 + vIdx, { refs: res.refs, ast: res.ast });
     return res.canonical;
@@ -985,8 +1045,8 @@ export function validateAndCanonicalizeScore(
       }
     }
     if (typeof baseIn.repeat === 'string' && baseIn.repeat.trim()) {
-      const b: Budget = { expr: MAX_EXPR_FUEL, total: totalFuel };
-      const rep = canonicalizeExpressionFuelCapped(baseIn.repeat.trim(), b);
+      const b: Budget = { expr: maxExprFuel, total: totalFuel };
+      const rep = canonicalizeExpressionFuelCapped(baseIn.repeat.trim(), b, maxExprLen);
       totalFuel = b.total;
       repeatAst = rep.ast;
       cleanBase.repeat = rep.canonical;

@@ -21,6 +21,8 @@ const AUDITION_MIN_HZ = PUBLIC_MIN_FREQ_HZ; // 27.5 Hz
 const AUDITION_MAX_HZ = PUBLIC_MAX_FREQ_HZ; // 8000 Hz
 const AUDITION_MIN_DUR_SEC = PUBLIC_MIN_NOTE_DUR_SEC; // 0.02 s
 const AUDITION_MAX_PREVIEW_SEC = 12;
+const AUDITION_MAX_NOTES = 96;
+const AUDITION_MAX_CONCURRENT_VOICES = 20;
 const AUDITION_PEAK_CAP = 0.22;
 const AUDITION_MASTER_GAIN = 0.65;
 const AUDITION_FADE_IN_SEC = 0.015;
@@ -169,12 +171,25 @@ async function startAuditionNotes(
   const nonNeg = finiteNotes.filter((n) => n.startSec >= 0);
   const baseList = nonNeg.length > 0 ? nonNeg : finiteNotes;
   const minStart = baseList[0].startSec;
-  const sorted = baseList
-    .filter((n) => {
-      const rel = n.startSec - minStart;
-      return Number.isFinite(rel) && rel >= 0 && rel < safeMaxPreview;
-    })
-    .slice(0, 160);
+  const candidates = baseList.filter((n) => {
+    const rel = n.startSec - minStart;
+    return Number.isFinite(rel) && rel >= 0 && rel < safeMaxPreview;
+  });
+  // Enforce a sliding active-polyphony cap across audition time so replaying a module
+  // at the audition `base.d = 0.45s` rate can never pile up >20 simultaneous voices.
+  const sorted: AuditionNote[] = [];
+  const activeEnds: number[] = [];
+  for (const n of candidates) {
+    if (sorted.length >= AUDITION_MAX_NOTES) break;
+    const relStart = n.startSec - minStart;
+    const relEnd = relStart + Math.max(AUDITION_MIN_DUR_SEC, Math.min(n.durSec, safeMaxPreview - relStart));
+    for (let i = activeEnds.length - 1; i >= 0; i--) {
+      if (activeEnds[i] <= relStart + 1e-6) activeEnds.splice(i, 1);
+    }
+    if (activeEnds.length >= AUDITION_MAX_CONCURRENT_VOICES) continue;
+    activeEnds.push(relEnd);
+    sorted.push(n);
+  }
   if (sorted.length === 0) return;
 
   // Prepare sample zones for used isolated Web Audio instruments.

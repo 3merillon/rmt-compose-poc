@@ -57,6 +57,7 @@ interface InstrumentBusEntry {
 export class AudioGraph {
   declare ctx: BaseAudioContext;
   declare webMixSum: GainNode;
+  declare dcBlocker: BiquadFilterNode | null;
   declare tiltLow: BiquadFilterNode | null;
   declare tiltHigh: BiquadFilterNode | null;
   declare ceilingTrim: GainNode;
@@ -105,10 +106,15 @@ export class AudioGraph {
     this.webMixSum = ctx.createGain();
     this.ceilingTrim = ctx.createGain();
     this.ceilingTrim.gain.value = 1;
+    this.dcBlocker = null;
     this.tiltLow = null;
     this.tiltHigh = null;
     if (typeof ctx.createBiquadFilter === 'function') {
       try {
+        const dc = ctx.createBiquadFilter();
+        dc.type = 'highpass';
+        dc.frequency.value = 18;
+        dc.Q.value = Math.SQRT1_2;
         const low = ctx.createBiquadFilter();
         low.type = 'lowshelf';
         low.frequency.value = 250;
@@ -117,9 +123,11 @@ export class AudioGraph {
         high.type = 'highshelf';
         high.frequency.value = 2500;
         high.gain.value = 0;
-        this.webMixSum.connect(low);
+        this.webMixSum.connect(dc);
+        dc.connect(low);
         low.connect(high);
         high.connect(this.ceilingTrim);
+        this.dcBlocker = dc;
         this.tiltLow = low;
         this.tiltHigh = high;
       } catch {

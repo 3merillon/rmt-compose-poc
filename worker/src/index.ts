@@ -96,7 +96,7 @@ export type BlobStorageMode = 'auto' | 'd1' | 'r2';
 export const D1_BLOB_MAX_BYTES = PUBLIC_MAX_SCORE_BYTES; // 256 KiB public canonical score cap
 const DEFAULT_D1_TOTAL_BLOB_MAX_BYTES = 400_000_000;
 const DEFAULT_GLOBAL_MAX_UPLOADS_PER_HOUR = 60;
-const DEFAULT_MAX_UPLOADS_PER_HOUR = 6;
+const DEFAULT_MAX_UPLOADS_PER_HOUR = 15;
 const DEFAULT_MIN_GITHUB_ACCOUNT_AGE_DAYS = 14;
 const DEFAULT_QUARANTINE_DISTINCT_REPORTERS = 4;
 const DEFAULT_MIN_REPORTER_AGE_HOURS = 72;
@@ -199,6 +199,7 @@ interface PublicReadiness {
   allReady: boolean;
   turnstileReady: boolean;
   subjectHmacReady: boolean;
+  ipHashReady: boolean;
   storageReady: boolean;
   storageBackend: 'r2' | 'd1';
 }
@@ -208,12 +209,14 @@ function evaluatePublicReadiness(env: Env): PublicReadiness {
   const hasSiteKey = Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SITE_KEY.trim());
   const turnstileReady = hasSecret && hasSiteKey;
   const subjectHmacReady = Boolean(env.SUBJECT_HMAC_SECRET && env.SUBJECT_HMAC_SECRET.trim().length >= 32);
+  const ipHashReady = Boolean(env.IP_HASH_SECRET && env.IP_HASH_SECRET.trim().length >= 16);
   const storageCfg = resolveBlobStorageConfig(env);
   const storageReady = storageCfg.valid;
   return {
-    allReady: turnstileReady && subjectHmacReady && storageReady,
+    allReady: turnstileReady && subjectHmacReady && ipHashReady && storageReady,
     turnstileReady,
     subjectHmacReady,
+    ipHashReady,
     storageReady,
     storageBackend: storageCfg.backend,
   };
@@ -616,10 +619,85 @@ function randomTokenHex(bytes = 32): string {
   return [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function hashIp(env: Pick<Env, 'IP_HASH_SECRET'>, ip: string | null | undefined): Promise<string> {
-  const raw = (ip || 'unknown').trim() || 'unknown';
-  const prefix = env.IP_HASH_SECRET || 'rmt-ip-v1:';
-  return (await sha256Hex(`${prefix}:${raw}`)).slice(0, 32);
+/**
+ * Canonicalize an IP address for rate limiting and distinct-reporter anti-brigading:
+ *   - IPv4 -> exact canonical dotted quad `a.b.c.d`
+ *   - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) -> mapped canonical IPv4 `a.b.c.d`
+ *   - IPv6 -> canonical `/64` prefix (`v6/64:hhhh:hhhh:hhhh:hhhh`) so rotating host
+ *     addresses inside one residential/cloud `/64` allocation cannot multiply rate
+ *     limits or simulate 4 independent reporters for auto-quarantine.
+ */
+export function canonicalizeIpScope(ip: string | null | undefined): string {
+  let raw = (ip || '').trim().toLowerCase();
+  if (!raw || raw === 'unknown') return 'unknown';
+  if (raw.startsWith('[') && raw.endsWith(']')) raw = raw.slice(1, -1);
+  const pct = raw.indexOf('%');
+  if (pct >= 0) raw = raw.slice(0, pct);
+  if (!raw) return 'unknown';
+
+  const parseIpv4Octets = (s: string): [number, number, number, number] | null => {
+    const m = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return null;
+    const o0 = Number(m[1]), o1 = Number(m[2]), o2 = Number(m[3]), o3 = Number(m[4]);
+    if (o0 > 255 || o1 > 255 || o2 > 255 || o3 > 255) return null;
+    return [o0, o1, o2, o3];
+  };
+
+  const v4 = parseIpv4Octets(raw);
+  if (v4) return `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}`;
+
+  if (!raw.includes(':')) return raw;
+
+  let v6Work = raw;
+  const embeddedV4 = v6Work.match(/^(.*:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (embeddedV4) {
+    const oct = parseIpv4Octets(embeddedV4[2]);
+    if (!oct) return raw;
+    const g6 = ((oct[0] << 8) | oct[1]).toString(16);
+    const g7 = ((oct[2] << 8) | oct[3]).toString(16);
+    v6Work = `${embeddedV4[1]}${g6}:${g7}`;
+  }
+
+  const dblParts = v6Work.split('::');
+  if (dblParts.length > 2) return raw;
+  const left = dblParts[0] ? dblParts[0].split(':') : [];
+  const right = dblParts.length === 2 && dblParts[1] ? dblParts[1].split(':') : [];
+  if (dblParts.length === 1 && left.length !== 8) return raw;
+  if (dblParts.length === 2 && left.length + right.length > 7) return raw;
+  const zeroFill = dblParts.length === 2 ? 8 - left.length - right.length : 0;
+  const groups = [...left, ...Array.from({ length: zeroFill }, () => '0'), ...right];
+  if (groups.length !== 8) return raw;
+
+  const norm: string[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return raw;
+    norm.push(g.padStart(4, '0'));
+  }
+
+  // Collapse IPv4-mapped IPv6 (`::ffff:x.y.z.w`) onto the same canonical IPv4 key.
+  if (
+    norm[0] === '0000' && norm[1] === '0000' && norm[2] === '0000'
+    && norm[3] === '0000' && norm[4] === '0000' && norm[5] === 'ffff'
+  ) {
+    const hi = parseInt(norm[6], 16);
+    const lo = parseInt(norm[7], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+
+  return `v6/64:${norm[0]}:${norm[1]}:${norm[2]}:${norm[3]}`;
+}
+
+export async function hashIp(
+  env: Pick<Env, 'IP_HASH_SECRET' | 'SUBJECT_HMAC_SECRET'>,
+  ip: string | null | undefined,
+): Promise<string> {
+  const canonical = canonicalizeIpScope(ip);
+  const ipSecret = env.IP_HASH_SECRET?.trim() || '';
+  const subSecret = env.SUBJECT_HMAC_SECRET?.trim() || '';
+  const secret = ipSecret.length >= 16
+    ? ipSecret
+    : (subSecret.length >= 16 ? `rmt-ip-derived:${subSecret}` : 'rmt-ip-test-only-fallback');
+  return (await sha256Hex(`${secret}:${canonical}`)).slice(0, 32);
 }
 
 export function constantTimeEqual(a: string, b: string): boolean {
@@ -708,20 +786,12 @@ async function purgeExpiredRows(env: Env): Promise<void> {
 
 export async function runScheduledGc(env: Env): Promise<void> {
   await purgeExpiredRows(env);
-  // Scrub hashed reporter IPs after retention windows (30d resolved/dismissed, 90d open)
+  // Scrub hashed reporter IPs across all reports after 30 days (matches public/privacy.html)
   await env.DB.prepare(
     `UPDATE reports
      SET reporter_ip_hash = ''
      WHERE reporter_ip_hash != ''
-       AND status IN ('resolved', 'dismissed')
        AND created_at <= datetime('now', '-30 days')`,
-  ).run();
-  await env.DB.prepare(
-    `UPDATE reports
-     SET reporter_ip_hash = ''
-     WHERE reporter_ip_hash != ''
-       AND status = 'open'
-       AND created_at <= datetime('now', '-90 days')`,
   ).run();
 
   // Hard-delete modules marked `removed` older than 30 days and GC orphaned blobs
@@ -831,6 +901,33 @@ interface RateLimitCheck {
   retryAfterSec: number;
 }
 
+const MAX_ISOLATE_BLOCKED_BUCKETS = 4096;
+const isolateBlockedByDb = new WeakMap<D1DatabaseLike, Map<string, number>>();
+
+function getIsolateBlockedBuckets(db: D1DatabaseLike): Map<string, number> {
+  let map = isolateBlockedByDb.get(db);
+  if (!map) {
+    map = new Map<string, number>();
+    isolateBlockedByDb.set(db, map);
+  }
+  return map;
+}
+
+function cacheBlockedRateBucket(db: D1DatabaseLike, key: string, nowSec: number, blockedUntilSec: number): void {
+  if (blockedUntilSec <= nowSec) return;
+  const map = getIsolateBlockedBuckets(db);
+  if (map.size >= MAX_ISOLATE_BLOCKED_BUCKETS && !map.has(key)) {
+    for (const [k, exp] of map) {
+      if (exp <= nowSec) map.delete(k);
+    }
+    if (map.size >= MAX_ISOLATE_BLOCKED_BUCKETS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+  }
+  map.set(key, blockedUntilSec);
+}
+
 async function checkRateLimitWindow(
   env: Env,
   key: string,
@@ -838,20 +935,47 @@ async function checkRateLimitWindow(
   windowSec: number,
 ): Promise<RateLimitCheck> {
   const nowSec = Math.floor(Date.now() / 1000);
+  const blockedMap = getIsolateBlockedBuckets(env.DB);
+  const cachedUntil = blockedMap.get(key);
+  if (cachedUntil !== undefined) {
+    if (cachedUntil > nowSec) {
+      return {
+        allowed: false,
+        count: maxCount + 1,
+        retryAfterSec: Math.max(1, cachedUntil - nowSec),
+      };
+    }
+    blockedMap.delete(key);
+  }
+
+  // Conditional DO UPDATE ... WHERE prevents D1 write amplification once count reaches maxCount.
   const row = await env.DB.prepare(
     `INSERT INTO rate_limits (bucket_key, count, window_start)
      VALUES (?, 1, ?)
      ON CONFLICT(bucket_key) DO UPDATE SET
        count = CASE WHEN ? - rate_limits.window_start >= ? THEN 1 ELSE rate_limits.count + 1 END,
        window_start = CASE WHEN ? - rate_limits.window_start >= ? THEN ? ELSE rate_limits.window_start END
+     WHERE (? - rate_limits.window_start >= ?) OR rate_limits.count < ?
      RETURNING count, window_start`,
-  ).bind(key, nowSec, nowSec, windowSec, nowSec, windowSec, nowSec)
+  ).bind(key, nowSec, nowSec, windowSec, nowSec, windowSec, nowSec, nowSec, windowSec, maxCount)
     .first<{ count: number; window_start?: number }>();
+
   if (!row || typeof row.count !== 'number') {
-    return { allowed: false, count: maxCount + 1, retryAfterSec: windowSec };
+    const existing = await env.DB.prepare(
+      'SELECT window_start FROM rate_limits WHERE bucket_key = ?',
+    ).bind(key).first<{ window_start?: number }>();
+    const winStart = typeof existing?.window_start === 'number' ? existing.window_start : nowSec;
+    const blockedUntilSec = winStart + windowSec;
+    const retryAfterSec = Math.max(1, blockedUntilSec - nowSec);
+    cacheBlockedRateBucket(env.DB, key, nowSec, blockedUntilSec);
+    return { allowed: false, count: maxCount + 1, retryAfterSec };
   }
+
   const winStart = typeof row.window_start === 'number' ? row.window_start : nowSec;
   const retryAfterSec = Math.max(1, windowSec - Math.max(0, nowSec - winStart));
+  if (row.count > maxCount) {
+    cacheBlockedRateBucket(env.DB, key, nowSec, winStart + windowSec);
+  }
   return {
     allowed: row.count <= maxCount,
     count: row.count,
@@ -905,16 +1029,20 @@ async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQu
   const counts = await env.DB.prepare(
     `SELECT COUNT(*) AS active_cnt,
             COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS pub_cnt,
-            COALESCE(SUM(CASE WHEN status = 'quarantined' THEN 1 ELSE 0 END), 0) AS quar_cnt
+            COALESCE(SUM(CASE WHEN status = 'quarantined' THEN 1 ELSE 0 END), 0) AS quar_cnt,
+            COALESCE(SUM(CASE WHEN status = 'quarantined' AND COALESCE(quarantine_reason, '') != 'auto_report_threshold' THEN 1 ELSE 0 END), 0) AS admin_quar_cnt
      FROM modules
      WHERE author_id = ? AND status IN ('published', 'quarantined')`,
-  ).bind(user.id).first<{ active_cnt: number; pub_cnt: number; quar_cnt: number }>();
+  ).bind(user.id).first<{ active_cnt: number; pub_cnt: number; quar_cnt: number; admin_quar_cnt?: number }>();
 
   const activeCount = Number(counts?.active_cnt ?? 0);
   const publishedCount = Number(counts?.pub_cnt ?? 0);
   const quarantinedCount = Number(counts?.quar_cnt ?? 0);
+  const adminQuarCount = Number(counts?.admin_quar_cnt ?? 0);
   const strikes = Number(tombstone?.quarantine_strikes ?? 0);
-  const cleanRecord = strikes === 0 && quarantinedCount === 0;
+  // Single community auto-quarantine (`auto_report_threshold`) must NOT demote an established/veteran
+  // author to the 'new' tier (preventing 4-account brigading from locking prolific authors out).
+  const cleanRecord = strikes === 0 && adminQuarCount === 0 && quarantinedCount < 3;
 
   let effectiveStartMs: number;
   if (tombstone) {
@@ -975,6 +1103,7 @@ async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQu
 export interface ModulesFeedCursor {
   v: 1;
   s: 'newest' | 'popular';
+  r?: number;
   ts: string;
   st: number;
   id: string;
@@ -1010,9 +1139,15 @@ export function decodeModulesCursor(
     if (typeof obj.ts !== 'string' || obj.ts.length === 0 || obj.ts.length > 40) return null;
     if (typeof obj.st !== 'number' || !Number.isInteger(obj.st) || obj.st < 0 || obj.st > 1_000_000_000) return null;
     if (typeof obj.id !== 'string' || obj.id.length === 0 || obj.id.length > 64) return null;
+    let round = 0;
+    if (obj.r !== undefined) {
+      if (typeof obj.r !== 'number' || !Number.isInteger(obj.r) || obj.r < 0 || obj.r > 1_000_000) return null;
+      round = obj.r;
+    }
     return {
       v: 1,
       s: expectedSort,
+      r: round,
       ts: obj.ts,
       st: obj.st,
       id: obj.id,
@@ -1698,6 +1833,7 @@ export async function handleRequest(
       publishingEnabled: readiness.allReady,
       turnstileMisconfigured: !readiness.turnstileReady,
       subjectHmacConfigured: readiness.subjectHmacReady,
+      ipHashConfigured: readiness.ipHashReady,
       storageConfigured: readiness.storageReady,
       service: 'rmt-compose-hub',
       storage: readiness.storageBackend,
@@ -2151,9 +2287,29 @@ export async function handleRequest(
     const modShas = await env.DB.prepare(
       'SELECT DISTINCT latest_sha256 AS sha256 FROM modules WHERE author_id = ?',
     ).bind(user.id).all<{ sha256: string }>();
+    const quarHashes = await env.DB.prepare(
+      `SELECT latest_sha256, structure_sha256 FROM modules
+       WHERE author_id = ?
+         AND (status = 'quarantined' OR (status = 'removed' AND quarantine_reason IS NOT NULL))`,
+    ).bind(user.id).all<{ latest_sha256: string; structure_sha256: string }>();
     const shas = [...verShas.results, ...modShas.results].map((r) => r.sha256);
 
     const stmts: D1Prepared[] = [];
+    // Prevent erasing an account with quarantined modules from wiping the quarantine hash record.
+    for (const qh of quarHashes.results) {
+      if (qh.latest_sha256) {
+        stmts.push(
+          env.DB.prepare("INSERT OR IGNORE INTO blocked_hashes (sha256, reason) VALUES (?, 'erased_while_quarantined')")
+            .bind(qh.latest_sha256),
+        );
+      }
+      if (qh.structure_sha256) {
+        stmts.push(
+          env.DB.prepare("INSERT OR IGNORE INTO blocked_hashes (sha256, reason) VALUES (?, 'erased_while_quarantined')")
+            .bind(qh.structure_sha256),
+        );
+      }
+    }
     if (user.subjectHmac) {
       stmts.push(
         env.DB.prepare(
@@ -2172,9 +2328,12 @@ export async function handleRequest(
       ).bind(user.id),
       env.DB.prepare('UPDATE blocked_hashes SET blocked_by = NULL WHERE blocked_by = ?').bind(user.id),
       env.DB.prepare('UPDATE audit_log SET actor_id = NULL WHERE actor_id = ?').bind(user.id),
-      env.DB.prepare('UPDATE publish_consents SET user_id = NULL WHERE user_id = ?').bind(user.id),
-      env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id),
+      env.DB.prepare('DELETE FROM publish_consents WHERE user_id = ?').bind(user.id),
     );
+    if (user.subjectHmac) {
+      stmts.push(env.DB.prepare('DELETE FROM publish_consents WHERE subject_hmac = ?').bind(user.subjectHmac));
+    }
+    stmts.push(env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id));
     await execBatch(env.DB, stmts);
     await gcOrphanedBlobs(env, shas);
     logEvent('user_erased', { userId: user.id });
@@ -2242,20 +2401,80 @@ export async function handleRequest(
     const user = await getAuthedUser(env, request);
     if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
     if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
-    const mod = await env.DB.prepare('SELECT id, author_id, latest_sha256 FROM modules WHERE slug = ?')
-      .bind(delModMatch[1]).first<{ id: string; author_id: string; latest_sha256: string }>();
+    const mod = await env.DB.prepare(
+      'SELECT id, author_id, status, quarantine_reason, latest_sha256, structure_sha256 FROM modules WHERE slug = ? AND status != \'removed\'',
+    ).bind(delModMatch[1]).first<{
+      id: string;
+      author_id: string;
+      status: string;
+      quarantine_reason: string | null;
+      latest_sha256: string;
+      structure_sha256: string;
+    }>();
     if (!mod) return jsonResp(env, request, 404, { error: 'Module not found.' });
     if (mod.author_id !== user.id) return jsonResp(env, request, 403, { error: 'Only the author can delete this module.' });
     const verShas = await env.DB.prepare('SELECT DISTINCT sha256 FROM module_versions WHERE module_id = ?')
       .bind(mod.id).all<{ sha256: string }>();
-    await env.DB.prepare('DELETE FROM modules WHERE id = ? AND author_id = ?').bind(mod.id, user.id).run();
+    const openWeightedRep = await env.DB.prepare(
+      "SELECT 1 AS hit FROM reports WHERE module_id = ? AND status = 'open' AND reporter_weight >= 1 LIMIT 1",
+    ).bind(mod.id).first<{ hit: number }>();
+
+    if (mod.status === 'quarantined' || mod.quarantine_reason || openWeightedRep) {
+      // Soft-remove quarantined or actively reported modules so deleting + re-uploading the same
+      // score cannot launder away community reports or bypass quarantine!
+      const reason = mod.quarantine_reason || (mod.status === 'quarantined' ? 'withdrawn_while_quarantined' : 'withdrawn_under_report');
+      const delStmts: D1Prepared[] = [
+        env.DB.prepare(
+          `UPDATE modules
+           SET status = 'removed',
+               private_title = '',
+               private_notes = '',
+               quarantine_reason = ?,
+               updated_at = datetime('now')
+           WHERE id = ? AND author_id = ?`,
+        ).bind(reason, mod.id, user.id),
+        env.DB.prepare('DELETE FROM module_versions WHERE module_id = ?').bind(mod.id),
+        env.DB.prepare('DELETE FROM module_tags WHERE module_id = ?').bind(mod.id),
+        env.DB.prepare('DELETE FROM stars WHERE module_id = ?').bind(mod.id),
+        env.DB.prepare('DELETE FROM publish_consents WHERE module_id = ?').bind(mod.id),
+      ];
+      if (mod.status === 'quarantined') {
+        if (mod.latest_sha256) {
+          delStmts.push(
+            env.DB.prepare("INSERT OR IGNORE INTO blocked_hashes (sha256, reason) VALUES (?, 'withdrawn_while_quarantined')")
+              .bind(mod.latest_sha256),
+          );
+        }
+        if (mod.structure_sha256) {
+          delStmts.push(
+            env.DB.prepare("INSERT OR IGNORE INTO blocked_hashes (sha256, reason) VALUES (?, 'withdrawn_while_quarantined')")
+              .bind(mod.structure_sha256),
+          );
+        }
+      }
+      await execBatch(env.DB, delStmts);
+    } else {
+      await execBatch(env.DB, [
+        env.DB.prepare('DELETE FROM publish_consents WHERE module_id = ?').bind(mod.id),
+        env.DB.prepare('DELETE FROM modules WHERE id = ? AND author_id = ?').bind(mod.id, user.id),
+      ]);
+    }
     await gcOrphanedBlobs(env, [mod.latest_sha256, ...verShas.results.map((r) => r.sha256)]);
-    logEvent('module_deleted', { modId: mod.id, userId: user.id });
+    logEvent('module_deleted', { modId: mod.id, userId: user.id, wasQuarantined: mod.status === 'quarantined' });
     return jsonResp(env, request, 200, { ok: true, id: mod.id }, { 'Cache-Control': 'no-store' });
   }
 
-  // ---- Browse published catalog (cursor keyset pagination + per-author diversity, zero free-form text) ----
+  // ---- Browse published catalog (lossless author-round keyset cursor pagination, zero free-form text) ----
   if (request.method === 'GET' && path === '/api/v1/modules') {
+    if (hubMode === 'public' && !evaluatePublicReadiness(env).ipHashReady) {
+      return jsonResp(
+        env,
+        request,
+        503,
+        { error: 'Community Hub IP hashing is not configured.', code: 'HUB_MISCONFIGURED', hubMode: 'public' },
+        { 'Cache-Control': 'no-store' },
+      );
+    }
     const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
     const listRl = await checkRateLimitWindow(env, `list:ip:${ipHash}`, MAX_LIST_READS_PER_HOUR, 3600);
     if (!listRl.allowed) {
@@ -2303,9 +2522,11 @@ export async function handleRequest(
       baseBinds.push(tagParam);
     }
 
+    let hasAuthorSearch = false;
     if (q) {
       const cleaned = q.replace(/[%_\\]/g, '').trim();
       if (cleaned) {
+        hasAuthorSearch = true;
         baseWhere.push(
           "(m.title LIKE ? OR COALESCE(m.tuning, '') LIKE ? OR u.handle LIKE ? OR EXISTS (SELECT 1 FROM module_tags mt WHERE mt.module_id = m.id AND mt.tag LIKE ?))",
         );
@@ -2315,65 +2536,91 @@ export async function handleRequest(
     }
 
     const countWhereSql = baseWhere.join(' AND ');
-    const countRow = await env.DB.prepare(
-      `SELECT COUNT(*) AS total FROM modules m JOIN users u ON u.id = m.author_id WHERE ${countWhereSql}`,
-    ).bind(...baseBinds).first<{ total: number }>();
+    const countSql = hasAuthorSearch
+      ? `SELECT COUNT(*) AS total FROM modules m JOIN users u ON u.id = m.author_id WHERE ${countWhereSql}`
+      : `SELECT COUNT(*) AS total FROM modules m WHERE ${countWhereSql}`;
+    const countRow = await env.DB.prepare(countSql).bind(...baseBinds).first<{ total: number }>();
 
-    const queryWhere = [...baseWhere];
-    const queryBinds = [...baseBinds];
-    if (cursor) {
-      if (sort === 'newest') {
-        queryWhere.push('(m.created_at < ? OR (m.created_at = ? AND m.id < ?))');
-        queryBinds.push(cursor.ts, cursor.ts, cursor.id);
-      } else {
-        queryWhere.push('(m.stars_count < ? OR (m.stars_count = ? AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))))');
-        queryBinds.push(cursor.st, cursor.st, cursor.ts, cursor.ts, cursor.id);
+    const fetchLimit = limit + 1;
+    let rawRows: Array<Record<string, unknown>>;
+
+    if (!hasAuthorSearch) {
+      // Lossless author-round window ranking: every author gets at most MAX_PER_AUTHOR_PAGE (2)
+      // items in round 0, their next 2 in round 1, etc. Zero items are ever dropped!
+      const innerOrder = sort === 'newest'
+        ? 'm.created_at DESC, m.id DESC'
+        : 'm.stars_count DESC, m.created_at DESC, m.id DESC';
+      const outerOrder = sort === 'newest'
+        ? 'author_round ASC, created_at DESC, id DESC'
+        : 'author_round ASC, stars_count DESC, created_at DESC, id DESC';
+      const cursorBinds: unknown[] = [];
+      let cursorSql = '';
+      if (cursor) {
+        const curRound = cursor.r ?? 0;
+        if (sort === 'newest') {
+          cursorSql = 'WHERE (author_round > ? OR (author_round = ? AND (created_at < ? OR (created_at = ? AND id < ?))))';
+          cursorBinds.push(curRound, curRound, cursor.ts, cursor.ts, cursor.id);
+        } else {
+          cursorSql = 'WHERE (author_round > ? OR (author_round = ? AND (stars_count < ? OR (stars_count = ? AND (created_at < ? OR (created_at = ? AND id < ?))))))';
+          cursorBinds.push(curRound, curRound, cursor.st, cursor.st, cursor.ts, cursor.ts, cursor.id);
+        }
       }
+      const res = await env.DB.prepare(
+        `WITH ranked AS (
+           SELECT m.*, u.handle AS author_handle,
+                  (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv,
+                  CAST(((ROW_NUMBER() OVER (PARTITION BY m.author_id ORDER BY ${innerOrder}) - 1) / ${MAX_PER_AUTHOR_PAGE}) AS INTEGER) AS author_round
+           FROM modules m
+           JOIN users u ON u.id = m.author_id
+           WHERE ${countWhereSql}
+         )
+         SELECT * FROM ranked
+         ${cursorSql}
+         ORDER BY ${outerOrder}
+         LIMIT ?`,
+      ).bind(...baseBinds, ...cursorBinds, fetchLimit).all<Record<string, unknown>>();
+      rawRows = res.results;
+    } else {
+      const queryWhere = [...baseWhere];
+      const queryBinds = [...baseBinds];
+      if (cursor) {
+        if (sort === 'newest') {
+          queryWhere.push('(m.created_at < ? OR (m.created_at = ? AND m.id < ?))');
+          queryBinds.push(cursor.ts, cursor.ts, cursor.id);
+        } else {
+          queryWhere.push('(m.stars_count < ? OR (m.stars_count = ? AND (m.created_at < ? OR (m.created_at = ? AND id < ?))))');
+          queryBinds.push(cursor.st, cursor.st, cursor.ts, cursor.ts, cursor.id);
+        }
+      }
+      const orderBy = sort === 'newest'
+        ? 'm.created_at DESC, m.id DESC'
+        : 'm.stars_count DESC, m.created_at DESC, m.id DESC';
+      const res = await env.DB.prepare(
+        `SELECT m.*, u.handle AS author_handle,
+                (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv,
+                0 AS author_round
+         FROM modules m
+         JOIN users u ON u.id = m.author_id
+         WHERE ${queryWhere.join(' AND ')}
+         ORDER BY ${orderBy}
+         LIMIT ?`,
+      ).bind(...queryBinds, fetchLimit).all<Record<string, unknown>>();
+      rawRows = res.results;
     }
 
-    const orderBy = sort === 'newest'
-      ? 'm.created_at DESC, m.id DESC'
-      : 'm.stars_count DESC, m.created_at DESC, m.id DESC';
-    const scanLimit = Math.min(180, Math.max(65, limit * 6 + 1));
+    const hasMore = rawRows.length > limit;
+    const sqlPageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    const lastSqlRow = sqlPageRows.length > 0 ? sqlPageRows[sqlPageRows.length - 1] : null;
+    const orderedPage = hasAuthorSearch ? sqlPageRows : declusterPageByAuthor(sqlPageRows);
 
-    const scanRowsRes = await env.DB.prepare(
-      `SELECT m.*, u.handle AS author_handle,
-              (SELECT GROUP_CONCAT(mt.tag, ',') FROM module_tags mt WHERE mt.module_id = m.id) AS tags_csv
-       FROM modules m
-       JOIN users u ON u.id = m.author_id
-       WHERE ${queryWhere.join(' AND ')}
-       ORDER BY ${orderBy}
-       LIMIT ?`,
-    ).bind(...queryBinds, scanLimit).all<Record<string, unknown>>();
-
-    const scanRows = scanRowsRes.results;
-    const selected: Array<Record<string, unknown>> = [];
-    const authorPageCounts = new Map<string, number>();
-    let lastInspectedIdx = -1;
-
-    const enforceAuthorPageCap = !cursor && !q;
-    for (let i = 0; i < scanRows.length; i++) {
-      if (selected.length >= limit) break;
-      lastInspectedIdx = i;
-      const authorId = String(scanRows[i].author_id ?? '');
-      const seenCount = authorPageCounts.get(authorId) ?? 0;
-      if (!enforceAuthorPageCap || seenCount < MAX_PER_AUTHOR_PAGE) {
-        authorPageCounts.set(authorId, seenCount + 1);
-        selected.push(scanRows[i]);
-      }
-    }
-
-    const orderedPage = declusterPageByAuthor(selected);
-    const hasMore =
-      lastInspectedIdx >= 0 &&
-      (lastInspectedIdx < scanRows.length - 1 || scanRows.length === scanLimit);
-    const nextCursor = hasMore
+    const nextCursor = hasMore && lastSqlRow
       ? encodeModulesCursor({
           v: 1,
           s: sort,
-          ts: String(scanRows[lastInspectedIdx].created_at ?? ''),
-          st: Number(scanRows[lastInspectedIdx].stars_count ?? 0),
-          id: String(scanRows[lastInspectedIdx].id ?? ''),
+          r: Number(lastSqlRow.author_round ?? 0),
+          ts: String(lastSqlRow.created_at ?? ''),
+          st: Number(lastSqlRow.stars_count ?? 0),
+          id: String(lastSqlRow.id ?? ''),
         })
       : null;
 
@@ -2578,35 +2825,52 @@ export async function handleRequest(
       );
     }
 
-    // Atomic per-IP and per-subject attempt rate limits before Turnstile subrequest
+    // Pre-Turnstile anti-flood attempt caps (generous per-IP ceiling so classroom validation retries don't burn accepted upload slots)
     const maxPerHourIp = parsePositiveInt(env.MAX_UPLOADS_PER_HOUR, DEFAULT_MAX_UPLOADS_PER_HOUR);
+    const maxDailyIp = Math.max(maxPerHourIp * 3, 45);
     const ip = request.headers.get('CF-Connecting-IP');
     const ipHash = await hashIp(env, ip);
 
-    const ip1h = await checkRateLimitWindow(env, `upload1h:ip:${ipHash}`, maxPerHourIp, 3600);
-    if (!ip1h.allowed) {
+    const ip1hPeek = await peekRateLimitWindow(env, `upload1h:ip:${ipHash}`, 3600);
+    if (ip1hPeek.used >= maxPerHourIp) {
       return jsonResp(
         env,
         request,
         429,
-        { error: 'Hourly network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip1h.retryAfterSec },
-        { 'Retry-After': String(ip1h.retryAfterSec) },
+        { error: 'Hourly network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip1hPeek.retryAfterSec || 60 },
+        { 'Retry-After': String(ip1hPeek.retryAfterSec || 60) },
       );
     }
-    const ip24h = await checkRateLimitWindow(env, `upload24h:ip:${ipHash}`, maxPerHourIp * 2, 86_400);
-    if (!ip24h.allowed) {
+    const ip24hPeek = await peekRateLimitWindow(env, `upload24h:ip:${ipHash}`, 86_400);
+    if (ip24hPeek.used >= maxDailyIp) {
       return jsonResp(
         env,
         request,
         429,
-        { error: 'Daily network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip24h.retryAfterSec },
-        { 'Retry-After': String(ip24h.retryAfterSec) },
+        { error: 'Daily network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip24hPeek.retryAfterSec || 60 },
+        { 'Retry-After': String(ip24hPeek.retryAfterSec || 60) },
+      );
+    }
+
+    const ipAttempt1h = await checkRateLimitWindow(
+      env,
+      `upload_attempt1h:ip:${ipHash}`,
+      Math.max(45, maxPerHourIp * 4),
+      3600,
+    );
+    if (!ipAttempt1h.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Too many network publish attempts this hour. Please wait before retrying.', code: 'RATE_LIMITED', retryAfterSec: ipAttempt1h.retryAfterSec },
+        { 'Retry-After': String(ipAttempt1h.retryAfterSec) },
       );
     }
     const subAttempt1h = await checkRateLimitWindow(
       env,
       `upload_attempt1h:sub:${quotaState.subjectKey}`,
-      Math.max(12, maxPerHourIp * 3),
+      Math.max(15, maxPerHourIp * 3),
       3600,
     );
     if (!subAttempt1h.allowed) {
@@ -2683,21 +2947,44 @@ export async function handleRequest(
     }
 
     const existingDup = await env.DB.prepare(
-      `SELECT slug FROM modules
+      `SELECT slug, status, quarantine_reason FROM modules
        WHERE (latest_sha256 = ? OR structure_sha256 = ?)
-         AND status IN ('published', 'quarantined')
+         AND (status IN ('published', 'quarantined') OR (status = 'removed' AND quarantine_reason IS NOT NULL))
        LIMIT 1`,
-    ).bind(digest, structureDigest).first<{ slug: string }>();
+    ).bind(digest, structureDigest).first<{ slug: string; status: string; quarantine_reason: string | null }>();
     if (existingDup) {
+      const wasQuar = existingDup.status === 'quarantined' || existingDup.quarantine_reason !== null;
       return jsonResp(env, request, 409, {
-        error: 'An identical or structurally equivalent score (same intervals and rhythm) is already published.',
-        code: 'DUPLICATE_SCORE',
+        error: wasQuar
+          ? 'This score (or an equivalent interval/rhythm structure) is under community quarantine and cannot be re-published.'
+          : 'An identical or structurally equivalent score (same intervals and rhythm) is already published.',
+        code: wasQuar ? 'QUARANTINED_SCORE' : 'DUPLICATE_SCORE',
       });
     }
 
-    // Charge atomic daily subject upload quota & global hourly circuit breaker only once
+    // Charge atomic per-IP, daily subject upload quota & global hourly circuit breaker only once
     // payload validation, banned-hash checks, and deduplication succeed so malformed/duplicate
-    // requests cannot trip the global circuit breaker or burn a user's daily publish slots.
+    // requests cannot trip the global circuit breaker, lock out a classroom IP, or burn daily slots.
+    const ip1h = await checkRateLimitWindow(env, `upload1h:ip:${ipHash}`, maxPerHourIp, 3600);
+    if (!ip1h.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Hourly network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip1h.retryAfterSec },
+        { 'Retry-After': String(ip1h.retryAfterSec) },
+      );
+    }
+    const ip24h = await checkRateLimitWindow(env, `upload24h:ip:${ipHash}`, maxDailyIp, 86_400);
+    if (!ip24h.allowed) {
+      return jsonResp(
+        env,
+        request,
+        429,
+        { error: 'Daily network upload rate limit reached.', code: 'RATE_LIMITED', retryAfterSec: ip24h.retryAfterSec },
+        { 'Retry-After': String(ip24h.retryAfterSec) },
+      );
+    }
     const sub24h = await checkRateLimitWindow(
       env,
       `upload24h:sub:${quotaState.subjectKey}`,
@@ -2760,7 +3047,7 @@ export async function handleRequest(
              AND NOT EXISTS (
                SELECT 1 FROM modules
                WHERE (latest_sha256 = ? OR structure_sha256 = ?)
-                 AND status IN ('published', 'quarantined')
+                 AND (status IN ('published', 'quarantined') OR (status = 'removed' AND quarantine_reason IS NOT NULL))
              )
            RETURNING id, created_at, updated_at`,
         ).bind(
@@ -2794,15 +3081,18 @@ export async function handleRequest(
     if (!insertedMod) {
       await gcOrphanedBlobs(env, [digest]);
       const racedDup = await env.DB.prepare(
-        `SELECT slug FROM modules
+        `SELECT slug, status, quarantine_reason FROM modules
          WHERE (latest_sha256 = ? OR structure_sha256 = ?)
-           AND status IN ('published', 'quarantined')
+           AND (status IN ('published', 'quarantined') OR (status = 'removed' AND quarantine_reason IS NOT NULL))
          LIMIT 1`,
-      ).bind(digest, structureDigest).first<{ slug: string }>();
+      ).bind(digest, structureDigest).first<{ slug: string; status: string; quarantine_reason: string | null }>();
       if (racedDup) {
+        const wasQuar = racedDup.status === 'quarantined' || racedDup.quarantine_reason !== null;
         return jsonResp(env, request, 409, {
-          error: 'An identical or structurally equivalent score (same intervals and rhythm) is already published.',
-          code: 'DUPLICATE_SCORE',
+          error: wasQuar
+            ? 'This score (or an equivalent interval/rhythm structure) is under community quarantine and cannot be re-published.'
+            : 'An identical or structurally equivalent score (same intervals and rhythm) is already published.',
+          code: wasQuar ? 'QUARANTINED_SCORE' : 'DUPLICATE_SCORE',
         });
       }
       return jsonResp(env, request, 429, {
@@ -3070,6 +3360,7 @@ export async function handleRequest(
     }
 
     let quarantined = false;
+    let quarantineCapReached = false;
     if (reporterWeight >= 1) {
       const threshold = parsePositiveInt(env.QUARANTINE_DISTINCT_REPORTERS, DEFAULT_QUARANTINE_DISTINCT_REPORTERS);
       const maxQuarGlobal = parsePositiveInt(env.MAX_QUARANTINED_GLOBAL, DEFAULT_MAX_QUARANTINED_GLOBAL);
@@ -3097,6 +3388,10 @@ export async function handleRequest(
            RETURNING id`,
         ).bind(mod.id, maxQuarGlobal).first<{ id: string }>();
         quarantined = Boolean(transitioned);
+        if (!quarantined) {
+          quarantineCapReached = true;
+          logEvent('quarantine_cap_reached', { moduleId: mod.id, slug: repMatch[1], maxQuarGlobal });
+        }
       }
     }
 
@@ -3105,14 +3400,27 @@ export async function handleRequest(
     ).bind(
       crypto.randomUUID(),
       user.id,
-      quarantined ? 'report_auto_quarantined' : 'report_created',
+      quarantined ? 'report_auto_quarantined' : (quarantineCapReached ? 'report_quarantine_cap_reached' : 'report_created'),
       'module',
       mod.id,
-      JSON.stringify({ reason, weight: reporterWeight, quarantined }),
+      JSON.stringify({ reason, weight: reporterWeight, quarantined, ...(quarantineCapReached ? { quarantineCapReached: true } : {}) }),
     ).run();
 
-    logEvent('report_created', { reportId: rid, moduleId: mod.id, userId: user.id, reason, weight: reporterWeight, quarantined });
-    return jsonResp(env, request, 201, { ok: true, reportId: rid, quarantined });
+    logEvent('report_created', {
+      reportId: rid,
+      moduleId: mod.id,
+      userId: user.id,
+      reason,
+      weight: reporterWeight,
+      quarantined,
+      ...(quarantineCapReached ? { quarantineCapReached: true } : {}),
+    });
+    return jsonResp(env, request, 201, {
+      ok: true,
+      reportId: rid,
+      quarantined,
+      ...(quarantineCapReached ? { quarantineCapReached: true } : {}),
+    });
   }
 
   return jsonResp(env, request, 404, { error: 'Not found.' });

@@ -15,7 +15,7 @@ import type { AppEvents } from '../utils/event-bus.ts';
 
 import { normalizeDropMode, type DropMode, type BackwardPitchAnchor, isBackwardDropMode } from '../module-placement.ts';
 import { isForbiddenObjectKey, isSafeRelativeAssetPath, sanitizeMixState } from '../audio/mix-sanitize.ts';
-import { inspectJsonSafety } from '../library/remote-client.ts';
+import { inspectJsonSafety, checkScoreExactBudget, evaluateScoreInWorker } from '../library/remote-client.ts';
 type ModuleData = InputScore & { filename?: string };
 type ModuleMeta = Partial<LibraryItem>;
 export interface LibraryTile extends HTMLDivElement {
@@ -2073,7 +2073,7 @@ const menuAPI = (function() {
                     return;
                 }
                 const reader = new FileReader();
-                reader.onload = function(e) {
+                reader.onload = async function(e) {
                     try {
                         const safety = inspectJsonSafety(String(reader.result ?? ''), MAX_UPLOAD_BYTES, 32);
                         if (!safety.ok) {
@@ -2095,6 +2095,19 @@ const menuAPI = (function() {
 
                         const originalFilename = file.name.replace(/\.json$/i, '');
                         if (!isInputScore(moduleData)) return;
+                        const budget = checkScoreExactBudget(moduleData);
+                        if (!budget.ok) {
+                            showNotification(`Rejected module: ${budget.error}`, 'error');
+                            return;
+                        }
+                        const workerCheck = evaluateScoreInWorker({ mode: 'stats', score: moduleData }, 2_500);
+                        if (workerCheck) {
+                            const verdict = await workerCheck;
+                            if (!verdict.ok) {
+                                showNotification(`Rejected module: ${verdict.error}`, 'error');
+                                return;
+                            }
+                        }
                         const uploaded: ModuleData = moduleData;
                         if ('mix' in uploaded && uploaded.mix !== undefined) {
                             const cleanMix = sanitizeMixState(uploaded.mix);

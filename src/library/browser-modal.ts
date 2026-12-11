@@ -1404,7 +1404,7 @@ async function compileCardScore(card: UnifiedCard): Promise<{ score: InputScore;
   return null;
 }
 
-function toPinTile(card: UnifiedCard, scoreCache?: InputScore): PinnedTile {
+function toPinTile(card: UnifiedCard): PinnedTile {
   if (card.interval) {
     return {
       id: card.pinId,
@@ -1466,7 +1466,6 @@ function toPinTile(card: UnifiedCard, scoreCache?: InputScore): PinnedTile {
     badge: `v${card.community!.latestVersion}`,
     accent: card.accent,
     communitySha256: card.community!.sha256,
-    scoreCache,
   };
 }
 
@@ -2115,8 +2114,7 @@ async function handleTogglePinCard(card: UnifiedCard): Promise<void> {
       }
       return;
     }
-    const compiled = card.kind === 'community' ? await compileCardScore(card) : null;
-    const added = togglePinTile(toPinTile(card, compiled?.score));
+    const added = togglePinTile(toPinTile(card));
     if (!added) {
       bridge?.notify(`Could not pin "${card.title}" — browser storage is full.`, 'error', 3500);
     } else {

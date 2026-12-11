@@ -131,22 +131,33 @@ function isLiteralRationalDslAst(n: DslAstNode): boolean {
 const SAFE_RULE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 
 function bigAbs(n: bigint): bigint { return n < 0n ? -n : n; }
+function smallBudgetGcd(a: number, b: number): number {
+  let x = a, y = b;
+  while (y !== 0) { const t = x % y; x = y; y = t; }
+  return x || 1;
+}
 function bigGcd(a: bigint, b: bigint): bigint {
   let x = bigAbs(a), y = bigAbs(b);
-  while (y !== 0n) { const t = x % y; x = y; y = t; }
-  return x === 0n ? 1n : x;
+  if (x < y) { const tmp = x; x = y; y = tmp; }
+  while (y > 0x1fffffffffffffn) { const t = x % y; x = y; y = t; }
+  if (y === 0n) return x === 0n ? 1n : x;
+  return BigInt(smallBudgetGcd(Number(y), Number(x % y)));
 }
 function bigBitLen(n: bigint): number {
   const a = bigAbs(n);
-  return a === 0n ? 0 : a.toString(2).length;
+  if (a === 0n) return 0;
+  if (a <= 0xffffffffn) return 32 - Math.clz32(Number(a));
+  if (a <= 0xffffffffffffffffn) return 64 - Math.clz32(Number(a >> 32n));
+  return a.toString(2).length;
 }
+const BUDGET_POW3_20 = 3_486_784_401n;
 interface BudgetRat { n: bigint; d: bigint }
 interface BudgetSmooth { cBits: number; p2: number; p3: number; expDen: bigint }
 interface BudgetVal {
   val: number;
   costBits: number;
   rat: BudgetRat | null;
-  smooth: BudgetSmooth | null;
+  smooth: BudgetSmooth | null | undefined;
   terms: number;
   radDepth: number;
   approx: boolean;
@@ -161,15 +172,24 @@ function ratToBudgetSmooth(rat: BudgetRat): BudgetSmooth | null {
   if (rat.n === 0n) return { cBits: 0, p2: 0, p3: 0, expDen: 1n };
   let an = bigAbs(rat.n), ad = rat.d;
   let p2 = 0, p3 = 0;
-  while ((an & 1n) === 0n) { an >>= 1n; p2++; }
-  while ((ad & 1n) === 0n) { ad >>= 1n; p2--; }
-  while (an % 3n === 0n) { an /= 3n; p3++; }
-  while (ad % 3n === 0n) { ad /= 3n; p3--; }
+  while ((an & 0xffffffffn) === 0n) { an >>= 32n; p2 += 32; if (p2 > HUB_MAX_SMOOTH_EXP) return null; }
+  while ((an & 1n) === 0n) { an >>= 1n; p2++; if (p2 > HUB_MAX_SMOOTH_EXP) return null; }
+  while ((ad & 0xffffffffn) === 0n) { ad >>= 32n; p2 -= 32; if (p2 < -HUB_MAX_SMOOTH_EXP) return null; }
+  while ((ad & 1n) === 0n) { ad >>= 1n; p2--; if (p2 < -HUB_MAX_SMOOTH_EXP) return null; }
+  while (an % BUDGET_POW3_20 === 0n) { an /= BUDGET_POW3_20; p3 += 20; if (p3 > HUB_MAX_SMOOTH_EXP) return null; }
+  while (an % 3n === 0n) { an /= 3n; p3++; if (p3 > HUB_MAX_SMOOTH_EXP) return null; }
+  while (ad % BUDGET_POW3_20 === 0n) { ad /= BUDGET_POW3_20; p3 -= 20; if (p3 < -HUB_MAX_SMOOTH_EXP) return null; }
+  while (ad % 3n === 0n) { ad /= 3n; p3--; if (p3 < -HUB_MAX_SMOOTH_EXP) return null; }
   const cBits = (an > 1n ? bigBitLen(an) : 0) + (ad > 1n ? bigBitLen(ad) : 0);
   if (cBits <= HUB_MAX_SMOOTH_EXP && Math.abs(p2) <= HUB_MAX_SMOOTH_EXP && Math.abs(p3) <= HUB_MAX_SMOOTH_EXP) {
     return { cBits, p2, p3, expDen: 1n };
   }
   return null;
+}
+function getBudgetSmooth(v: BudgetVal): BudgetSmooth | null {
+  if (v.smooth !== undefined) return v.smooth;
+  v.smooth = v.rat ? ratToBudgetSmooth(v.rat) : null;
+  return v.smooth;
 }
 function budgetRatToDouble(rat: BudgetRat, fallback: number): number {
   const nBits = bigBitLen(rat.n);
@@ -189,7 +209,7 @@ function budgetRatToDouble(rat: BudgetRat, fallback: number): number {
 function budgetFromRat(val: number, rat: BudgetRat): BudgetVal {
   const costBits = Math.max(1, bigBitLen(rat.n) + bigBitLen(rat.d));
   checkBudgetCost(costBits);
-  return { val: budgetRatToDouble(rat, val), costBits, rat, smooth: ratToBudgetSmooth(rat), terms: 1, radDepth: 0, approx: false };
+  return { val: budgetRatToDouble(rat, val), costBits, rat, smooth: undefined, terms: 1, radDepth: 0, approx: false };
 }
 function combineBudgetExpDen(a: bigint, b: bigint): bigint | null {
   if (a === b) return a;
@@ -281,17 +301,45 @@ function evalBudgetAst(node: DslAstNode, lookup: (packed: number) => BudgetVal, 
         const outVal = node.operator === '*' ? l.val * r.val : l.val / r.val;
         if (approx) return makeBudgetApprox(outVal);
         if (l.rat && r.rat) {
-          const rat = node.operator === '*'
-            ? makeBudgetRat(l.rat.n * r.rat.n, l.rat.d * r.rat.d)
-            : makeBudgetRat(l.rat.n * r.rat.d, l.rat.d * r.rat.n);
+          let rat: BudgetRat;
+          if (node.operator === '*') {
+            if (l.rat.n === 0n || r.rat.n === 0n) rat = { n: 0n, d: 1n };
+            else {
+              const g1 = bigGcd(l.rat.n, r.rat.d);
+              const g2 = bigGcd(r.rat.n, l.rat.d);
+              const rn = (l.rat.n / g1) * (r.rat.n / g2);
+              const rd = (l.rat.d / g2) * (r.rat.d / g1);
+              if (bigBitLen(rn) + bigBitLen(rd) > HUB_MAX_EXACT_BITS) {
+                throw new Error(`Expression exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
+              }
+              rat = { n: rn, d: rd };
+            }
+          } else {
+            if (r.rat.n === 0n) throw new Error('Division by zero in expression.');
+            if (l.rat.n === 0n) rat = { n: 0n, d: 1n };
+            else {
+              const sign = r.rat.n < 0n ? -1n : 1n;
+              const bn = r.rat.n * sign, bd = r.rat.d * sign;
+              const g1 = bigGcd(l.rat.n, bn);
+              const g2 = bigGcd(bd, l.rat.d);
+              const rn = (l.rat.n / g1) * (bd / g2);
+              const rd = (l.rat.d / g2) * (bn / g1);
+              if (bigBitLen(rn) + bigBitLen(rd) > HUB_MAX_EXACT_BITS) {
+                throw new Error(`Expression exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
+              }
+              rat = { n: rn, d: rd };
+            }
+          }
           return budgetFromRat(outVal, rat);
         }
-        if (l.smooth && r.smooth) {
-          const expDen = combineBudgetExpDen(l.smooth.expDen, r.smooth.expDen);
+        const lSmooth = getBudgetSmooth(l);
+        const rSmooth = getBudgetSmooth(r);
+        if (lSmooth && rSmooth) {
+          const expDen = combineBudgetExpDen(lSmooth.expDen, rSmooth.expDen);
           if (expDen === null) throw new Error('Mixed fractional exponent denominators exceed precision budget.');
-          const cBits = l.smooth.cBits + r.smooth.cBits;
-          const p2 = node.operator === '*' ? l.smooth.p2 + r.smooth.p2 : l.smooth.p2 - r.smooth.p2;
-          const p3 = node.operator === '*' ? l.smooth.p3 + r.smooth.p3 : l.smooth.p3 - r.smooth.p3;
+          const cBits = lSmooth.cBits + rSmooth.cBits;
+          const p2 = node.operator === '*' ? lSmooth.p2 + rSmooth.p2 : lSmooth.p2 - rSmooth.p2;
+          const p3 = node.operator === '*' ? lSmooth.p3 + rSmooth.p3 : lSmooth.p3 - rSmooth.p3;
           if (cBits <= HUB_MAX_SMOOTH_EXP && Math.abs(p2) <= HUB_MAX_SMOOTH_EXP && Math.abs(p3) <= HUB_MAX_SMOOTH_EXP) {
             const costBits = Math.max(1, cBits + Math.ceil(Math.abs(p2)) + Math.ceil(Math.abs(p3) * 1.6));
             return { val: outVal, costBits, rat: null, smooth: { cBits, p2, p3, expDen }, terms: 1, radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
@@ -348,7 +396,8 @@ function evalBudgetAst(node: DslAstNode, lookup: (packed: number) => BudgetVal, 
       }
       const ceilExpBig = (absN + den - 1n) / den;
       const ceilExp = Number(ceilExpBig);
-      const isUnitSmooth = l.smooth !== null && l.smooth.cBits === 0;
+      const lSmooth = getBudgetSmooth(l);
+      const isUnitSmooth = lSmooth !== null && lSmooth.cBits === 0;
       if (den > 1n) {
         if (!isUnitSmooth || den > 1200n || absN > 1_200n) {
           if (++state.radOps > HUB_MAX_RAD_OPS) {
@@ -362,19 +411,19 @@ function evalBudgetAst(node: DslAstNode, lookup: (packed: number) => BudgetVal, 
           throw new Error('Fractional power numerator exceeds exact precision budget.');
         }
       }
-      if (l.smooth) {
-        const g = bigGcd(absN, l.smooth.expDen);
-        const expDen = (l.smooth.expDen / g) * den;
+      if (lSmooth) {
+        const g = bigGcd(absN, lSmooth.expDen);
+        const expDen = (lSmooth.expDen / g) * den;
         if (bigBitLen(expDen) > HUB_MAX_SMOOTH_EXP_DEN_BITS) {
           throw new Error('Fractional exponent denominator exceeds precision budget.');
         }
-        const nextCBitsBig = BigInt(l.smooth.cBits) * (den > 1n ? absN : ceilExpBig);
+        const nextCBitsBig = BigInt(lSmooth.cBits) * (den > 1n ? absN : ceilExpBig);
         if (nextCBitsBig > BigInt(HUB_MAX_EXACT_BITS)) {
           throw new Error(`Exponentiation exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
         }
         const nextCBits = Number(nextCBitsBig);
-        const nextP2 = l.smooth.p2 * expNum;
-        const nextP3 = l.smooth.p3 * expNum;
+        const nextP2 = lSmooth.p2 * expNum;
+        const nextP3 = lSmooth.p3 * expNum;
         const nextCost = Math.max(1, nextCBits + Math.ceil(Math.abs(nextP2)) + Math.ceil(Math.abs(nextP3) * 1.6));
         checkBudgetCost(nextCost);
         const nextSmooth = (nextCBits <= HUB_MAX_SMOOTH_EXP && Math.abs(nextP2) <= HUB_MAX_SMOOTH_EXP && Math.abs(nextP3) <= HUB_MAX_SMOOTH_EXP)
