@@ -20,7 +20,7 @@ import { updateStackClickSelectedNote } from './stack-click.ts';
 import { eventBus } from './utils/event-bus.ts';
 import { audioEngine } from './player/audio-engine.ts';
 import { setModule, setEvaluatedNotes } from './store/app-state.ts';
-import { moduleSnapshot } from './store/history.ts';
+import { moduleSnapshot, setHistoryGuard } from './store/history.ts';
 import { saveModuleText, saveModuleTextNow, loadSavedModuleText, clearSavedModule, keepUnloadable } from './store/autosave.ts';
 import { multiplyExpressionByFraction } from './utils/simplify.ts';
 import { Workspace, startParentIdFromRaw, measureChainLinkParentId } from './renderer/webgl2/workspace.ts';
@@ -606,6 +606,7 @@ document.addEventListener('DOMContentLoaded', async function() {
     }
   
     function deleteNoteAndDependencies(noteId: number) {
+        if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
         const dependents = myModule.getDependentNotes(noteId);
         const idsToDelete = new Set([noteId, ...dependents]);
         
@@ -781,6 +782,7 @@ document.addEventListener('DOMContentLoaded', async function() {
     }
 
     function deleteNoteKeepDependencies(noteId: number) {
+        if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
         if (!liberateAndRemoveNoteGL(noteId)) return;
 
         evaluatedNotes = myModule.evaluateModule();
@@ -4590,6 +4592,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
 
       // Octave change requests from UI modules (e.g., modals)
       eventBus.on('player:octaveChange', ({ noteId, direction }) => {
+        if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
         try {
           // Suppress container click selection right after octave actions so stack-click does not run
           try {
@@ -4673,6 +4676,15 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
           saveModuleText(s, 'history capture');
         } catch (e) {
           console.error('[RMT] Autosave failed (history capture):', e);
+        }
+      });
+      eventBus.on('score:mutated', ({ reason }) => {
+        if (sandboxState || reason !== 'mix') return;
+        try {
+          const text = liveModuleText();
+          if (text != null) saveModuleTextNow(text, 'mix');
+        } catch (e) {
+          console.error('[RMT] Autosave failed (mix):', e);
         }
       });
     } catch (e) {
@@ -5007,6 +5019,13 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       });
 
       eventBus.on('workspace:noteResizeCommit', ({ noteId, newDurationSec }) => {
+        if (sandboxState) {
+          try {
+            if (glWorkspace) glWorkspace.sync({ evaluatedNotes, module: myModule, xScaleFactor, yScaleFactor, selectedNoteId: currentSelectedNote ? currentSelectedNote.id : null });
+          } catch {}
+          notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+          return;
+        }
         try {
           if (noteId == null || typeof newDurationSec !== 'number' || !isFinite(newDurationSec)) return;
           const n = myModule.getNoteById(Number(noteId));
@@ -5374,8 +5393,10 @@ function liveModuleText() {
   return snap ? JSON.stringify(snap) : null;
 }
 
+setHistoryGuard(() => sandboxState !== null);
+
 function captureSnapshot(label = 'Change', tracked: boolean | number[] = false) {
-  if (!myModule) return;
+  if (!myModule || sandboxState) return;
   const snap = moduleSnapshot(myModule, tracked);
   eventBus.emit('history:seedIfEmpty', { label: 'Initial', ...snap });
   eventBus.emit('history:capture', { label, ...snap });
@@ -5397,11 +5418,12 @@ try {
 // Wire Undo/Redo buttons
 const undoBtn = document.querySelector<HTMLButtonElement>('#undoBtn');
 const redoBtn = document.querySelector<HTMLButtonElement>('#redoBtn');
-if (undoBtn) undoBtn.addEventListener('click', () => { try { eventBus.emit('history:undo'); } catch {} });
-if (redoBtn) redoBtn.addEventListener('click', () => { try { eventBus.emit('history:redo'); } catch {} });
+if (undoBtn) undoBtn.addEventListener('click', () => { if (sandboxState) return; try { eventBus.emit('history:undo'); } catch {} });
+if (redoBtn) redoBtn.addEventListener('click', () => { if (sandboxState) return; try { eventBus.emit('history:redo'); } catch {} });
 
 // Keyboard shortcuts: Ctrl/Cmd+Z (Undo), Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y (Redo)
 document.addEventListener('keydown', (e) => {
+  if (sandboxState) return;
   const el = e.target instanceof HTMLElement ? e.target : null;
   const tag = (el && el.tagName) ? el.tagName.toLowerCase() : '';
   const isEditable = tag === 'input' || tag === 'textarea' || (el && el.isContentEditable);
@@ -5432,6 +5454,7 @@ try {
 // Handle restores from HistoryManager
 try {
   eventBus.on('history:requestRestore', async (request) => {
+    if (sandboxState) return;
     const { version, source, label } = request;
     try { eventBus.emit('player:requestPause'); } catch {}
     let center = null;
@@ -5544,23 +5567,21 @@ async function loadScoreObjectInternal(
   sandbox?: Omit<SandboxState, 'savedWorkspaceJson'>,
 ) {
   try { eventBus.emit('player:requestPause'); } catch {}
+  let nextSandboxState: SandboxState | null = null;
+  let nextSandboxSourceJson: string | null = null;
   if (sandbox) {
     if (!sandboxState) {
       const prevSnap = moduleSnapshot(myModule);
       const savedWorkspaceJson = prevSnap.snapshotStr ?? JSON.stringify(prevSnap.snapshot);
-      // Flush the user's real piece immediately before replacing the live module in memory.
+      // Flush the user's real piece immediately before attempting to load the preview.
       try { saveModuleTextNow(savedWorkspaceJson, 'pre-sandbox'); } catch {}
       try { sessionStorage.setItem(SANDBOX_BACKUP_KEY, savedWorkspaceJson); } catch {}
-      sandboxState = { ...sandbox, savedWorkspaceJson };
+      nextSandboxState = { ...sandbox, savedWorkspaceJson };
     } else {
       // Opening a second preview keeps the original workspace backup while refreshing banner metadata.
-      sandboxState = { ...sandbox, savedWorkspaceJson: sandboxState.savedWorkspaceJson };
+      nextSandboxState = { ...sandbox, savedWorkspaceJson: sandboxState.savedWorkspaceJson };
     }
-    try { sandboxSourceJson = JSON.stringify(score); } catch { sandboxSourceJson = null; }
-  } else {
-    sandboxState = null;
-    sandboxSourceJson = null;
-    try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
+    try { nextSandboxSourceJson = JSON.stringify(score); } catch { nextSandboxSourceJson = null; }
   }
   const newModule = await Module.loadFromJSON(score as Parameters<typeof Module.loadFromJSON>[0]);
   if (isRecord(score)) {
@@ -5568,6 +5589,13 @@ async function loadScoreObjectInternal(
     if (score.mix !== undefined) ext.mix = score.mix;
     if (score.meta !== undefined) ext.meta = score.meta;
     if (score.anchors !== undefined) ext.anchors = score.anchors;
+  }
+  // Commit sandbox transition only after Module.loadFromJSON succeeds so a failed load
+  // cannot clear sandboxState or let a preview overwrite the saved piece.
+  sandboxState = nextSandboxState;
+  sandboxSourceJson = nextSandboxSourceJson;
+  if (!sandbox) {
+    try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
   }
   try { clearSelection(); } catch {}
   try { cleanupCurrentModule(); } catch {}
@@ -5708,9 +5736,6 @@ registerPlayerBridge({
         const stored = sessionStorage.getItem(SANDBOX_BACKUP_KEY);
         if (!savedJson && stored) savedJson = stored;
       } catch {}
-      sandboxState = null;
-      sandboxSourceJson = null;
-      try { sessionStorage.removeItem(SANDBOX_BACKUP_KEY); } catch {}
       await loadScoreObjectInternal(JSON.parse(savedJson), 'Previous workspace');
       saveModuleTextNow(savedJson, 'sandbox-exit');
     }

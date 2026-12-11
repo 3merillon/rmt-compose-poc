@@ -1128,7 +1128,6 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
 .rmt-dock-item.active { background: rgba(255, 168, 0, 0.22); border-color: var(--v3-accent); color: var(--v3-accent); }
 @media (max-width: 820px), (pointer: coarse) {
   .rmt-mobile-dock { display: flex; }
-  .rmt-lanes-drawer { bottom: calc(54px + env(safe-area-inset-bottom, 0px)); padding-bottom: 0; }
 }
 
 /* ---- Expression & Tempo Lanes Bottom Drawer ---- */
@@ -1147,6 +1146,9 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
   flex-direction: column;
   overflow: hidden;
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+@media (max-width: 820px), (pointer: coarse) {
+  .rmt-lanes-drawer { bottom: calc(54px + env(safe-area-inset-bottom, 0px)); padding-bottom: 0; }
 }
 .rmt-lanes-drawer.open { display: flex; }
 .rmt-lanes-bar {

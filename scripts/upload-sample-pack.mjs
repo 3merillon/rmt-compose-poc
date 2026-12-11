@@ -9,7 +9,17 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { extname, join, relative, resolve } from 'node:path';
+
+const require = createRequire(import.meta.url);
+function resolveWranglerEntry() {
+  try {
+    return require.resolve('wrangler/bin/wrangler.js');
+  } catch {
+    throw new Error('Could not resolve local "wrangler/bin/wrangler.js". Install wrangler (`npm i -D wrangler`) before running with --upload.');
+  }
+}
 
 const AUDIO_EXTS = new Set(['.wav', '.flac', '.ogg', '.opus', '.mp3', '.m4a']);
 /** @type {Record<string, string>} */
@@ -204,10 +214,11 @@ for (const [rel, abs] of uploadFiles.entries()) {
   const cacheControl = rel === 'manifest.json' ? 'public, max-age=300' : 'public, max-age=31536000, immutable';
   const cmdArgs = ['wrangler', 'r2', 'object', 'put', key, '--file', abs, '--content-type', mime, '--cache-control', cacheControl, '--remote'];
   if (doUpload) {
+    const wranglerBin = resolveWranglerEntry();
     console.log(`Uploading packs/${packId}/${rel}...`);
-    execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', cmdArgs, {
+    execFileSync(process.execPath, [wranglerBin, ...cmdArgs.slice(1)], {
       stdio: 'inherit',
-      shell: process.platform === 'win32',
+      shell: false,
     });
   } else {
     console.log(`  npx ${cmdArgs.map((s) => (/\s/.test(s) ? `"${s}"` : s)).join(' ')}`);

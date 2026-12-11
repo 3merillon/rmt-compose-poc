@@ -224,9 +224,15 @@ async function refreshCommunityEntries(): Promise<void> {
       refreshHubSession(),
       remoteLibraryClient.listModules({ q: searchQuery.trim() || undefined, sort: sortBy === 'name' ? 'newest' : 'popular', limit: 60 }),
     ]);
-    communityEntries = res.items;
+    const rawItems = Array.isArray(res.items) ? res.items : [];
+    communityEntries = rawItems.filter((item): item is HubModuleSummary => (
+      Boolean(item) && typeof item === 'object' &&
+      typeof item.slug === 'string' && item.slug.length > 0 &&
+      typeof item.title === 'string' &&
+      typeof item.authorHandle === 'string'
+    ));
     starredSlugs.clear();
-    for (const item of res.items) {
+    for (const item of communityEntries) {
       if (item.viewerStarred) starredSlugs.add(item.slug);
     }
     communityStatus = 'ready';
@@ -570,16 +576,23 @@ function buildCards(tabOverride?: BrowserTab): UnifiedCard[] {
 
   if (tab === 'community') {
     for (const cm of communityEntries) {
+      if (!cm || typeof cm.slug !== 'string' || typeof cm.title !== 'string') continue;
+      const ver = Number(cm.latestVersion) || 1;
+      const author = typeof cm.authorHandle === 'string' ? cm.authorHandle : 'unknown';
+      const license = typeof cm.license === 'string' ? cm.license : 'CC0-1.0';
+      const desc = typeof cm.description === 'string' ? cm.description : '';
+      const tags = Array.isArray(cm.tags) ? cm.tags.filter((t): t is string => typeof t === 'string') : [];
+      const stats = cm.stats && typeof cm.stats === 'object' ? cm.stats : null;
       cards.push({
-        id: `hub:${cm.slug}@v${cm.latestVersion}`,
-        pinId: `pin:hub:${cm.slug}@v${cm.latestVersion}`,
+        id: `hub:${cm.slug}@v${ver}`,
+        pinId: `pin:hub:${cm.slug}@v${ver}`,
         kind: 'community',
         title: cm.title,
-        subtitle: `by @${cm.authorHandle} · ${Number(cm.noteCount) || 0} notes · ★${Number(cm.starsCount) || 0}`,
-        badge: cm.license.replace('-1.0', '').replace('-4.0', ''),
+        subtitle: `by @${author} · ${Number(cm.noteCount) || 0} notes · ★${Number(cm.starsCount) || 0}`,
+        badge: license.replace('-1.0', '').replace('-4.0', ''),
         accent: 'rgba(56,189,248,0.85)',
-        searchText: `${cm.title} ${cm.description} ${cm.authorHandle} ${cm.tags.join(' ')}`.toLowerCase(),
-        note: cm.description + (cm.stats.heavyWarning ? ` [Heavy: ${cm.stats.maxPolyphony} max voices]` : ''),
+        searchText: `${cm.title} ${desc} ${author} ${tags.join(' ')}`.toLowerCase(),
+        note: desc + (stats?.heavyWarning ? ` [Heavy: ${Number(stats.maxPolyphony) || 0} max voices]` : ''),
         community: cm,
       });
     }
@@ -673,9 +686,13 @@ async function compileCardScore(card: UnifiedCard): Promise<{ score: InputScore;
   }
   if (card.progression) {
     const res = compileProgressionScore(card.progression, { tuning, commaMode, voicing, beatScale });
+    const closesOnTonic = card.progression.resolution === 'closed'
+      && card.progression.steps[card.progression.steps.length - 1]?.d === '1';
     const driftText = res.driftRatio
       ? `Comma drift: ${res.driftRatio} (${res.driftCents >= 0 ? '+' : ''}${res.driftCents}¢)`
-      : (tuning === 'tet-12' ? 'Exact irrational 2^(k/12)' : 'Return locked: 1/1 (0¢ drift)');
+      : (tuning === 'tet-12'
+        ? 'Exact irrational 2^(k/12)'
+        : (closesOnTonic ? 'Return locked: 1/1 (0¢ drift)' : (commaMode === 'pure-chain' ? 'Pure chain (0¢ offset)' : 'Tonic-anchored')));
     return {
       score: res.score,
       detailExtra: `Roots: ${res.rootChainLabels.join(' → ')}`,
@@ -797,12 +814,33 @@ async function insertCard(card: UnifiedCard): Promise<void> {
   }
 }
 
+async function safeAuditionCard(card: UnifiedCard): Promise<void> {
+  try {
+    const compiled = await compileCardScore(card);
+    if (!compiled) {
+      getPlayerBridge()?.notify(`Could not load "${card.title}" for audition.`, 'error');
+      return;
+    }
+    await auditionScore(card.id, compiled.score, getAnchorHz());
+  } catch (e) {
+    getPlayerBridge()?.notify(e instanceof Error ? e.message : `Audition blocked for "${card.title}".`, 'error');
+  }
+}
+
 async function openCardAsPiece(card: UnifiedCard): Promise<void> {
   const bridge = getPlayerBridge();
   if (!bridge) return;
   try {
     const compiled = await compileCardScore(card);
     if (!compiled) return;
+    if (!card.community) {
+      const existingNotes = bridge.getModule()?.notes ?? {};
+      const existingCount = Object.keys(existingNotes).filter((k) => Number(k) !== 0).length;
+      if (existingCount > 0 && typeof window !== 'undefined') {
+        const ok = window.confirm(`Replace your current workspace piece with "${card.title}"? (Undo will remain available during this session.)`);
+        if (!ok) return;
+      }
+    }
     recordRecentItem(card.id);
     if (card.community) {
       await bridge.loadScoreObject(compiled.score, card.title, {
@@ -1086,9 +1124,11 @@ function renderFooter(): void {
   if (card.progression) {
     const res = compileProgressionScore(card.progression, { tuning, commaMode, voicing, beatScale });
     extra = res.rootChainLabels.join(' → ');
+    const closesOnTonic = card.progression.resolution === 'closed'
+      && card.progression.steps[card.progression.steps.length - 1]?.d === '1';
     driftBadge = res.driftRatio
       ? `<span class="rmt-drift-pill warn">Drift ${escapeHtml(res.driftRatio)} (${res.driftCents >= 0 ? '+' : ''}${res.driftCents}¢)</span>`
-      : `<span class="rmt-drift-pill ok">${tuning === 'tet-12' ? 'Exact 2^(k/12)' : 'Locked 0¢'}</span>`;
+      : `<span class="rmt-drift-pill ok">${tuning === 'tet-12' ? 'Exact 2^(k/12)' : (closesOnTonic ? 'Locked 0¢' : (commaMode === 'pure-chain' ? 'Pure 0¢' : 'Anchored'))}</span>`;
   } else if (card.chord) {
     extra = colonRatioForChord(card.chord, tuning);
   }
@@ -1385,8 +1425,7 @@ function bindDrawerClickOnce(el: HTMLElement): void {
       const card = selectedCardId ? map.get(selectedCardId) : undefined;
       if (!card) return;
       if (target.dataset.foot === 'play') {
-        const compiled = await compileCardScore(card);
-        if (compiled) await auditionScore(card.id, compiled.score, getAnchorHz());
+        await safeAuditionCard(card);
         renderGridOnly();
       } else if (target.dataset.foot === 'pin') {
         const compiled = card.kind === 'community' ? await compileCardScore(card) : null;
@@ -1423,8 +1462,7 @@ function bindDrawerClickOnce(el: HTMLElement): void {
       await handleToggleStar(card.community);
     } else if (act === 'play') {
       e.stopPropagation();
-      const compiled = await compileCardScore(card);
-      if (compiled) await auditionScore(card.id, compiled.score, getAnchorHz());
+      await safeAuditionCard(card);
       renderGridOnly();
     } else if (act === 'pin') {
       e.stopPropagation();
@@ -1672,7 +1710,7 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('pointerup', onUp, true);
       window.removeEventListener('pointercancel', onCancel, true);
-      el.removeEventListener('lostpointercapture', onCancel);
+      el.removeEventListener('lostpointercapture', onLostCapture);
       window.removeEventListener('keydown', onKey, true);
       try { if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId); } catch {}
       el.classList.remove('dragging');
@@ -1858,10 +1896,15 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
       });
     };
 
+    // Ignore `lostpointercapture` bubbling up from child spans/badges under a touch pointer.
+    const onLostCapture = (ev: PointerEvent) => {
+      if (ev.target !== el) return;
+      onCancel(ev);
+    };
     window.addEventListener('pointermove', onMove, true);
     window.addEventListener('pointerup', onUp, true);
     window.addEventListener('pointercancel', onCancel, true);
-    el.addEventListener('lostpointercapture', onCancel);
+    el.addEventListener('lostpointercapture', onLostCapture);
     window.addEventListener('keydown', onKey, true);
   });
 }
@@ -1967,8 +2010,7 @@ async function renderInlineLibrarySearch(query: string): Promise<void> {
     if (!card) return;
     chip.querySelector<HTMLButtonElement>('[data-act="play"]')?.addEventListener('click', async (ev) => {
       ev.stopPropagation();
-      const compiled = await compileCardScore(card);
-      if (compiled) await auditionScore(card.id, compiled.score, getAnchorHz());
+      await safeAuditionCard(card);
       void renderInlineLibrarySearch(trimmed);
     });
     chip.querySelector<HTMLButtonElement>('[data-act="pin"]')?.addEventListener('click', async (ev) => {
@@ -2004,8 +2046,8 @@ export function initLibraryBrowserAndPins(): void {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isOpen) {
-      // Yield to any dialog modal (report, publish, mixer, export, MIDI wizard) stacked above the Library.
-      if (document.querySelector('.rmt-modal-backdrop.open')) return;
+      // Yield to any dialog modal or command palette stacked above the Library.
+      if (document.querySelector('.rmt-modal-backdrop.open, .rmt-pal-backdrop')) return;
       e.preventDefault();
       e.stopPropagation();
       closeLibraryBrowser();

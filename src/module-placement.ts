@@ -70,6 +70,7 @@ export interface ModulePlacementAnalysis {
   finalAnchorVal: ExactValue;
   finalAnchorOffsetVal: ExactValue;
   endPitchRatio: ExactValue;
+  resolvesToBase?: boolean;
   finalRootNoteId: number | null;
   noteCount: number;
   nonLinearTiming: boolean;
@@ -382,11 +383,21 @@ export async function analyzeModulePlacement(
   const sR = summarizeProbe(pRecv.entries, anchors);
   const sShift = summarizeProbe(pShift.entries, anchors);
   const shiftTen = new Fraction(10);
-  const timeShiftInvariant = p1.entries.size === 0 || (
+  let timeShiftInvariant = p1.entries.size === 0 || (
     X.equals(X.sub(sShift.minT, s1.minT), shiftTen) &&
     X.equals(X.sub(sShift.maxEnd, s1.maxEnd), shiftTen) &&
     X.equals(X.sub(sShift.finalAnchorT, s1.finalAnchorT), shiftTen)
   );
+  if (timeShiftInvariant) {
+    for (const [id, e1] of p1.entries) {
+      if (e1.start == null) continue;
+      const eS = pShift.entries.get(id);
+      if (!eS || eS.start == null || !X.equals(X.sub(eS.start, e1.start), shiftTen)) {
+        timeShiftInvariant = false;
+        break;
+      }
+    }
+  }
 
   const minTR = linearTimeFromProbes(s1.minT, s2.minT, s3.minT, sR.minT);
   const maxEndR = linearTimeFromProbes(s1.maxEnd, s2.maxEnd, s3.maxEnd, sR.maxEnd);
@@ -434,6 +445,7 @@ export async function analyzeModulePlacement(
     finalAnchorOffsetVal: faoRecv,
     timeShiftInvariant,
     endPitchRatio: s1.endPitchRatio,
+    resolvesToBase: anchors?.resolvesToBase === true,
     finalRootNoteId: sR.finalRootNoteId,
     noteCount: pRecv.entries.size,
     nonLinearTiming: minTR.nonLinear || maxEndR.nonLinear || spanR.nonLinear || faR.nonLinear,
@@ -786,7 +798,11 @@ export async function planModulePlacement(
     && pitchedCount === 1
     && parseAnchors(moduleData.anchors) === null;
   if (backward && pitchAnchor === 'resolve' && targetNoteId !== 0 && !targetIsMeasure) {
-    const ratio = analysis.endPitchRatio;
+    // Use the evaluated final root when landing directly onto the target chord; in `before` mode,
+    // phrases marked `resolvesToBase` (e.g. open ii–V cadences) resolve *toward* the target as 1/1.
+    const ratio = mode === 'land-on'
+      ? analysis.endPitchRatio
+      : (analysis.resolvesToBase ? (ONE as ExactValue) : analysis.endPitchRatio);
     if (!X.equals(ratio, ONE) && !X.isZero(ratio)) {
       const inv = X.div(ONE, ratio);
       if (inv.kind === 'approx' && ratio.kind !== 'approx') approxPitchFallback = true;

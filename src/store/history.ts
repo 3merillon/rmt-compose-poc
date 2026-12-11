@@ -223,10 +223,18 @@ export function moduleSnapshot(module: Pick<Module, 'createModuleJSON'> & Partia
   return { snapshot: module.createModuleJSON() };
 }
 
+let isHistoryBlocked: () => boolean = () => false;
+
+/** Prevent event-bus history captures and undo/redo while read-only sandbox preview is active. */
+export function setHistoryGuard(fn: () => boolean): void {
+  isHistoryBlocked = fn;
+}
+
 // EventBus wiring for decoupled integration
 try {
   eventBus.on('history:capture', (payload) => {
     try {
+      if (isHistoryBlocked()) return;
       // Accept either (label, snapshot) or just { snapshot } with default label.
       // snapshotStr (pre-serialized) is optional and preferred when present (dedupe).
       if (!payload || (payload.snapshot == null && payload.snapshotStr == null)) return;
@@ -239,6 +247,7 @@ try {
 
   eventBus.on('history:seedIfEmpty', (payload) => {
     try {
+      if (isHistoryBlocked()) return;
       if (!payload || (payload.snapshot == null && payload.snapshotStr == null)) return;
       const label = payload.label || 'Initial';
       history.seedIfEmpty({ label, snapshot: payload.snapshot, snapshotStr: payload.snapshotStr, version: payload.version });
@@ -248,10 +257,12 @@ try {
   });
 
   eventBus.on('history:undo', () => {
+    if (isHistoryBlocked()) return;
     try { history.undo(); } catch {}
   });
 
   eventBus.on('history:redo', () => {
+    if (isHistoryBlocked()) return;
     try { history.redo(); } catch {}
   });
 } catch {

@@ -307,7 +307,18 @@ export function openExportBridgeModal(): void {
   `;
   document.body.appendChild(overlay);
   exportModal = overlay;
-  const close = () => { overlay.remove(); exportModal = null; };
+  const onDocKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || !overlay.isConnected) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onDocKey, true);
+    overlay.remove();
+    exportModal = null;
+  };
+  document.addEventListener('keydown', onDocKey, true);
   const slug = () => (overlay.querySelector<HTMLInputElement>('[data-title]')?.value.trim() || 'rmt-composition').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase();
   const title = () => overlay.querySelector<HTMLInputElement>('[data-title]')?.value.trim() || 'RMT Composition';
 

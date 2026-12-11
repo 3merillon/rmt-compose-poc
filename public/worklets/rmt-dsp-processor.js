@@ -39,36 +39,41 @@ class RmtDspProcessor extends AudioWorkletProcessor {
   handleMessage(m) {
     const ex = this.exports;
     if (!ex || !m) return;
+    const numOr = (v, def) => {
+      if (v === undefined || v === null || v === '') return def;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : def;
+    };
     try {
       switch (m.type) {
         case 'noteOn':
           ex.dsp_note_on(
             m.id | 0,
             m.program | 0,
-            Number(m.freq) || 263,
-            Number(m.gain) || 0.25,
-            Number(m.pan) || 0,
-            Number(m.brightness ?? 0.75),
-            Number(m.attack ?? 0.005),
-            Number(m.release ?? 0.22),
-            Number(m.revSend ?? 0.25),
-            Number(m.dlySend ?? 0),
-            Number(m.vibDepth ?? 0),
-            Number(m.vibRate ?? 5.2),
-            Number(m.spectralPeriod ?? 2.0),
+            numOr(m.freq, 263),
+            numOr(m.gain, 0.25),
+            numOr(m.pan, 0),
+            numOr(m.brightness, 0.75),
+            numOr(m.attack, 0.005),
+            numOr(m.release, 0.22),
+            numOr(m.revSend, 0.25),
+            numOr(m.dlySend, 0),
+            numOr(m.vibDepth, 0),
+            numOr(m.vibRate, 5.2),
+            numOr(m.spectralPeriod, 2.0),
           );
           break;
         case 'noteOff':
           ex.dsp_note_off(m.id | 0);
           break;
         case 'space':
-          ex.dsp_set_space(m.preset | 0, Number(m.wet) || 0);
+          ex.dsp_set_space(m.preset | 0, numOr(m.wet, 0));
           break;
         case 'delay':
-          ex.dsp_set_delay(Number(m.timeSec) || 0.32, Number(m.feedback) || 0.28, Number(m.wet) || 0);
+          ex.dsp_set_delay(numOr(m.timeSec, 0.32), numOr(m.feedback, 0.28), numOr(m.wet, 0));
           break;
         case 'master':
-          ex.dsp_set_master(Number(m.gain ?? 0.9), Number(m.tiltDb ?? 0), Number(m.ceiling ?? 0.89125), Number(m.symAmount ?? 0.045));
+          ex.dsp_set_master(numOr(m.gain, 0.9), numOr(m.tiltDb, 0), numOr(m.ceiling, 0.89125), numOr(m.symAmount, 0.045));
           break;
         case 'panic':
           ex.dsp_panic();

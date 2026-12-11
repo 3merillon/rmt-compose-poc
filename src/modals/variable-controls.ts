@@ -12,6 +12,7 @@ import { eventBus } from '../utils/event-bus.ts';
 import { moduleSnapshot } from '../store/history.ts';
 import Fraction from 'fraction.js';
 import { getModule, setEvaluatedNotes, getInstrumentManager } from '../store/app-state.ts';
+import { getPlayerBridge } from '../store/player-bridge.ts';
 import { simplifyFrequency, simplifyDuration, simplifyStartTime, simplifyGeneric } from '../utils/simplify.ts';
 import { decompileToDSL, compileDSL } from '../dsl/index.ts';
 import { isIrrational, isApprox, toText as exactText, toNumber as exactToNumber } from '../value/exact.ts';
@@ -677,6 +678,10 @@ function buildInstrumentControl(value: InspectorRow, note: Note, externalFunctio
   select.addEventListener('change', showSave);
 
   saveButton.addEventListener('click', () => {
+    if (getPlayerBridge()?.getSandboxState?.()) {
+      getPlayerBridge()?.notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+      return;
+    }
     try {
       pauseIfPlaying();
       const moduleInstance = getModule();
@@ -709,6 +714,10 @@ function buildInstrumentControl(value: InspectorRow, note: Note, externalFunctio
     resetButton.style.backgroundColor = '#555';
     resetButton.style.marginTop = '5px';
     resetButton.addEventListener('click', () => {
+      if (getPlayerBridge()?.getSandboxState?.()) {
+        getPlayerBridge()?.notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+        return;
+      }
       try {
         pauseIfPlaying();
         const moduleInstance = getModule();
@@ -865,6 +874,10 @@ export function createVariableControls(key: string, value: InspectorRow, note: N
     // Raw editor (pass note and key for DSL conversion)
     const { rawDiv, rawInput, saveButton, showError, clearError } = buildRawEditor(value?.raw ?? '', note, key);
     saveButton.addEventListener('click', () => {
+      if (getPlayerBridge()?.getSandboxState?.()) {
+        showError('Sandbox preview is read-only — return to your piece or copy it first.');
+        return;
+      }
       try {
         clearError();
         pauseIfPlaying();

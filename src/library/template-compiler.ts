@@ -141,6 +141,17 @@ function semiToPythPair(semi: number): RatioPair {
   return [Number(r.n), Number(r.d)];
 }
 
+function isThreeSmoothPair(pair: RatioPair): boolean {
+  let a = Math.abs(Math.trunc(pair[0]));
+  let b = Math.abs(Math.trunc(pair[1]));
+  if (a <= 0 || b <= 0) return false;
+  while (a % 2 === 0) a /= 2;
+  while (a % 3 === 0) a /= 3;
+  while (b % 2 === 0) b /= 2;
+  while (b % 3 === 0) b /= 3;
+  return a === 1 && b === 1;
+}
+
 /** Replace wolf 5-limit fifths/fourths (40/27, 27/20) with pure 3/2 or 4/3 when chaining adjacent roots without an explicit `step.pure`. */
 function inferPureChainStep(anchoredStep: BigRatio): BigRatio {
   let octShift = 0;
@@ -312,7 +323,7 @@ export function compileProgressionScore(
         if (ratioToNumber(absRatio) >= 1.68) absRatio = shiftOctR(absRatio, -1);
         stepRatio = absRatio;
       } else if (commaMode === 'pure-chain') {
-        if (step.pure) {
+        if (step.pure && (tuning !== 'pyth-3' || isThreeSmoothPair(step.pure))) {
           stepRatio = mkR(step.pure[0], step.pure[1]);
         } else {
           let targetAnchored = pickDegreeRatio(step.d, tuning);
@@ -407,27 +418,35 @@ export function compileProgressionScore(
     prevStartExpr = `(${firstRef}.t + ${firstRef}.d)`;
   }
 
-  // Compute exact comma drift (only meaningful for rational tunings when returning to or closing on '1').
+  // Compute exact comma drift for rational tunings:
+  // - closed endings on degree '1': fold final root relative to 1/1;
+  // - pure-chain progressions: also compare the accumulated root against the tonic-anchored target
+  //   ratio for the final degree (or the return-by-2/3 into '1' on I..V loops) so drifting open/loop
+  //   phrases like flm-zimmer never report "Locked 0¢".
   let driftCents = 0;
   let driftRatio: string | null = null;
+  const foldOctaveDelta = (ratio: BigRatio): BigRatio => {
+    let f = ratio;
+    while (ratioToNumber(f) > Math.SQRT2) f = shiftOctR(f, -1);
+    while (ratioToNumber(f) < Math.SQRT1_2) f = shiftOctR(f, 1);
+    return f;
+  };
   if (tuning !== 'tet-12' && prog.steps.length > 0) {
     const lastStep = prog.steps[prog.steps.length - 1];
     if (lastStep.d === '1' && prog.resolution === 'closed') {
-      // Fold to nearest octave around 1/1.
-      let folded = prevAbsRatio;
-      while (ratioToNumber(folded) > Math.SQRT2) folded = shiftOctR(folded, -1);
-      while (ratioToNumber(folded) < Math.SQRT1_2) folded = shiftOctR(folded, 1);
+      const folded = foldOctaveDelta(prevAbsRatio);
       if (folded.n !== folded.d) {
         driftRatio = ratioStr(folded);
         driftCents = ratioToCents(folded);
       }
-    } else if (prog.resolution === 'loop' && commaMode === 'pure-chain' && prog.steps[0].d === '1' && lastStep.d === '5') {
-      let returned = mulR(prevAbsRatio, mkR(2, 3));
-      while (ratioToNumber(returned) > Math.SQRT2) returned = shiftOctR(returned, -1);
-      while (ratioToNumber(returned) < Math.SQRT1_2) returned = shiftOctR(returned, 1);
-      if (returned.n !== returned.d) {
-        driftRatio = ratioStr(returned);
-        driftCents = ratioToCents(returned);
+    } else if (commaMode === 'pure-chain') {
+      const rawDelta = (prog.resolution === 'loop' && prog.steps[0].d === '1' && lastStep.d === '5')
+        ? mulR(prevAbsRatio, mkR(2, 3))
+        : divR(prevAbsRatio, pickDegreeRatio(lastStep.d, tuning));
+      const folded = foldOctaveDelta(rawDelta);
+      if (folded.n !== folded.d) {
+        driftRatio = ratioStr(folded);
+        driftCents = ratioToCents(folded);
       }
     }
   }

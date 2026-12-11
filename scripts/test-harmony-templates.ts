@@ -143,6 +143,24 @@ for (const shape of CHORD_SHAPES) {
 for (const prog of PROGRESSION_CATALOG) {
   const numCount = prog.numerals.split(/[–—]/).length;
   assert.equal(numCount, prog.steps.length, `${prog.id}: numeral count (${numCount}) != step count (${prog.steps.length}) [${prog.numerals}]`);
+  const all12Tone = prog.steps.every((st) => Boolean(CHORD_SHAPES.find((c) => c.id === st.s)?.tet12));
+  if (all12Tone) {
+    const pythPure = compileProgressionScore(prog, { tuning: 'pyth-3', commaMode: 'pure-chain' });
+    const pMod = await Module.loadFromJSON(pythPure.score);
+    pMod.evaluateModule();
+    const pBase = pMod.baseNote.getExactVariable('frequency')!;
+    for (const n of Object.values(pMod.notes)) {
+      if (n.id === 0) continue;
+      const rel = X.div(n.getExactVariable('frequency')!, pBase);
+      assert.ok(!X.isIrrational(rel) && !X.isApprox(rel), `${prog.id} pyth-3 pure-chain note ${n.id} must be rational`);
+      assert.ok(isThreeSmooth(rel.n) && isThreeSmooth(rel.d), `${prog.id} pyth-3 pure-chain note ${n.id} left 3-limit: ${rel.n}/${rel.d}`);
+    }
+  }
+}
+const zimmer = PROGRESSION_CATALOG.find((p) => p.id === 'flm-zimmer');
+if (zimmer) {
+  const zPure = compileProgressionScore(zimmer, { tuning: 'ji-5', commaMode: 'pure-chain' });
+  assert.ok(zPure.driftRatio !== null, 'Expected flm-zimmer in pure-chain mode to report non-zero comma drift');
 }
 
 console.log(`  ✓ ${chordBuilds} chord variants + ${voicingChecks} 12-TET/BP voicings + 3-limit Pythagorean checks passed`);

@@ -9,6 +9,8 @@ import {
   sanitizePlainText,
   validateAndCanonicalizeScore,
 } from '../worker/src/validator.ts';
+import { checkScoreExactBudget } from '../src/library/remote-client.ts';
+import { Module } from '../src/module.ts';
 import workerApp, {
   buildSessionCookie,
   getAllowedOrigins,
@@ -409,7 +411,87 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   // Half-configured Turnstile returns 503 on /health
   const halfHealth = await workerApp.fetch(new Request('https://hub.rmt.world/api/v1/health'), { ...env, TURNSTILE_SECRET: 'dummy-test-value', TURNSTILE_SITE_KEY: '' });
   assert.equal(halfHealth.status, 503);
-  console.log('  ✓ 17. H3 atomic rate-limit, M1 OAuth cookie binding, M3 clamping/deep-JSON CORS, Max-Age, and Turnstile half-config verified');
+  assert.equal(halfHealth.headers.get('Strict-Transport-Security'), 'max-age=31536000; includeSubDomains');
+  console.log('  ✓ 17. H3 atomic rate-limit, M1 OAuth cookie binding, M3 clamping/deep-JSON CORS, Max-Age, HSTS, and Turnstile half-config verified');
+}
+
+// 18. Round-2 H2 irrational exact-budget bypasses rejected instantaneously in both Worker and client
+{
+  const makeScore = (notes: Array<{ id: number; frequency: string }>) => ({
+    baseNote: { startTime: '0', duration: '1', frequency: '263' },
+    notes: notes.map((n) => ({ id: n.id, startTime: 'base.t', duration: 'base.d', frequency: n.frequency })),
+  });
+  const hostile = [
+    makeScore([{ id: 1, frequency: 'base.f * (((10001/10000)^(1/2))^146)^146' }]),
+    makeScore([{ id: 1, frequency: 'base.f * ((((10001/10000)^(1/2))^146)^146)^2' }]),
+    makeScore([
+      { id: 1, frequency: '1 + 2^(1/2)/1000000' },
+      { id: 2, frequency: '[1].f^8' },
+      { id: 3, frequency: '[2].f^8' },
+      { id: 4, frequency: '[3].f^8' },
+      { id: 5, frequency: '[4].f^8' },
+    ]),
+    makeScore([{ id: 1, frequency: 'base.f * 2^(1/999983) * 2^(1/999979) * 2^(1/999961) * 2^(1/999959)' }]),
+    makeScore([{ id: 1, frequency: '(((((((2)^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2)' }]),
+  ];
+  const t0 = performance.now();
+  for (const [idx, s] of hostile.entries()) {
+    const srv = validateAndCanonicalizeScore(JSON.stringify(s));
+    assert.equal(srv.ok, false, `Worker unexpectedly accepted hostile H2 case #${idx}`);
+    const cli = checkScoreExactBudget(s);
+    assert.equal(cli.ok, false, `Client unexpectedly accepted hostile H2 case #${idx}`);
+  }
+  assert.ok(performance.now() - t0 < 500, 'Hostile H2 checks should reject in well under 500 ms');
+
+  // Positive: 500-note chained 12-TET melody, 20 nested parens, and 70-term sum pass both validators
+  const melody = makeScore(
+    Array.from({ length: 500 }, (_, i) => ({
+      id: i + 1,
+      frequency: i === 0 ? 'base.f * 2^(1/12)' : `[${i}].f * 2^(1/12)`,
+    })),
+  );
+  assert.equal(validateAndCanonicalizeScore(JSON.stringify(melody)).ok, true, '500-note 12-TET melody should pass Worker');
+  assert.equal(checkScoreExactBudget(melody).ok, true, '500-note 12-TET melody should pass client');
+
+  const parensExpr = '('.repeat(20) + '5/4' + ')'.repeat(20);
+  const parensScore = makeScore([{ id: 1, frequency: `base.f * ${parensExpr}` }]);
+  assert.equal(validateAndCanonicalizeScore(JSON.stringify(parensScore)).ok, true, '20 nested parens should pass Worker');
+  assert.equal(checkScoreExactBudget(parensScore).ok, true, '20 nested parens should pass client');
+
+  const sum70 = Array.from({ length: 70 }, () => '1').join(' + ');
+  const sumScore = makeScore([{ id: 1, frequency: sum70 }]);
+  assert.equal(validateAndCanonicalizeScore(JSON.stringify(sumScore)).ok, true, '70-term sum should pass Worker');
+  assert.equal(checkScoreExactBudget(sumScore).ok, true, '70-term sum should pass client');
+
+  // Trivial equivalence canonical folding (M4)
+  const variants = ['base.f * (5/4)', 'base.f * (10/8)', 'base.f * 1.25', 'base.f * (1 * (5/4))', 'base.f * ((5/4) / 1)', 'base.f * --(5/4)'];
+  const canons = new Set<string>();
+  for (const expr of variants) {
+    const r = validateAndCanonicalizeScore(JSON.stringify(makeScore([{ id: 1, frequency: expr }])));
+    assert.equal(r.ok, true, `Variant failed: ${expr}`);
+    canons.add(r.canonicalJson);
+  }
+  assert.equal(canons.size, 1, `Expected all trivial variants to share one canonical form, got ${[...canons].join(' | ')}`);
+
+  // Module serialization retains mix, anchors, and per-note expression metadata (New #5)
+  const richScore = {
+    baseNote: { startTime: '0', duration: '1', frequency: '263' },
+    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f * (5/4)', pan: -0.35, brightness: 0.42, vibrato: 0.15, articulation: 'legato', voice: 'lead' }],
+    anchors: { landOnNoteId: 1, endPitchNoteId: 1, resolvesToBase: true },
+    mix: { reverbWet: 0.6, delayWet: 0.2 },
+  };
+  const mod = await Module.loadFromJSON(richScore);
+  const serializedObj = mod.createModuleJSON();
+  const serializedStr = mod.createModuleJSONString();
+  assert.equal(serializedStr, JSON.stringify(serializedObj));
+  assert.equal(serializedObj.notes[0].pan, -0.35);
+  assert.equal(serializedObj.notes[0].brightness, 0.42);
+  assert.equal(serializedObj.notes[0].vibrato, 0.15);
+  assert.equal(serializedObj.notes[0].articulation, 'legato');
+  assert.equal(serializedObj.notes[0].voice, 'lead');
+  assert.equal(serializedObj.mix?.reverbWet, 0.6);
+  assert.equal(serializedObj.anchors?.resolvesToBase, true);
+  console.log('  ✓ 18. H2 irrational bypasses blocked, 12-TET/paren/sum parity verified, trivial M4 folds hashed equally, Module serializes mix/anchors/v3Meta');
 }
 
 console.log('\nAll community hub security tests passed.');

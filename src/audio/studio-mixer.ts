@@ -160,9 +160,11 @@ function applyInstrumentToPiece(name: string): void {
 }
 
 function syncMixToScoreAndDsp(): void {
-  const mod = getPlayerBridge()?.getModule();
-  if (mod) {
+  const bridge = getPlayerBridge();
+  const mod = bridge?.getModule();
+  if (mod && !bridge?.getSandboxState?.()) {
     (mod as unknown as { mix?: ScoreMixState }).mix = structuredClone(mixState);
+    eventBus.emit('score:mutated', { reason: 'mix' });
   }
   pushMixToWorklet(mixState, sympatheticAmount);
 }

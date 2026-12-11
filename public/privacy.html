@@ -57,7 +57,7 @@
       <h2>3. Infrastructure &amp; third-party services</h2>
       <ul>
         <li><strong>Vercel:</strong> Hosts the static web application (<code>rmt.world</code>) and documentation (<code>docs.rmt.world</code>), processing standard HTTP access metadata.</li>
-        <li><strong>Cloudflare:</strong> Provides DNS for <code>rmt.world</code>, hosts the Community Library Hub API (<code>hub.rmt.world</code>) via Workers and D1, and supplies Turnstile verification during module upload. Worker invocation logging is disabled and query strings are redacted in observability settings.</li>
+        <li><strong>Cloudflare:</strong> Provides DNS for <code>rmt.world</code>, hosts the Community Library Hub API (<code>hub.rmt.world</code>) via Workers and D1, and supplies Turnstile verification during module upload. Worker invocation logging is disabled, structured event logs record only opaque internal account IDs and action metadata (no OAuth tokens or secrets), and 20% trace sampling runs with query-string redaction enabled.</li>
         <li><strong>Google Fonts:</strong> The web app stylesheet fetches font files from Google Fonts to render interface typography.</li>
       </ul>
     </section>

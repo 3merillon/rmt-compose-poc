@@ -14,6 +14,8 @@ type VariablesProxy = Partial<Record<ExpressionName, () => Fraction | null>> &
 type VariablesTarget = { [NOTE_OF]: Note; [FNS_OF]?: Map<string, () => Fraction | null> };
 export interface SavedNoteText {
   id: number; text: string; color: unknown; instrument: string | null; measure: boolean; timeSignature?: string | null;
+  v3Meta?: Partial<ScoreFields>;
+  pan?: number; brightness?: number; vibrato?: number; articulation?: string; voice?: string;
   s0: string | null; s1: string | null; s2: string | null; s3: string | null;
   s4: string | null; s5: string | null;
 }

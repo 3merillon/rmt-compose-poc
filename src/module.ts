@@ -1,5 +1,5 @@
 import type { BinaryExpression } from './binary-note.ts';
-import { isInputScore, type ExpressionName, type InputFields, type EvaluationCache, type Score, type ScoreFields, type ScoreNote } from './model-types.ts';
+import { isInputScore, isRecord, type ExpressionName, type InputFields, type EvaluationCache, type ModuleAnchors, type Score, type ScoreFields, type ScoreMixState, type ScoreNote } from './model-types.ts';
 import type { PagedSnapshot } from './store/snapshot-pages.ts';
 import type { RelationName } from './dependency-graph.ts';
 interface TimingSummary {
@@ -55,6 +55,11 @@ export function getDefaultInstrument() {
 // dependents are already dirty
 const NO_DEPENDENTS: readonly number[] = [];
 
+function getNoteV3Meta(note: Note): Partial<ScoreFields> | undefined {
+  const meta = (note as unknown as { v3Meta?: unknown }).v3Meta;
+  return isRecord(meta) ? (meta as Partial<ScoreFields>) : undefined;
+}
+
 /** A note (not the BaseNote) as saved in the module JSON. */
 function noteJSON(note: Note): ScoreNote {
   const noteObj: ScoreNote = { id: note.id };
@@ -69,6 +74,14 @@ function noteJSON(note: Note): ScoreNote {
   if (note.properties.measure) {
     noteObj.measure = true;
     if (note.properties.timeSignature) noteObj.timeSignature = note.properties.timeSignature;
+  }
+  const meta = getNoteV3Meta(note);
+  if (meta) {
+    if (typeof meta.pan === 'number' && Number.isFinite(meta.pan)) noteObj.pan = meta.pan;
+    if (typeof meta.brightness === 'number' && Number.isFinite(meta.brightness)) noteObj.brightness = meta.brightness;
+    if (typeof meta.vibrato === 'number' && Number.isFinite(meta.vibrato)) noteObj.vibrato = meta.vibrato;
+    if (typeof meta.articulation === 'string' && meta.articulation) noteObj.articulation = meta.articulation;
+    if (typeof meta.voice === 'string' && meta.voice) noteObj.voice = meta.voice;
   }
   return noteObj;
 }
@@ -101,9 +114,12 @@ const byFields = (s: string | null) => s === null || (typeof s === 'string' && s
 function noteJSONText(note: Note) {
   const props = note.properties;
   const ex = note.expressions;
+  const meta = getNoteV3Meta(note);
   const kept = note._savedJSON;
   if (kept && kept.id === note.id && kept.color === props.color &&
       kept.instrument === props.instrument && kept.measure === props.measure && kept.timeSignature === props.timeSignature &&
+      kept.v3Meta === meta && kept.pan === meta?.pan && kept.brightness === meta?.brightness &&
+      kept.vibrato === meta?.vibrato && kept.articulation === meta?.articulation && kept.voice === meta?.voice &&
       keptSource(ex.startTime) === kept.s0 && keptSource(ex.duration) === kept.s1 &&
       keptSource(ex.frequency) === kept.s2 && keptSource(ex.amplitude) === kept.s3 &&
       keptSource(ex.attack) === kept.s4 && keptSource(ex.release) === kept.s5) {
@@ -116,6 +132,12 @@ function noteJSONText(note: Note) {
     instrument: props.instrument,
     measure: props.measure,
     timeSignature: props.timeSignature,
+    v3Meta: meta,
+    pan: meta?.pan,
+    brightness: meta?.brightness,
+    vibrato: meta?.vibrato,
+    articulation: meta?.articulation,
+    voice: meta?.voice,
     s0: keptSource(ex.startTime), s1: keptSource(ex.duration), s2: keptSource(ex.frequency),
     s3: keptSource(ex.amplitude), s4: keptSource(ex.attack), s5: keptSource(ex.release)
   };
@@ -131,6 +153,8 @@ export class Module {
   declare notes: Record<string, Note>;
   declare nextId: number;
   declare baseNote: Note;
+  declare anchors?: ModuleAnchors;
+  declare mix?: ScoreMixState;
   declare _dependencyGraph: DependencyGraph;
   declare _depsRegGeneration: number;
   declare _binaryEvaluator: BinaryEvaluator;
@@ -1016,6 +1040,16 @@ export class Module {
       if (noteId <= previousId) moduleInstance._canPatchHistory = false;
       previousId = noteId;
       const note = new Note(noteId, variables);
+      const v3Meta: Partial<ScoreFields> = {};
+      if (typeof noteData.pan === 'number' && Number.isFinite(noteData.pan)) v3Meta.pan = noteData.pan;
+      if (typeof noteData.brightness === 'number' && Number.isFinite(noteData.brightness)) v3Meta.brightness = noteData.brightness;
+      if (typeof noteData.vibrato === 'number' && Number.isFinite(noteData.vibrato)) v3Meta.vibrato = noteData.vibrato;
+      if (typeof noteData.articulation === 'string' && noteData.articulation) v3Meta.articulation = noteData.articulation;
+      if (typeof noteData.voice === 'string' && noteData.voice) v3Meta.voice = noteData.voice;
+      if (Object.keys(v3Meta).length > 0) {
+        (note as unknown as { v3Meta?: Partial<ScoreFields> }).v3Meta = v3Meta;
+        moduleInstance._canPatchHistory = false;
+      }
       note.module = moduleInstance;
       moduleInstance.notes[noteId] = note;
 
@@ -1035,6 +1069,13 @@ export class Module {
       if (pinned.length) {
         console.info(`[RMT] Instruments now follow the start time; kept the instrument of ${pinned.length} note(s) as before: ${pinned.slice(0, 20).join(', ')}${pinned.length > 20 ? ', …' : ''}`);
       }
+    }
+
+    if (isRecord(data.anchors)) {
+      moduleInstance.anchors = structuredClone(data.anchors) as ModuleAnchors;
+    }
+    if (isRecord(data.mix)) {
+      moduleInstance.mix = structuredClone(data.mix) as ScoreMixState;
     }
 
     // Mark all notes dirty for initial evaluation using invalidateAll for clean slate
@@ -1068,7 +1109,10 @@ export class Module {
     notesArray.sort((a, b) => a.id - b.id);
 
     // Saved under the start-time instrument rule: loading it again migrates nothing.
-    return { baseNote, notes: notesArray, instrumentRule: INSTRUMENT_RULE } satisfies Score;
+    const out: Score = { baseNote, notes: notesArray, instrumentRule: INSTRUMENT_RULE };
+    if (this.anchors !== undefined) out.anchors = this.anchors;
+    if (this.mix !== undefined) out.mix = this.mix;
+    return out;
   }
 
   /**
@@ -1094,9 +1138,12 @@ export class Module {
     for (let i = 0; i < entries.length; i++) texts[i] = entries[i].text;
 
     // The frame around the notes, with the same keys in the same order as
-    // createModuleJSON(): baseNote, notes, instrumentRule
+    // createModuleJSON(): baseNote, notes, instrumentRule[, anchors][, mix]
     const head = JSON.stringify({ baseNote: this._baseNoteJSON() });
-    const tail = JSON.stringify({ instrumentRule: INSTRUMENT_RULE });
+    const tailObj: Record<string, unknown> = { instrumentRule: INSTRUMENT_RULE };
+    if (this.anchors !== undefined) tailObj.anchors = this.anchors;
+    if (this.mix !== undefined) tailObj.mix = this.mix;
+    const tail = JSON.stringify(tailObj);
     return head.slice(0, -1) + ',"notes":[' + texts.join(',') + ']' +
       (tail === '{}' ? '' : ',' + tail.slice(1, -1)) + '}';
   }
@@ -1105,6 +1152,11 @@ export class Module {
   // captures from arbitrary callers take a complete checkpoint instead. Public
   // createModuleJSONString() also accepts direct edits to the exposed fields.
   historySnapshot(tracked: boolean | number[] = false) {
+    if (this.anchors !== undefined || this.mix !== undefined) {
+      this._historyVersion = null;
+      this._canPatchHistory = false;
+      return { snapshotStr: this.createModuleJSONString() };
+    }
     const prior = this._historyVersion;
     const partial = tracked && prior && this._historyIds && !this._untrackedProperties;
     let ids;
@@ -1136,8 +1188,10 @@ export class Module {
       const note = this.notes[id];
       if (!note) return undefined;
       const { color, instrument, measure } = note.properties;
-      if (!isPrimitive(color) || !isPrimitive(instrument) || !isPrimitive(measure)) this._untrackedProperties = true;
-      if (note.parentId !== undefined || note.properties.repeat !== undefined ||
+      if (!isPrimitive(color) || !isPrimitive(instrument) || !isPrimitive(measure) || getNoteV3Meta(note) !== undefined) {
+        this._untrackedProperties = true;
+      }
+      if (note.parentId !== undefined || note.properties.repeat !== undefined || getNoteV3Meta(note) !== undefined ||
           (color !== null && !color) || (instrument !== null && !instrument)) this._canPatchHistory = false;
       return JSON.stringify(noteJSON(note));
     };

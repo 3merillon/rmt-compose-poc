@@ -10,6 +10,8 @@ import {
   planModulePlacement,
   applyPlacementPlan,
 } from '../src/module-placement.ts';
+import { PROGRESSION_CATALOG } from '../src/library/harmony-templates.ts';
+import { compileProgressionScore } from '../src/library/template-compiler.ts';
 
 async function loadScore(json: unknown): Promise<Module> {
   const prev = console.info;
@@ -233,6 +235,52 @@ assert.equal(isBackwardDropMode('after'), false);
   assert.equal(analysis.nonLinearTiming, false);
   assert.equal(analysis.maxEnd.kind, 'affine');
   console.log('  ✓ 10. affine timing probe tracks mixed literal + base.d expressions');
+}
+
+// 11. Open cadence `cad-ii-v-open` in `before` mode resolves *into* target pitch (225, 300 -> 200 Hz),
+// while `land-on` lands its final V chord directly onto target pitch (200 Hz).
+{
+  const openCad = PROGRESSION_CATALOG.find((p) => p.id === 'cad-ii-v-open')!;
+  const compiled = compileProgressionScore(openCad, { tuning: 'ji-5', commaMode: 'tonic-anchored' });
+  const hostBefore = await loadScore({
+    baseNote: { frequency: '200', startTime: '0', duration: '1' },
+    notes: [{ id: 1, startTime: 'base.t + base.d * 8', duration: 'base.d * 2', frequency: 'base.f' }],
+  });
+  const beforePlan = await planModulePlacement(hostBefore, 1, compiled.score, { mode: 'before', pitchAnchor: 'resolve' });
+  assert.equal(beforePlan.ok, true);
+  const addedBefore = applyPlacementPlan(hostBefore, beforePlan);
+  const vRootOffset = ((compiled.score.anchors as { endPitchNoteId?: number } | undefined)?.endPitchNoteId ?? 4) - 1;
+  const beforeRoots = [
+    X.toNumber(hostBefore.notes[addedBefore[0]].getExactVariable('frequency')),
+    X.toNumber(hostBefore.notes[addedBefore[vRootOffset]].getExactVariable('frequency')),
+  ];
+  assert.ok(Math.abs(beforeRoots[0] - 225) < 1e-6 && Math.abs(beforeRoots[1] - 300) < 1e-6, `Expected before roots [225, 300], got ${JSON.stringify(beforeRoots)}`);
+
+  const hostLand = await loadScore({
+    baseNote: { frequency: '200', startTime: '0', duration: '1' },
+    notes: [{ id: 1, startTime: 'base.t + base.d * 8', duration: 'base.d * 2', frequency: 'base.f' }],
+  });
+  const landPlan = await planModulePlacement(hostLand, 1, compiled.score, { mode: 'land-on', pitchAnchor: 'resolve', omitFinalRoot: false });
+  assert.equal(landPlan.ok, true);
+  const addedLand = applyPlacementPlan(hostLand, landPlan);
+  const landFinalHz = X.toNumber(hostLand.notes[addedLand[vRootOffset]].getExactVariable('frequency'));
+  assert.ok(Math.abs(landFinalHz - 200) < 1e-6, `Expected land-on final root 200 Hz, got ${landFinalHz}`);
+  console.log('  ✓ 11. open cadence cad-ii-v-open before-mode resolves toward 200 Hz (225, 300) and land-on lands on 200 Hz');
+}
+
+// 12. Per-note base.t shift-invariance probe detects an unanchored middle note.
+{
+  const midFixed = {
+    baseNote: { frequency: '200', startTime: '0', duration: '1' },
+    notes: [
+      { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f' },
+      { id: 2, startTime: '1', duration: 'base.d', frequency: 'base.f * (5/4)' },
+      { id: 3, startTime: 'base.t + base.d * 4', duration: 'base.d', frequency: 'base.f * (3/2)' },
+    ],
+  };
+  const analysis = await analyzeModulePlacement(midFixed, new Fraction(1));
+  assert.equal(analysis.timeShiftInvariant, false, 'Expected mid-module fixed startTime to fail timeShiftInvariant');
+  console.log('  ✓ 12. per-note base.t shift-invariance probe catches unanchored mid-module note');
 }
 
 console.log('\nAll backward drop placement checks passed.');

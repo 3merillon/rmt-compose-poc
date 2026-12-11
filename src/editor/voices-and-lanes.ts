@@ -76,7 +76,18 @@ function toggleVoicesModal(force?: boolean): void {
   document.body.appendChild(overlay);
   voiceModal = overlay;
 
-  const close = () => { overlay.remove(); voiceModal = null; };
+  const onDocKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || !overlay.isConnected) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onDocKey, true);
+    overlay.remove();
+    voiceModal = null;
+  };
+  document.addEventListener('keydown', onDocKey, true);
   overlay.addEventListener('click', (e) => { if (e.target === overlay || (e.target as HTMLElement).closest('[data-close]')) close(); });
 
   overlay.querySelectorAll<HTMLButtonElement>('[data-vact]').forEach((btn) => {
@@ -151,7 +162,9 @@ function readLaneValue(noteId: number, lane: typeof activeLane): number {
 }
 
 function writeLaneValue(noteId: number, lane: typeof activeLane, val: number): void {
-  const mod = getPlayerBridge()?.getModule();
+  const bridge = getPlayerBridge();
+  if (bridge?.getSandboxState?.()) return;
+  const mod = bridge?.getModule();
   const n = mod?.getNoteById(noteId);
   if (!n) return;
   const { min, max } = laneBounds(lane);

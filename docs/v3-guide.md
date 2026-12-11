@@ -53,7 +53,7 @@ Press **`M`** (or open **Studio Mixer & Bounce…** from the `+` menu) to shape 
 Open **Import MIDI / Scala…** or **Export DAW / Tuning / WAV…** from the `+` menu:
 
 - **Import MIDI / MPE:** handles Type 0/1 SMF ticks and SMPTE timecode headers, integrates multi-tempo maps, preserves channel 10 in MPE streams, avoids cumulative offset drift when **Preserve micro-timing** is active, and translates notes into **Adaptive JI**, **12-TET**, or **MPE rational** expressions with A/B audition.
-- **Import & export tunings:** Scala `.scl` (exact integer ratios preserved verbatim), Scala `.kbm`, AnaMark `.tun` v2, and MIDI Tuning Standard (MTS) Single-Program Bulk Tuning Dump `.syx`.
+- **Tuning files:** import and export Scala `.scl` (exact integer ratios preserved verbatim), and export Scala `.kbm`, AnaMark `.tun` v2, and MIDI Tuning Standard (MTS) Single-Program Bulk Tuning Dump `.syx`.
 - **DAW & notation export:** MIDI Type 1 with pitch bends, MPE, MIDI 2.0 Clip File (`SMF2CLIP`) with non-colliding per-note indices and Pitch 7.9 tuning, Bitwig/Studio One `.dawproject`, voice-separated tied MusicXML 4.0, and portable `.rmt.zip` bundles (with optional `.rmtb` binary).
 
 ## Community Hub, Sandbox Preview & Moderation

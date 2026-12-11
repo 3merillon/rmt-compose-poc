@@ -112,7 +112,19 @@ export function openCommandPalette(): void {
   `;
   document.body.appendChild(overlay);
   palBackdrop = overlay;
-  const close = () => { overlay.remove(); palBackdrop = null; };
+  const onDocKey = (e: KeyboardEvent) => {
+    if (!overlay.isConnected) { document.removeEventListener('keydown', onDocKey, true); return; }
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onDocKey, true);
+    overlay.remove();
+    palBackdrop = null;
+  };
+  document.addEventListener('keydown', onDocKey, true);
   const input = overlay.querySelector<HTMLInputElement>('input')!;
   const listEl = overlay.querySelector<HTMLElement>('.rmt-pal-list')!;
   let activeIdx = 0;
@@ -139,7 +151,7 @@ export function openCommandPalette(): void {
 
   input.addEventListener('input', () => { activeIdx = 0; render(); });
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); activeIdx = (activeIdx + 1) % Math.max(1, visible.length); render(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); activeIdx = (activeIdx - 1 + visible.length) % Math.max(1, visible.length); render(); }
     else if (e.key === 'Enter' && visible[activeIdx]) { e.preventDefault(); const cmd = visible[activeIdx]; close(); cmd.run(); }

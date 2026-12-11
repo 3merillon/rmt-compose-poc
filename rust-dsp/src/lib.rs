@@ -18,7 +18,7 @@ const MAX_VOICES: usize = 96;
 const MAX_BLOCK: usize = 512;
 const MAX_DELAY: usize = 48_000; // 1 s @ 48 kHz
 const FDN_LEN: [usize; 4] = [1487, 1823, 2179, 2633];
-const WG_MAX: usize = 2048;
+const WG_MAX: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct Voice {
@@ -170,24 +170,43 @@ fn finite_clamp_f64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
     if v.is_finite() { v.clamp(lo, hi) } else { fallback }
 }
 
-/// Phase-delay compensated Karplus-Strong delay period (in samples) for the
-/// 1-pole loop low-pass filter `H(z) = damp / (1 - (1 - damp) * z^-1)`.
+/// Phase-delay compensated Karplus-Strong delay period (in samples) solved on the
+/// decaying modal pole `z = r * exp(j * omega)` of the 1-pole loop low-pass filter
+/// `H(z) = damp / (1 - (1 - damp) * z^-1)` and linear fractional-delay tap.
 #[inline]
-fn ks_compensated_period(sr: f64, freq: f64, brightness: f32) -> f64 {
+fn ks_compensated_period(sr: f64, freq: f64, brightness: f32, decay: f64) -> f64 {
     let damp = (0.22 + 0.55 * brightness) as f64;
     let a = 1.0 - damp;
     let omega = TAU * freq / sr;
-    let lp_delay = if omega > 1.0e-6 {
-        (a * omega.sin()).atan2(1.0 - a * omega.cos()) / omega
-    } else {
-        a / (1.0 - a)
-    };
-    let mut period = (sr / freq - lp_delay).clamp(4.0, (WG_MAX - 3) as f64);
-    if omega > 1.0e-4 {
-        // Compensate the residual phase error of linear fractional-delay interpolation at high frequencies.
-        let frac = period - period.floor();
-        let lin_delay = (frac * omega.sin()).atan2((1.0 - frac) + frac * omega.cos()) / omega;
-        period = (period - (lin_delay - frac)).clamp(4.0, (WG_MAX - 3) as f64);
+    let max_p = (WG_MAX - 3) as f64;
+    if omega <= 1.0e-5 {
+        return (sr / freq - a / (1.0 - a)).clamp(4.0, max_p);
+    }
+    let cos_w = omega.cos();
+    let sin_w = omega.sin();
+    let n_ideal = sr / freq;
+    let mut r = 1.0_f64;
+    let mut period = n_ideal.clamp(4.0, max_p);
+    for _ in 0..8 {
+        let ar = (a / r).min(0.9999);
+        let h_re = 1.0 - ar * cos_w;
+        let h_im = ar * sin_w;
+        let h_mag = damp / (h_re * h_re + h_im * h_im).sqrt().max(1.0e-9);
+        let lp_delay = h_im.atan2(h_re) / omega;
+        let rem = (n_ideal - lp_delay).clamp(4.0, max_p);
+        let pi = rem.floor();
+        let phi = (rem - pi) * omega;
+        let sp = phi.sin();
+        let swp = (omega - phi).sin();
+        let denom = r * sp + swp;
+        let frac = if denom.abs() > 1.0e-12 { (r * sp / denom).clamp(0.0, 0.999999) } else { rem - pi };
+        let fr = frac / r;
+        let l_re = (1.0 - frac) + fr * cos_w;
+        let l_im = fr * sin_w;
+        let l_mag = (l_re * l_re + l_im * l_im).sqrt().max(1.0e-9);
+        period = (pi + frac).clamp(4.0, max_p);
+        let loop_gain = (decay * h_mag * l_mag).clamp(0.02, 1.0);
+        r = loop_gain.powf(1.0 / pi.max(1.0)).clamp(0.75, 1.0);
     }
     period
 }
@@ -335,7 +354,7 @@ impl DspEngine {
         if program == 5 {
             wg_slot = (self.next_wg % 24) as u8;
             self.next_wg = self.next_wg.wrapping_add(1);
-            let pi = ks_compensated_period(self.sr, freq, safe_brightness) as usize;
+            let pi = ks_compensated_period(self.sr, freq, safe_brightness, 0.9965) as usize;
             let seed_len = (pi + 1).min(WG_MAX - 1);
             let base = (wg_slot as usize) * WG_MAX;
             self.wg_bufs[base..base + WG_MAX].fill(0.0);
@@ -557,7 +576,8 @@ impl DspEngine {
                     }
                     _ => {
                         // Phase-delay compensated Karplus-Strong waveguide (H5)
-                        let period = ks_compensated_period(sr, f, v.brightness);
+                        let decay = if v.releasing { 0.965f32 } else { 0.9965f32 };
+                        let period = ks_compensated_period(sr, f, v.brightness, decay as f64);
                         let pi = period as usize;
                         let frac = (period - pi as f64) as f32;
                         let base = (v.wg_slot as usize) * WG_MAX;
@@ -568,7 +588,6 @@ impl DspEngine {
                         let damp = 0.22 + 0.55 * v.brightness;
                         let filt = v.wg_lp + damp * (sample - v.wg_lp);
                         v.wg_lp = flush_denorm(filt);
-                        let decay = if v.releasing { 0.965 } else { 0.9965 };
                         self.wg_bufs[base + pos] = flush_denorm(filt * decay);
                         v.wg_pos = ((pos + 1) % WG_MAX) as u16;
                         sample * 0.85 * v.env.min(1.0)
@@ -834,42 +853,56 @@ mod tests {
 
     #[test]
     fn plucked_waveguide_pitch_is_accurate_across_registers() {
-        let sr = 48_000.0;
-        for &target_hz in &[440.0_f64, 1000.0_f64, 2000.0_f64] {
+        let cases: &[(f64, f64, f32, usize, usize)] = &[
+            (48_000.0, 440.0, 0.75, 2048, 1024),
+            (48_000.0, 1000.0, 0.75, 2048, 1024),
+            (48_000.0, 2000.0, 0.75, 2048, 1024),
+            (48_000.0, 1000.0, 0.10, 768, 384),
+            (48_000.0, 1500.0, 0.10, 512, 256),
+            (48_000.0, 2000.0, 0.10, 384, 192),
+            (44_100.0, 1000.0, 0.10, 768, 384),
+            (44_100.0, 2000.0, 0.10, 384, 192),
+        ];
+        for &(sr, target_hz, bright, len, hop) in cases {
             let mut e = DspEngine::new(sr);
             e.set_space_preset(0, 0.0);
             e.set_master(1.0, 0.0, 0.99, 0.0);
-            e.note_on(1, 5, target_hz, 0.5, 0.0, 0.75, 0.001, 0.5, 0.0, 0.0, 0.0, 5.0, 2.0);
+            e.note_on(1, 5, target_hz, 0.5, 0.0, bright, 0.001, 0.5, 0.0, 0.0, 0.0, 5.0, 2.0);
             let mut buf = Vec::with_capacity(8192);
             for _ in 0..64 {
                 e.render_block(128);
                 buf.extend_from_slice(&e.out_l[..128]);
             }
-            // Measure fundamental frequency accurately via dual-window phase derivative at target_hz (zero parabolic bias).
-            let dft_phase = |start: usize, len: usize| -> f64 {
+            let dft_phase = |start: usize, win_len: usize| -> f64 {
                 let w = TAU * target_hz / sr;
                 let mut re = 0.0;
                 let mut im = 0.0;
-                for i in 0..len {
+                for i in 0..win_len {
                     let x = buf[start + i] as f64;
-                    let win_w = 0.5 - 0.5 * (TAU * (i as f64) / (len as f64)).cos();
+                    let win_w = 0.5 - 0.5 * (TAU * (i as f64) / (win_len as f64)).cos();
                     let ang = w * (i as f64);
                     re += x * win_w * ang.cos();
                     im -= x * win_w * ang.sin();
                 }
                 im.atan2(re)
             };
-            let hop = 1024usize;
-            let len = 2048usize;
-            let p1 = dft_phase(2048, len);
-            let p2 = dft_phase(2048 + hop, len);
+            let start = if bright <= 0.15 { 192 } else { 2048 };
+            let p1 = dft_phase(start, len);
+            let p2 = dft_phase(start + hop, len);
             let expected_adv = (TAU * target_hz * (hop as f64) / sr).rem_euclid(TAU);
             let mut dphi = (p2 - p1 - expected_adv).rem_euclid(TAU);
             if dphi > core::f64::consts::PI { dphi -= TAU; }
             let measured = target_hz + dphi * sr / (TAU * (hop as f64));
             let cents_err = (1200.0 * (measured / target_hz).log2()).abs();
-            assert!(cents_err < 1.5, "plucked WG at {} Hz drifted {:.2} cents (got {:.2} Hz)", target_hz, cents_err, measured);
+            assert!(
+                cents_err < 1.0,
+                "plucked WG sr={} f={} bright={} drifted {:.2} cents (got {:.2} Hz)",
+                sr, target_hz, bright, cents_err, measured
+            );
         }
+        // 96 kHz low bass note (40 Hz -> ~2400 samples) must not clip at WG_MAX.
+        let p_low = ks_compensated_period(96_000.0, 40.0, 0.75, 0.9965);
+        assert!(p_low > 2390.0 && p_low < 2405.0, "96 kHz 40 Hz waveguide period clamped: {}", p_low);
     }
 
     #[test]
