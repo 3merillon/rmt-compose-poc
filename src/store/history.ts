@@ -224,10 +224,23 @@ export function moduleSnapshot(module: Pick<Module, 'createModuleJSON'> & Partia
 }
 
 let isHistoryBlocked: () => boolean = () => false;
+let beforeHistoryAction: (() => void) | null = null;
+let flushingBeforeAction = false;
 
 /** Prevent event-bus history captures and undo/redo while read-only sandbox preview is active. */
 export function setHistoryGuard(fn: () => boolean): void {
   isHistoryBlocked = fn;
+}
+
+/** Flush any coalesced pending edits (such as debounced mixer tweaks) right before capture/undo/redo. */
+export function setBeforeHistoryAction(fn: (() => void) | null): void {
+  beforeHistoryAction = fn;
+}
+
+function runBeforeHistoryAction(): void {
+  if (!beforeHistoryAction || flushingBeforeAction) return;
+  flushingBeforeAction = true;
+  try { beforeHistoryAction(); } finally { flushingBeforeAction = false; }
 }
 
 // EventBus wiring for decoupled integration
@@ -235,6 +248,7 @@ try {
   eventBus.on('history:capture', (payload) => {
     try {
       if (isHistoryBlocked()) return;
+      runBeforeHistoryAction();
       // Accept either (label, snapshot) or just { snapshot } with default label.
       // snapshotStr (pre-serialized) is optional and preferred when present (dedupe).
       if (!payload || (payload.snapshot == null && payload.snapshotStr == null)) return;
@@ -258,11 +272,13 @@ try {
 
   eventBus.on('history:undo', () => {
     if (isHistoryBlocked()) return;
+    runBeforeHistoryAction();
     try { history.undo(); } catch {}
   });
 
   eventBus.on('history:redo', () => {
     if (isHistoryBlocked()) return;
+    runBeforeHistoryAction();
     try { history.redo(); } catch {}
   });
 } catch {

@@ -18,7 +18,7 @@ const MAX_VOICES: usize = 96;
 const MAX_BLOCK: usize = 512;
 const MAX_DELAY: usize = 48_000; // 1 s @ 48 kHz
 const FDN_LEN: [usize; 4] = [1487, 1823, 2179, 2633];
-const WG_MAX: usize = 4096;
+const WG_MAX: usize = 8192;
 
 #[derive(Clone, Copy)]
 struct Voice {
@@ -54,10 +54,14 @@ struct Voice {
     // Just-tuned sympathetic resonator state (2-pole bandpass resonator at voice freq)
     sym_y1: f32,
     sym_y2: f32,
-    // Compact waveguide delay cursor (uses dedicated bank indexed by voice slot % 24)
+    // Compact waveguide delay cursor + cached pole-compensated period (recomputed only when pitch or release state changes)
     wg_slot: u8,
     wg_pos: u16,
     wg_lp: f32,
+    wg_period: f64,
+    wg_cached_freq: f64,
+    wg_cached_releasing: bool,
+    wg_ctrl: u8,
 }
 
 impl Voice {
@@ -96,6 +100,10 @@ impl Voice {
             wg_slot: 0,
             wg_pos: 0,
             wg_lp: 0.0,
+            wg_period: 100.0,
+            wg_cached_freq: 0.0,
+            wg_cached_releasing: false,
+            wg_ctrl: 0,
         }
     }
 }
@@ -351,10 +359,12 @@ impl DspEngine {
 
         let mut wg_slot = 0u8;
         let mut wg_init_pos = 0u16;
+        let mut wg_init_period = 100.0f64;
         if program == 5 {
             wg_slot = (self.next_wg % 24) as u8;
             self.next_wg = self.next_wg.wrapping_add(1);
-            let pi = ks_compensated_period(self.sr, freq, safe_brightness, 0.9965) as usize;
+            wg_init_period = ks_compensated_period(self.sr, freq, safe_brightness, 0.9965);
+            let pi = wg_init_period as usize;
             let seed_len = (pi + 1).min(WG_MAX - 1);
             let base = (wg_slot as usize) * WG_MAX;
             self.wg_bufs[base..base + WG_MAX].fill(0.0);
@@ -407,6 +417,10 @@ impl DspEngine {
             wg_slot,
             wg_pos: wg_init_pos,
             wg_lp: 0.0,
+            wg_period: wg_init_period,
+            wg_cached_freq: freq,
+            wg_cached_releasing: false,
+            wg_ctrl: 0,
         };
     }
 
@@ -575,9 +589,24 @@ impl DspEngine {
                         (s1 + s2 + s3) * v.env
                     }
                     _ => {
-                        // Phase-delay compensated Karplus-Strong waveguide (H5)
+                        // Phase-delay compensated Karplus-Strong waveguide (H5).
+                        // Period is solved once at note-on and only refreshed on release or every 8 samples when vibrato modulates pitch.
                         let decay = if v.releasing { 0.965f32 } else { 0.9965f32 };
-                        let period = ks_compensated_period(sr, f, v.brightness, decay as f64);
+                        if v.releasing != v.wg_cached_releasing {
+                            v.wg_period = ks_compensated_period(sr, f, v.brightness, decay as f64);
+                            v.wg_cached_freq = f;
+                            v.wg_cached_releasing = v.releasing;
+                            v.wg_ctrl = 7;
+                        } else if f != v.wg_cached_freq {
+                            if v.wg_ctrl == 0 {
+                                v.wg_period = ks_compensated_period(sr, f, v.brightness, decay as f64);
+                                v.wg_cached_freq = f;
+                                v.wg_ctrl = 7;
+                            } else {
+                                v.wg_ctrl -= 1;
+                            }
+                        }
+                        let period = v.wg_period;
                         let pi = period as usize;
                         let frac = (period - pi as f64) as f32;
                         let base = (v.wg_slot as usize) * WG_MAX;

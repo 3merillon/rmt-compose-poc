@@ -17,6 +17,7 @@ import {
 import { eventBus } from '../utils/event-bus.ts';
 import { moduleSnapshot } from '../store/history.ts';
 import { getModule, setEvaluatedNotes } from '../store/app-state.ts';
+import { getPlayerBridge } from '../store/player-bridge.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
 import { startTimeExpr, timeUnitsExpr, frequencyExpr, amplitudeExpr, valueFactor } from '../utils/value-expr.ts';
 import { isMeasureNote, isReferenceNote } from '../note.ts';
@@ -670,6 +671,10 @@ export function showDeleteConfirmationKeepDependencies(noteId: number) {
 }
 
 export function showCleanSlateConfirmation() {
+    if (getPlayerBridge()?.getSandboxState?.()) {
+        showNotification('Sandbox preview is read-only — return to your piece or copy it first.', 'info');
+        return;
+    }
     const overlay = document.createElement('div');
     overlay.className = 'delete-confirm-overlay';
 
@@ -770,6 +775,10 @@ function baseRelativeExpr(note: Note, varName: ExpressionName, moduleInstance: M
 }
 
 export function evaluateNoteToBaseNote(noteId: number) {
+    if (getPlayerBridge()?.getSandboxState?.()) {
+        showNotification('Sandbox preview is read-only — return to your piece or copy it first.', 'info');
+        return;
+    }
     const moduleInstance = getModule();
     if (!moduleInstance) return;
     const note = moduleInstance.getNoteById(parseInt(String(noteId), 10));
@@ -823,6 +832,10 @@ export function evaluateNoteToBaseNote(noteId: number) {
 // ===== Feature: Evaluate entire module =====
 // Optimized version using batch operations to avoid per-note overhead
 export function evaluateEntireModule() {
+    if (getPlayerBridge()?.getSandboxState?.()) {
+        showNotification('Sandbox preview is read-only — return to your piece or copy it first.', 'info');
+        return;
+    }
     const moduleInstance = getModule();
     if (!moduleInstance) return;
     const noteIds = Object.keys(moduleInstance.notes).map(id => parseInt(id, 10)).filter(id => id !== 0);
@@ -875,6 +888,10 @@ export function evaluateEntireModule() {
 
 // ===== Feature: Liberate dependencies (replace references with raw values) =====
 export function liberateDependencies(noteId: number) {
+    if (getPlayerBridge()?.getSandboxState?.()) {
+        showNotification('Sandbox preview is read-only — return to your piece or copy it first.', 'info');
+        return;
+    }
     const moduleInstance = getModule();
     if (!moduleInstance) return;
     const selectedNote = moduleInstance.getNoteById(noteId);

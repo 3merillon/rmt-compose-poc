@@ -7,7 +7,7 @@ import { isMeasureNote } from '../note.ts';
 import type { InputScore } from '../model-types.ts';
 import { audioEngine } from '../player/audio-engine.ts';
 import { settingsStore } from '../settings/settings-store.ts';
-import { checkScoreExactBudget } from './remote-client.ts';
+import { checkScoreExactBudget, evaluateScoreInWorker } from './remote-client.ts';
 import * as X from '../value/exact.ts';
 
 interface ActiveVoiceHandle {
@@ -151,31 +151,40 @@ export async function auditionScore(
   if (!budget.ok) {
     throw new Error(`Cannot audition unsafe module: ${budget.error}`);
   }
-  const prevInfo = console.info;
-  console.info = () => {};
-  let mod: Module;
-  try {
-    mod = await Module.loadFromJSON(clone);
-    mod.evaluateModule();
-  } finally {
-    console.info = prevInfo;
-  }
-  const list: AuditionNote[] = [];
-  for (const key of Object.keys(mod.notes)) {
-    const nid = Number(key);
-    if (nid === 0) continue;
-    const note = mod.notes[nid];
-    if (isMeasureNote(note) || !note.hasExpression('frequency') || !note.hasExpression('startTime') || !note.hasExpression('duration')) continue;
-    const f = X.toNumber(note.getExactVariable('frequency'), NaN);
-    const s = X.toNumber(note.getExactVariable('startTime'), NaN);
-    const d = X.toNumber(note.getExactVariable('duration'), NaN);
-    if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d)) continue;
-    list.push({
-      startSec: s,
-      durSec: d,
-      freqHz: f,
-      instrument: note.properties.instrument ?? undefined,
-    });
+  let list: AuditionNote[] = [];
+  const workerPromise = evaluateScoreInWorker({ mode: 'audition', score: clone });
+  if (workerPromise) {
+    const wRes = await workerPromise;
+    if (!wRes.ok) {
+      throw new Error(`Cannot audition unsafe module: ${wRes.error}`);
+    }
+    if (wRes.mode === 'audition') list = wRes.notes;
+  } else {
+    const prevInfo = console.info;
+    console.info = () => {};
+    let mod: Module;
+    try {
+      mod = await Module.loadFromJSON(clone);
+      mod.evaluateModule();
+    } finally {
+      console.info = prevInfo;
+    }
+    for (const key of Object.keys(mod.notes)) {
+      const nid = Number(key);
+      if (nid === 0) continue;
+      const note = mod.notes[nid];
+      if (isMeasureNote(note) || !note.hasExpression('frequency') || !note.hasExpression('startTime') || !note.hasExpression('duration')) continue;
+      const f = X.toNumber(note.getExactVariable('frequency'), NaN);
+      const s = X.toNumber(note.getExactVariable('startTime'), NaN);
+      const d = X.toNumber(note.getExactVariable('duration'), NaN);
+      if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d)) continue;
+      list.push({
+        startSec: s,
+        durSec: d,
+        freqHz: f,
+        instrument: note.properties.instrument ?? undefined,
+      });
+    }
   }
   if (includeReferenceForInterval && list.length === 1) {
     const target = list[0];

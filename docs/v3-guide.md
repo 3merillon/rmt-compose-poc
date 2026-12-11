@@ -35,7 +35,7 @@ Every chord and progression compiles live into exact DSL relations:
 In the module-bar toolbar (and Settings), choose where dropped modules anchor relative to the hovered note:
 
 - **After / On Start (forward):** inserts starting at the target note's start or end time.
-- **End before / Land on (backward):** aligns the module's end—or its final harmonic root anchor—onto a future target note, using the evaluated final pitch ratio so open progressions and comma-drifting pure chains land accurately.
+- **End before / Land on (backward):** **Land on** aligns the module's final harmonic root anchor and matches its evaluated final pitch ratio onto the target note. **End before** finishes the module at the target note's start, allowing open cadences flagged `resolvesToBase` to resolve *toward* the target pitch as `1/1` while other phrases resolve against their final root.
 - **Early-arrival overflow dialog:** if dropping backward pushes notes earlier than `base.t`, a dialog appears **upon drop** letting you shift the existing piece forward (optionally aligned to a whole opening measure), compress the module into the remaining space, or cancel.
 
 ## Studio Mixer & Rust/WASM DSP (`M`)

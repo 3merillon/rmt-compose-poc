@@ -43,7 +43,7 @@ export const MAX_TERMS = 64;
 export const MAX_INT_POW = 8;
 const FACTOR_LIMIT = 65536n;
 const MAX_POW_EXPONENT = 65536n;
-const MAX_POW_RESULT_BITS = 1048576n;
+const MAX_POW_RESULT_BITS = 16384n;
 const MAX_PERIOD_DEPTH = 32;
 const MAX_PERIOD_TEXT = 16384;
 
@@ -338,9 +338,11 @@ type Bounds = [bigint, bigint];
 // Outward bounds in units of 2^-bits. In particular cancellation in a sum
 // must not turn a negative radicand into a positive one by floating-point rounding.
 function dyadicBounds(v: Algebraic, bits: bigint, cache = new Map<Irrational, Bounds | null>()): Bounds | null {
+  const terms = termsOf(v);
+  if (terms.length > 32) return null;
   const unit = 1n << bits;
   let low = 0n, high = 0n;
-  for (const t of termsOf(v)) {
+  for (const t of terms) {
     let lo = unit, hi = unit;
     for (const [b, e] of t.rad) {
       let bounds: Bounds | null;

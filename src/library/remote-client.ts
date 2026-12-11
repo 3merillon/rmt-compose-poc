@@ -16,17 +16,67 @@ import { DSLLexer } from '../dsl/lexer.ts';
 import { parse as parseDsl } from '../dsl/parser.ts';
 import { NodeType, type AstNode } from '../dsl/ast.ts';
 import * as X from '../value/exact.ts';
+import type { SandboxEvalRequest, SandboxEvalResponse } from './sandbox-eval-worker.ts';
+
+export const HUB_EVAL_TIMEOUT_MS = 1_500;
+
+/** Evaluate a score inside a dedicated Web Worker killed on timeout so the UI thread can never stall. */
+export function evaluateScoreInWorker(
+  req: SandboxEvalRequest,
+  timeoutMs = HUB_EVAL_TIMEOUT_MS,
+): Promise<SandboxEvalResponse> | null {
+  if (typeof Worker === 'undefined') return null;
+  return new Promise((resolve) => {
+    let settled = false;
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./sandbox-eval-worker.ts', import.meta.url), { type: 'module' });
+    } catch {
+      resolve({ ok: false, error: 'Could not start isolated score verifier worker.' });
+      return;
+    }
+    const finish = (res: SandboxEvalResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { worker.terminate(); } catch {}
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: `Score evaluation timed out (exceeded ${(timeoutMs / 1000).toFixed(1)} s safety limit).` });
+    }, timeoutMs);
+    worker.onmessage = (ev: MessageEvent<SandboxEvalResponse>) => finish(ev.data);
+    worker.onerror = (ev) => finish({ ok: false, error: ev.message || 'Score verifier worker crashed.' });
+    try {
+      worker.postMessage(req);
+    } catch (e) {
+      finish({ ok: false, error: e instanceof Error ? e.message : 'Failed to send score to verifier worker.' });
+    }
+  });
+}
 
 export const HUB_MAX_EXACT_BITS = 2048;
 export const HUB_MAX_EXACT_POW_ABS = 1024;
-const HUB_MAX_RAT_DEN = 10_000_000n;
-const HUB_MAX_EXACT_TERMS = 64;
+const HUB_MAX_RAT_DEN = 4096n;
+const HUB_MAX_EXACT_TERMS = 16;
 const HUB_MAX_RAD_DEPTH = 6;
-const HUB_MAX_RAD_OPS = 512;
+const HUB_MAX_RAD_OPS = 64;
 const HUB_MAX_SMOOTH_EXP = 256;
 const HUB_MAX_SMOOTH_EXP_DEN_BITS = 64;
 const HUB_MAX_AST_DEPTH = 48;
 const HUB_MAX_EXPR_NODES = 1_200;
+
+function isLiteralRationalDslAst(n: AstNode): boolean {
+  if (n.type === NodeType.NumberLiteral || n.type === NodeType.FractionLiteral) return true;
+  if (n.type === NodeType.UnaryOp && n.operator === '-') return isLiteralRationalDslAst(n.operand);
+  if (n.type === NodeType.BinaryOp && n.operator === '/') {
+    const isSignedInt = (x: AstNode): boolean =>
+      (x.type === NodeType.NumberLiteral && x.denominator === 1n)
+      || (x.type === NodeType.UnaryOp && x.operator === '-' && x.operand.type === NodeType.NumberLiteral && x.operand.denominator === 1n);
+    return isSignedInt(n.left) && isSignedInt(n.right);
+  }
+  return false;
+}
 const FORBIDDEN_MIX_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SAFE_RULE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const SAFE_PRESET_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
@@ -175,7 +225,10 @@ function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, sta
             return { val: outVal, costBits, rat: null, smooth: { cBits, p2, p3, expDen }, terms: 1, radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
           }
         }
-        const terms = node.operator === '*' ? l.terms * r.terms : l.terms + r.terms;
+        if (node.operator === '/' && r.terms > 1) {
+          throw new Error('Division by a multi-term radical sum is not allowed in shared modules.');
+        }
+        const terms = node.operator === '*' ? l.terms * r.terms : l.terms;
         if (node.operator === '*' && terms > HUB_MAX_EXACT_TERMS) {
           throw new Error(`Symbolic product exceeds safe term limit (${HUB_MAX_EXACT_TERMS}).`);
         }
@@ -184,48 +237,72 @@ function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, sta
         checkBudgetCost(costBits);
         return { val: outVal, costBits, rat: null, smooth: null, terms: Math.min(terms, HUB_MAX_EXACT_TERMS), radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
       }
-      if (!Number.isFinite(l.val) || !Number.isFinite(r.val) || Math.abs(r.val) > HUB_MAX_EXACT_POW_ABS) {
+      // Require syntactic literal rational exponents and exact BigInt scaling (mirrors worker/src/validator.ts).
+      if (!isLiteralRationalDslAst(node.right) || r.approx || r.rat === null) {
+        throw new Error('Exponent must be a literal rational number (e.g. 2, -1, 1/12).');
+      }
+      const absN = bigAbs(r.rat.n);
+      const den = r.rat.d;
+      if (den <= 0n || den > HUB_MAX_RAT_DEN) {
+        throw new Error(`Rational exponent denominator exceeds safe limit (${HUB_MAX_RAT_DEN}).`);
+      }
+      if (absN > BigInt(HUB_MAX_EXACT_POW_ABS) * den) {
         throw new Error(`Exponent magnitude exceeds safe limit (${HUB_MAX_EXACT_POW_ABS}).`);
       }
+      const expNum = Number(r.rat.n) / Number(den);
+      if (!Number.isFinite(l.val) || !Number.isFinite(expNum)) {
+        throw new Error('Non-finite exponentiation operand.');
+      }
       let outVal: number;
-      if (l.val < 0 && r.rat && r.rat.d % 2n === 1n) {
-        outVal = (bigAbs(r.rat.n) % 2n === 1n ? -1 : 1) * Math.pow(-l.val, r.val);
+      if (l.val < 0 && den % 2n === 1n) {
+        outVal = (absN % 2n === 1n ? -1 : 1) * Math.pow(-l.val, expNum);
       } else {
-        outVal = Math.pow(l.val, r.val);
+        outVal = Math.pow(l.val, expNum);
       }
-      if (approx || r.rat === null) return makeBudgetApprox(outVal);
-      if (r.rat.d > HUB_MAX_RAT_DEN || bigAbs(r.rat.n) > HUB_MAX_RAT_DEN * BigInt(HUB_MAX_EXACT_POW_ABS)) {
-        throw new Error('Rational exponent exceeds precision budget.');
-      }
-      if (r.rat.n === 0n) return budgetFromRat(1, { n: 1n, d: 1n });
-      const absR = Math.abs(r.val);
-      if (l.rat && r.rat.d === 1n) {
-        const ae = bigAbs(r.rat.n);
-        const maxSide = Math.max(1, bigBitLen(l.rat.n), bigBitLen(l.rat.d));
-        if ((bigAbs(l.rat.n) > 1n || l.rat.d > 1n) && Number(ae) * maxSide > HUB_MAX_EXACT_BITS) {
+      if (approx) return makeBudgetApprox(outVal);
+      if (absN === 0n) return budgetFromRat(1, { n: 1n, d: 1n });
+      if (l.rat && den === 1n) {
+        const maxSide = BigInt(Math.max(1, bigBitLen(l.rat.n), bigBitLen(l.rat.d)));
+        if ((bigAbs(l.rat.n) > 1n || l.rat.d > 1n) && absN * maxSide > BigInt(HUB_MAX_EXACT_BITS)) {
           throw new Error(`Exponentiation exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
         }
         const bn = r.rat.n > 0n ? l.rat.n : l.rat.d;
         const bd = r.rat.n > 0n ? l.rat.d : l.rat.n;
-        return budgetFromRat(outVal, makeBudgetRat(bn ** ae, bd ** ae));
+        return budgetFromRat(outVal, makeBudgetRat(bn ** absN, bd ** absN));
       }
-      const nextRadDepth = r.rat.d > 1n ? l.radDepth + 1 : l.radDepth;
+      const nextRadDepth = den > 1n ? l.radDepth + 1 : l.radDepth;
       if (nextRadDepth > HUB_MAX_RAD_DEPTH) {
         throw new Error(`Nested radical depth exceeds safe limit (${HUB_MAX_RAD_DEPTH}).`);
       }
-      if (r.rat.d > 1n && l.costBits > 8 && ++state.radOps > HUB_MAX_RAD_OPS) {
-        throw new Error(`Too many high-precision radical operations in score (max ${HUB_MAX_RAD_OPS}).`);
+      const ceilExpBig = (absN + den - 1n) / den;
+      const ceilExp = Number(ceilExpBig);
+      const isUnitSmooth = l.smooth !== null && l.smooth.cBits === 0;
+      if (den > 1n) {
+        if (!isUnitSmooth || den > 1200n) {
+          if (++state.radOps > HUB_MAX_RAD_OPS) {
+            throw new Error(`Too many radical root operations in score (max ${HUB_MAX_RAD_OPS}).`);
+          }
+        }
+        if (!isUnitSmooth && BigInt(Math.max(1, l.costBits)) * absN > BigInt(HUB_MAX_EXACT_BITS)) {
+          throw new Error(`Fractional power exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
+        }
+        if (isUnitSmooth && absN > 16_384n) {
+          throw new Error('Fractional power numerator exceeds exact precision budget.');
+        }
       }
-      const scale = Math.max(1, absR);
       if (l.smooth) {
-        const g = bigGcd(bigAbs(r.rat.n), l.smooth.expDen);
-        const expDen = (l.smooth.expDen / g) * r.rat.d;
+        const g = bigGcd(absN, l.smooth.expDen);
+        const expDen = (l.smooth.expDen / g) * den;
         if (bigBitLen(expDen) > HUB_MAX_SMOOTH_EXP_DEN_BITS) {
           throw new Error('Fractional exponent denominator exceeds precision budget.');
         }
-        const nextCBits = Math.ceil(l.smooth.cBits * scale);
-        const nextP2 = l.smooth.p2 * r.val;
-        const nextP3 = l.smooth.p3 * r.val;
+        const nextCBitsBig = BigInt(l.smooth.cBits) * (den > 1n ? absN : ceilExpBig);
+        if (nextCBitsBig > BigInt(HUB_MAX_EXACT_BITS)) {
+          throw new Error(`Exponentiation exceeds exact precision budget (${HUB_MAX_EXACT_BITS} bits).`);
+        }
+        const nextCBits = Number(nextCBitsBig);
+        const nextP2 = l.smooth.p2 * expNum;
+        const nextP3 = l.smooth.p3 * expNum;
         const nextCost = Math.max(1, nextCBits + Math.ceil(Math.abs(nextP2)) + Math.ceil(Math.abs(nextP3) * 1.6));
         checkBudgetCost(nextCost);
         const nextSmooth = (nextCBits <= HUB_MAX_SMOOTH_EXP && Math.abs(nextP2) <= HUB_MAX_SMOOTH_EXP && Math.abs(nextP3) <= HUB_MAX_SMOOTH_EXP)
@@ -233,13 +310,14 @@ function evalBudgetAst(node: AstNode, lookup: (packed: number) => BudgetVal, sta
           : null;
         return { val: outVal, costBits: nextCost, rat: null, smooth: nextSmooth, terms: 1, radDepth: nextRadDepth, approx: false };
       }
-      if (l.terms > 1 && scale > 1 && Math.pow(l.terms, Math.min(Math.ceil(scale), 10)) > HUB_MAX_EXACT_TERMS) {
+      if (l.terms > 1 && ceilExp > 1 && Math.pow(l.terms, Math.min(ceilExp, 10)) > HUB_MAX_EXACT_TERMS) {
         throw new Error(`Symbolic power of sum exceeds safe term limit (${HUB_MAX_EXACT_TERMS}).`);
       }
-      const sumMult = l.terms > 1 && scale > 1 ? 2 : 1;
-      const nextCost = Math.ceil(l.costBits * scale * sumMult);
+      const sumMult = l.terms > 1 && ceilExp > 1 ? 2 : 1;
+      const multFactor = den > 1n ? Number(absN) : ceilExp;
+      const nextCost = l.costBits * multFactor * sumMult;
       checkBudgetCost(nextCost);
-      const nextTerms = l.terms > 1 && scale > 1 ? Math.min(HUB_MAX_EXACT_TERMS, Math.pow(l.terms, Math.ceil(scale))) : l.terms;
+      const nextTerms = l.terms > 1 && ceilExp > 1 ? Math.min(HUB_MAX_EXACT_TERMS, Math.pow(l.terms, ceilExp)) : l.terms;
       return { val: outVal, costBits: nextCost, rat: null, smooth: null, terms: nextTerms, radDepth: nextRadDepth, approx: false };
     }
   }
@@ -734,55 +812,72 @@ export async function runModuleSafetyPreflight(
     return { ok: false, errors: [budgetCheck.error], warnings, byteLength: inspected.byteLength };
   }
 
-  // Evaluate cleanly to reject dependency cycles and compute acoustic safety stats.
-  const evalErrors: string[] = [];
-  const prevErr = console.error;
-  const prevInfo = console.info;
-  console.error = (...args: unknown[]) => evalErrors.push(args.map(String).join(' '));
-  console.info = () => {};
-  let mod: Module;
-  try {
-    mod = await Module.loadFromJSON(canonicalScore);
-    mod.evaluateModule();
-  } catch (e) {
-    return { ok: false, errors: [`Evaluation failed: ${e instanceof Error ? e.message : String(e)}`], warnings, byteLength: inspected.byteLength };
-  } finally {
-    console.error = prevErr;
-    console.info = prevInfo;
-  }
-
-  if (evalErrors.some((e) => /cycle/i.test(e))) {
-    return { ok: false, errors: ['Dependency cycle detected — cyclic modules cannot be uploaded.'], warnings, byteLength: inspected.byteLength };
-  }
-
-  const events: Array<{ t: number; delta: number }> = [];
+  // Evaluate inside an isolated timeout-killed Web Worker in browser environments (H2 defense in depth).
+  let events: Array<{ t: number; delta: number }> = [];
   let soundingCount = 0;
   let maxEnd = 0;
   let minHz: number | null = null;
   let maxHz: number | null = null;
-  for (const key of Object.keys(mod.notes)) {
-    const id = Number(key);
-    if (id === 0) continue;
-    const note = mod.notes[id];
-    if (isMeasureNote(note)) continue;
-    if (!note.hasExpression('frequency') || !note.hasExpression('startTime') || !note.hasExpression('duration')) continue;
-    const f = X.toNumber(note.getExactVariable('frequency'), NaN);
-    const s = X.toNumber(note.getExactVariable('startTime'), NaN);
-    const d = X.toNumber(note.getExactVariable('duration'), NaN);
-    if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d)) {
-      errors.push(`Note [${id}] evaluates to non-finite frequency, start, or duration.`);
-      if (errors.length >= 10) break;
-      continue;
+  const workerPromise = evaluateScoreInWorker({ mode: 'stats', score: canonicalScore });
+  if (workerPromise) {
+    const wRes = await workerPromise;
+    if (!wRes.ok) {
+      return { ok: false, errors: [wRes.error], warnings, byteLength: inspected.byteLength };
     }
-    if (f <= 0 || d <= 0) {
-      warnings.push(`Note [${id}] has non-positive pitch or duration and will be silent.`);
-      continue;
+    if (wRes.mode === 'stats') {
+      errors.push(...wRes.errors);
+      warnings.push(...wRes.warnings);
+      events = wRes.events;
+      soundingCount = wRes.soundingCount;
+      maxEnd = wRes.maxEnd;
+      minHz = wRes.minHz;
+      maxHz = wRes.maxHz;
     }
-    soundingCount++;
-    if (minHz === null || f < minHz) minHz = f;
-    if (maxHz === null || f > maxHz) maxHz = f;
-    maxEnd = Math.max(maxEnd, s + d);
-    events.push({ t: s, delta: 1 }, { t: s + d, delta: -1 });
+  } else {
+    const evalErrors: string[] = [];
+    const prevErr = console.error;
+    const prevInfo = console.info;
+    console.error = (...args: unknown[]) => evalErrors.push(args.map(String).join(' '));
+    console.info = () => {};
+    let mod: Module;
+    try {
+      mod = await Module.loadFromJSON(canonicalScore);
+      mod.evaluateModule();
+    } catch (e) {
+      return { ok: false, errors: [`Evaluation failed: ${e instanceof Error ? e.message : String(e)}`], warnings, byteLength: inspected.byteLength };
+    } finally {
+      console.error = prevErr;
+      console.info = prevInfo;
+    }
+
+    if (evalErrors.some((e) => /cycle/i.test(e))) {
+      return { ok: false, errors: ['Dependency cycle detected — cyclic modules cannot be uploaded.'], warnings, byteLength: inspected.byteLength };
+    }
+
+    for (const key of Object.keys(mod.notes)) {
+      const id = Number(key);
+      if (id === 0) continue;
+      const note = mod.notes[id];
+      if (isMeasureNote(note)) continue;
+      if (!note.hasExpression('frequency') || !note.hasExpression('startTime') || !note.hasExpression('duration')) continue;
+      const f = X.toNumber(note.getExactVariable('frequency'), NaN);
+      const s = X.toNumber(note.getExactVariable('startTime'), NaN);
+      const d = X.toNumber(note.getExactVariable('duration'), NaN);
+      if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d)) {
+        errors.push(`Note [${id}] evaluates to non-finite frequency, start, or duration.`);
+        if (errors.length >= 10) break;
+        continue;
+      }
+      if (f <= 0 || d <= 0) {
+        warnings.push(`Note [${id}] has non-positive pitch or duration and will be silent.`);
+        continue;
+      }
+      soundingCount++;
+      if (minHz === null || f < minHz) minHz = f;
+      if (maxHz === null || f > maxHz) maxHz = f;
+      maxEnd = Math.max(maxEnd, s + d);
+      events.push({ t: s, delta: 1 }, { t: s + d, delta: -1 });
+    }
   }
   if (errors.length > 0) {
     return { ok: false, errors, warnings, byteLength: inspected.byteLength };

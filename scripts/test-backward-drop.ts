@@ -268,19 +268,28 @@ assert.equal(isBackwardDropMode('after'), false);
   console.log('  ✓ 11. open cadence cad-ii-v-open before-mode resolves toward 200 Hz (225, 300) and land-on lands on 200 Hz');
 }
 
-// 12. Per-note base.t shift-invariance probe detects an unanchored middle note.
+// 12. Per-note base.t shift-invariance probe detects a strictly interior unanchored note (outer bounds all shift by +10)
+//     and also rejects a note whose pitch depends on base.t.
 {
   const midFixed = {
     baseNote: { frequency: '200', startTime: '0', duration: '1' },
     notes: [
       { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f' },
-      { id: 2, startTime: '1', duration: 'base.d', frequency: 'base.f * (5/4)' },
-      { id: 3, startTime: 'base.t + base.d * 4', duration: 'base.d', frequency: 'base.f * (3/2)' },
+      { id: 2, startTime: '15', duration: 'base.d', frequency: 'base.f * (5/4)' },
+      { id: 3, startTime: 'base.t + base.d * 30', duration: 'base.d', frequency: 'base.f * (3/2)' },
     ],
   };
   const analysis = await analyzeModulePlacement(midFixed, new Fraction(1));
-  assert.equal(analysis.timeShiftInvariant, false, 'Expected mid-module fixed startTime to fail timeShiftInvariant');
-  console.log('  ✓ 12. per-note base.t shift-invariance probe catches unanchored mid-module note');
+  assert.equal(analysis.timeShiftInvariant, false, 'Expected strictly interior fixed startTime to fail timeShiftInvariant');
+  const pitchCoupled = {
+    baseNote: { frequency: '200', startTime: '0', duration: '1' },
+    notes: [
+      { id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f + [1].t * 10' },
+    ],
+  };
+  const pitchAnalysis = await analyzeModulePlacement(pitchCoupled, new Fraction(1));
+  assert.equal(pitchAnalysis.timeShiftInvariant, false, 'Expected pitch coupled to base.t to fail timeShiftInvariant');
+  console.log('  ✓ 12. per-note base.t shift-invariance probe catches interior fixed startTime and pitch-time coupling');
 }
 
 console.log('\nAll backward drop placement checks passed.');

@@ -60,6 +60,16 @@ function getNoteV3Meta(note: Note): Partial<ScoreFields> | undefined {
   return isRecord(meta) ? (meta as Partial<ScoreFields>) : undefined;
 }
 
+function extractV3Meta(raw: InputFields): Partial<ScoreFields> | undefined {
+  const meta: Partial<ScoreFields> = {};
+  if (typeof raw.pan === 'number' && Number.isFinite(raw.pan)) meta.pan = Math.max(-1, Math.min(1, raw.pan));
+  if (typeof raw.brightness === 'number' && Number.isFinite(raw.brightness)) meta.brightness = Math.max(0, Math.min(1, raw.brightness));
+  if (typeof raw.vibrato === 'number' && Number.isFinite(raw.vibrato)) meta.vibrato = Math.max(0, Math.min(1, raw.vibrato));
+  if (typeof raw.articulation === 'string' && raw.articulation) meta.articulation = raw.articulation;
+  if (typeof raw.voice === 'string' && raw.voice) meta.voice = raw.voice;
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
 /** A note (not the BaseNote) as saved in the module JSON. */
 function noteJSON(note: Note): ScoreNote {
   const noteObj: ScoreNote = { id: note.id };
@@ -672,6 +682,7 @@ export class Module {
     this._recordEvaluation(null);
     this._historyIds = null;
     this._canPatchHistory = false;
+    this.anchors = undefined;
     const note = new Note(id, variables);
     note.module = this;
     this.notes[id] = note;
@@ -739,6 +750,7 @@ export class Module {
   clearAllNotes() {
     this._historyIds = null;
     this._canPatchHistory = false;
+    this.anchors = undefined;
     for (const id of Object.keys(this.notes)) {
       if (Number(id) !== 0) {
         delete this.notes[id];
@@ -1040,13 +1052,8 @@ export class Module {
       if (noteId <= previousId) moduleInstance._canPatchHistory = false;
       previousId = noteId;
       const note = new Note(noteId, variables);
-      const v3Meta: Partial<ScoreFields> = {};
-      if (typeof noteData.pan === 'number' && Number.isFinite(noteData.pan)) v3Meta.pan = noteData.pan;
-      if (typeof noteData.brightness === 'number' && Number.isFinite(noteData.brightness)) v3Meta.brightness = noteData.brightness;
-      if (typeof noteData.vibrato === 'number' && Number.isFinite(noteData.vibrato)) v3Meta.vibrato = noteData.vibrato;
-      if (typeof noteData.articulation === 'string' && noteData.articulation) v3Meta.articulation = noteData.articulation;
-      if (typeof noteData.voice === 'string' && noteData.voice) v3Meta.voice = noteData.voice;
-      if (Object.keys(v3Meta).length > 0) {
+      const v3Meta = extractV3Meta(noteData);
+      if (v3Meta) {
         (note as unknown as { v3Meta?: Partial<ScoreFields> }).v3Meta = v3Meta;
         moduleInstance._canPatchHistory = false;
       }
@@ -1233,7 +1240,12 @@ export class Module {
       if (!from || !to) return false;
       const current = this.notes[id];
       if (!current) return false;
-      const replacement = new Note(id, JSON.parse(to));
+      const parsedRow = JSON.parse(to) as InputFields;
+      const replacement = new Note(id, parsedRow);
+      const rowMeta = extractV3Meta(parsedRow);
+      if (rowMeta) {
+        (replacement as unknown as { v3Meta?: Partial<ScoreFields> }).v3Meta = rowMeta;
+      }
       // A redo may cross a previous full restore into a different topology.
       for (const name of EXPRESSION_VARS) {
         this.noteExpressionChanged(id, current.expressions[name], replacement.expressions[name]);

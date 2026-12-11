@@ -32,10 +32,10 @@ export const MAX_NUMBER_DIGITS = 256;
 export const MAX_NOTE_ID = 0xFFFFFF;
 export const MAX_EXACT_BITS = 2048;
 export const MAX_EXACT_POW_ABS = 1024;
-const MAX_RAT_DEN = 10_000_000n;
-const MAX_EXACT_TERMS = 64;
+const MAX_RAT_DEN = 4096n;
+const MAX_EXACT_TERMS = 16;
 const MAX_RAD_DEPTH = 6;
-const MAX_RAD_OPS = 512;
+const MAX_RAD_OPS = 64;
 const MAX_SMOOTH_EXP = 256;
 const MAX_SMOOTH_EXP_DEN_BITS = 64;
 const MAX_MIX_CHANNELS = 32;
@@ -277,10 +277,19 @@ function foldCanonicalAst(node: AstNode, inApprox = false, wrapFrac = false): As
   if (node.op === '*' && isIntNumNode(l) && l.raw === '1') return r;
   if (node.op === '*' && isIntNumNode(r) && r.raw === '1') return l;
   if (node.op === '/' && isIntNumNode(r) && r.raw === '1') return l;
-  if (node.op === '/' && isIntNumNode(l) && isIntNumNode(r)) {
-    const num = BigInt(l.raw);
+  if (node.op === '/' && isIntNumNode(r)) {
     const den = BigInt(r.raw);
-    if (den > 0n) return makeReducedFracAst(num, den, wrapFrac);
+    if (den > 0n) {
+      if (isIntNumNode(l)) return makeReducedFracAst(BigInt(l.raw), den, wrapFrac);
+      // Normalize left-associated `(x * a) / b` to `x * (reduced a/b)` so `[1].f * 5/4`,
+      // `[1].f * 10/8`, `[1].f * (5/4)`, and `[1].f * 1.25` produce one canonical text.
+      if (l.t === 'bin' && l.op === '*' && isIntNumNode(l.r)) {
+        const num = BigInt(l.r.raw);
+        const g = bigGcd(num, den);
+        if (num / g === 1n && den / g === 1n) return l.l;
+        return { t: 'bin', op: '*', l: l.l, r: makeReducedFracAst(num, den, true) };
+      }
+    }
   }
   return { t: 'bin', op: node.op, l, r };
 }
@@ -638,7 +647,10 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
             return { val: outVal, costBits, rat: null, smooth: { cBits, p2, p3, expDen }, terms: 1, radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
           }
         }
-        const terms = node.op === '*' ? l.terms * r.terms : l.terms + r.terms;
+        if (node.op === '/' && r.terms > 1) {
+          throw new Error('Division by a multi-term radical sum is not allowed in shared modules.');
+        }
+        const terms = node.op === '*' ? l.terms * r.terms : l.terms;
         if (node.op === '*' && terms > MAX_EXACT_TERMS) {
           throw new Error(`Symbolic product exceeds safe term limit (${MAX_EXACT_TERMS}).`);
         }
@@ -647,50 +659,75 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
         checkCostBits(costBits);
         return { val: outVal, costBits, rat: null, smooth: null, terms: Math.min(terms, MAX_EXACT_TERMS), radDepth: Math.max(l.radDepth, r.radDepth), approx: false };
       }
-      // Exponentiation (`^`): bound float magnitude, exact BigInt bit growth, and irrational expansion (H2).
-      if (!Number.isFinite(l.val) || !Number.isFinite(r.val) || Math.abs(r.val) > MAX_EXACT_POW_ABS) {
+      // Exponentiation (`^`): require a syntactic literal rational exponent and enforce all
+      // bounds in exact BigInt arithmetic (never floating-point double rounding) to prevent H2 DoS.
+      if (!isApproxLiteralAst(node.r) || r.approx || r.rat === null) {
+        throw new Error('Exponent must be a literal rational number (e.g. 2, -1, 1/12).');
+      }
+      const absN = bigAbs(r.rat.n);
+      const den = r.rat.d;
+      if (den <= 0n || den > MAX_RAT_DEN) {
+        throw new Error(`Rational exponent denominator exceeds safe limit (${MAX_RAT_DEN}).`);
+      }
+      if (absN > BigInt(MAX_EXACT_POW_ABS) * den) {
         throw new Error(`Exponent magnitude exceeds safe limit (${MAX_EXACT_POW_ABS}).`);
       }
+      const expNum = Number(r.rat.n) / Number(den);
+      if (!Number.isFinite(l.val) || !Number.isFinite(expNum)) {
+        throw new Error('Non-finite exponentiation operand.');
+      }
       let outVal: number;
-      if (l.val < 0 && r.rat && r.rat.d % 2n === 1n) {
-        outVal = (bigAbs(r.rat.n) % 2n === 1n ? -1 : 1) * Math.pow(-l.val, r.val);
+      if (l.val < 0 && den % 2n === 1n) {
+        outVal = (absN % 2n === 1n ? -1 : 1) * Math.pow(-l.val, expNum);
       } else {
-        outVal = Math.pow(l.val, r.val);
+        outVal = Math.pow(l.val, expNum);
       }
-      if (approx || r.rat === null) return makeApproxVal(outVal);
-      if (r.rat.d > MAX_RAT_DEN || bigAbs(r.rat.n) > MAX_RAT_DEN * BigInt(MAX_EXACT_POW_ABS)) {
-        throw new Error('Rational exponent exceeds precision budget.');
-      }
-      if (r.rat.n === 0n) return valFromRat(1, { n: 1n, d: 1n });
-      const absR = Math.abs(r.val);
-      if (l.rat && r.rat.d === 1n) {
-        const ae = bigAbs(r.rat.n);
-        const maxSide = Math.max(1, bitLen(l.rat.n), bitLen(l.rat.d));
-        if ((bigAbs(l.rat.n) > 1n || l.rat.d > 1n) && Number(ae) * maxSide > MAX_EXACT_BITS) {
+      if (approx) return makeApproxVal(outVal);
+      if (absN === 0n) return valFromRat(1, { n: 1n, d: 1n });
+      if (l.rat && den === 1n) {
+        const maxSide = BigInt(Math.max(1, bitLen(l.rat.n), bitLen(l.rat.d)));
+        if ((bigAbs(l.rat.n) > 1n || l.rat.d > 1n) && absN * maxSide > BigInt(MAX_EXACT_BITS)) {
           throw new Error(`Exponentiation exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
         }
         const baseN = r.rat.n > 0n ? l.rat.n : l.rat.d;
         const baseD = r.rat.n > 0n ? l.rat.d : l.rat.n;
         if (baseD === 0n) throw new Error('Division by zero in negative power.');
-        return valFromRat(outVal, makeRat(baseN ** ae, baseD ** ae));
+        return valFromRat(outVal, makeRat(baseN ** absN, baseD ** absN));
       }
-      const nextRadDepth = r.rat.d > 1n ? l.radDepth + 1 : l.radDepth;
+      const nextRadDepth = den > 1n ? l.radDepth + 1 : l.radDepth;
       if (nextRadDepth > MAX_RAD_DEPTH) {
         throw new Error(`Nested radical depth exceeds safe limit (${MAX_RAD_DEPTH}).`);
       }
-      if (r.rat.d > 1n && l.costBits > 8 && ++state.radOps > MAX_RAD_OPS) {
-        throw new Error(`Too many high-precision radical operations in score (max ${MAX_RAD_OPS}).`);
+      const ceilExpBig = (absN + den - 1n) / den; // exact BigInt ceil(|n|/d), guaranteed in [1, MAX_EXACT_POW_ABS]
+      const ceilExp = Number(ceilExpBig);
+      const isUnitSmooth = l.smooth !== null && l.smooth.cBits === 0;
+      if (den > 1n) {
+        if (!isUnitSmooth || den > 1200n) {
+          if (++state.radOps > MAX_RAD_OPS) {
+            throw new Error(`Too many radical root operations in score (max ${MAX_RAD_OPS}).`);
+          }
+        }
+        // Evaluator checks perfect powers via base^|n| before factoring; charge against |n| directly.
+        if (!isUnitSmooth && BigInt(Math.max(1, l.costBits)) * absN > BigInt(MAX_EXACT_BITS)) {
+          throw new Error(`Fractional power exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
+        }
+        if (isUnitSmooth && absN > 16_384n) {
+          throw new Error('Fractional power numerator exceeds exact precision budget.');
+        }
       }
-      const scale = Math.max(1, absR);
       if (l.smooth) {
-        const g = bigGcd(bigAbs(r.rat.n), l.smooth.expDen);
-        const expDen = (l.smooth.expDen / g) * r.rat.d;
+        const g = bigGcd(absN, l.smooth.expDen);
+        const expDen = (l.smooth.expDen / g) * den;
         if (bitLen(expDen) > MAX_SMOOTH_EXP_DEN_BITS) {
           throw new Error('Fractional exponent denominator exceeds precision budget.');
         }
-        const nextCBits = Math.ceil(l.smooth.cBits * scale);
-        const nextP2 = l.smooth.p2 * r.val;
-        const nextP3 = l.smooth.p3 * r.val;
+        const nextCBitsBig = BigInt(l.smooth.cBits) * (den > 1n ? absN : ceilExpBig);
+        if (nextCBitsBig > BigInt(MAX_EXACT_BITS)) {
+          throw new Error(`Exponentiation exceeds exact precision budget (${MAX_EXACT_BITS} bits).`);
+        }
+        const nextCBits = Number(nextCBitsBig);
+        const nextP2 = l.smooth.p2 * expNum;
+        const nextP3 = l.smooth.p3 * expNum;
         const nextCost = Math.max(1, nextCBits + Math.ceil(Math.abs(nextP2)) + Math.ceil(Math.abs(nextP3) * 1.6));
         checkCostBits(nextCost);
         const nextSmooth = (nextCBits <= MAX_SMOOTH_EXP && Math.abs(nextP2) <= MAX_SMOOTH_EXP && Math.abs(nextP3) <= MAX_SMOOTH_EXP)
@@ -698,13 +735,14 @@ function evalAstChecked(node: AstNode, lookup: (packed: number) => CheckedVal, s
           : null;
         return { val: outVal, costBits: nextCost, rat: null, smooth: nextSmooth, terms: 1, radDepth: nextRadDepth, approx: false };
       }
-      if (l.terms > 1 && scale > 1 && Math.pow(l.terms, Math.min(Math.ceil(scale), 10)) > MAX_EXACT_TERMS) {
+      if (l.terms > 1 && ceilExp > 1 && Math.pow(l.terms, Math.min(ceilExp, 10)) > MAX_EXACT_TERMS) {
         throw new Error(`Symbolic power of sum exceeds safe term limit (${MAX_EXACT_TERMS}).`);
       }
-      const sumMult = l.terms > 1 && scale > 1 ? 2 : 1;
-      const nextCost = Math.ceil(l.costBits * scale * sumMult);
+      const sumMult = l.terms > 1 && ceilExp > 1 ? 2 : 1;
+      const multFactor = den > 1n ? Number(absN) : ceilExp;
+      const nextCost = l.costBits * multFactor * sumMult;
       checkCostBits(nextCost);
-      const nextTerms = l.terms > 1 && scale > 1 ? Math.min(MAX_EXACT_TERMS, Math.pow(l.terms, Math.ceil(scale))) : l.terms;
+      const nextTerms = l.terms > 1 && ceilExp > 1 ? Math.min(MAX_EXACT_TERMS, Math.pow(l.terms, ceilExp)) : l.terms;
       return { val: outVal, costBits: nextCost, rat: null, smooth: null, terms: nextTerms, radDepth: nextRadDepth, approx: false };
     }
   }

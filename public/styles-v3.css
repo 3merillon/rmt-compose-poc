@@ -1148,7 +1148,7 @@ body.rmt-anchor-picking .myspaceapp { cursor: crosshair !important; outline: 3px
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 @media (max-width: 820px), (pointer: coarse) {
-  .rmt-lanes-drawer { bottom: calc(54px + env(safe-area-inset-bottom, 0px)); padding-bottom: 0; }
+  .rmt-lanes-drawer { bottom: calc(62px + env(safe-area-inset-bottom, 0px)); padding-bottom: 0; }
 }
 .rmt-lanes-drawer.open { display: flex; }
 .rmt-lanes-bar {

@@ -8,6 +8,7 @@ import type { InputFields, EvaluationRecord } from '../model-types.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { moduleSnapshot } from '../store/history.ts';
 import { getModule, setEvaluatedNotes } from '../store/app-state.ts';
+import { getPlayerBridge } from '../store/player-bridge.ts';
 import { compileDSL, decompileToDSL } from '../dsl/index.ts';
 import { BinaryEvaluator } from '../binary-evaluator.ts';
 import { validateExpressionSyntax } from '../utils/safe-expression-validator.ts';
@@ -114,6 +115,10 @@ export function createAddMeasureSection(note: Note, measureId: number | null, ex
   btn.className = 'module-action-btn';
   btn.textContent = 'Add';
   btn.addEventListener('click', () => {
+    if (getPlayerBridge()?.getSandboxState?.()) {
+      getPlayerBridge()?.notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+      return;
+    }
     try {
       pauseIfPlaying();
       const module = getModule();
@@ -464,6 +469,10 @@ export function createAddNoteSection(note: Note, isBase: boolean, externalFuncti
   createBtn.style.color = '#151525';
 
   createBtn.addEventListener('click', () => {
+    if (getPlayerBridge()?.getSandboxState?.()) {
+      getPlayerBridge()?.notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+      return;
+    }
     try {
       pauseIfPlaying();
 

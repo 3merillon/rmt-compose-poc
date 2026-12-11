@@ -607,6 +607,7 @@ document.addEventListener('DOMContentLoaded', async function() {
   
     function deleteNoteAndDependencies(noteId: number) {
         if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
+        myModule.anchors = undefined;
         const dependents = myModule.getDependentNotes(noteId);
         const idsToDelete = new Set([noteId, ...dependents]);
         
@@ -644,6 +645,7 @@ document.addEventListener('DOMContentLoaded', async function() {
     }
 
     function cleanSlate() {
+        if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
         // clearAllNotes also prunes the dependency graph and bumps the
         // registration generation. Deleting from myModule.notes directly left
         // the old composition's edges alive, and a module dropped onto the
@@ -784,6 +786,7 @@ document.addEventListener('DOMContentLoaded', async function() {
     function deleteNoteKeepDependencies(noteId: number) {
         if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
         if (!liberateAndRemoveNoteGL(noteId)) return;
+        myModule.anchors = undefined;
 
         evaluatedNotes = myModule.evaluateModule();
         setEvaluatedNotes(evaluatedNotes);
@@ -800,10 +803,12 @@ document.addEventListener('DOMContentLoaded', async function() {
     // The base note can never be a member of the selection, so it can never be deleted.
     // ONE undo entry.
     function deleteMultiSelection() {
+        if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
         const ids = [...multiSelection]
             .map(Number)
             .filter((id) => Number.isFinite(id) && id !== 0 && myModule.getNoteById(id));
         if (!ids.length) return;
+        myModule.anchors = undefined;
 
         try { eventBus.emit('player:requestPause'); } catch {}
 
@@ -931,6 +936,7 @@ document.addEventListener('DOMContentLoaded', async function() {
     updateNotesPointerEvents();
     let evaluatedNotes = myModule.evaluateModule();
     setEvaluatedNotes(evaluatedNotes);
+    try { eventBus.emit('score:mutated', { reason: 'init' }); } catch {}
     // Ensure a true baseline exists before any first user action (color edit, drag, etc.)
     // (as the text, which also leaves each note's text kept for the first edit)
     try {
@@ -1631,6 +1637,7 @@ if (canvasEl) {
             const shiftedExisting = plan.existingStartRewrites.size > 0;
             const importedIds = applyPlacementPlan(myModule, plan);
             if (importedIds.length === 0 && !shiftedExisting) return;
+            myModule.anchors = undefined;
 
             myModule._timingSummary = undefined;
             invalidateModuleEndTimeCache();
@@ -3158,6 +3165,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
     // one undo step. The selection stays, so edits can follow one another.
     const GROUP_OP_WORD = { set: 'set', scale: '×', inherit: 'inherits' };
     function applyGroupEdit({ op, varName, text = '' }: GroupEdit) {
+        if (sandboxState) { notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600); return; }
         const ids = [...multiSelection];
         if (!ids.length) return;
         try { eventBus.emit('player:requestPause'); } catch {}
@@ -5098,6 +5106,13 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
         }
       });
      eventBus.on('workspace:measureResizeCommit', ({ measureId, newStartSec }) => {
+       if (sandboxState) {
+         try {
+           if (glWorkspace) glWorkspace.sync({ evaluatedNotes, module: myModule, xScaleFactor, yScaleFactor, selectedNoteId: currentSelectedNote ? currentSelectedNote.id : null });
+         } catch {}
+         notify('Sandbox preview is read-only — return to your piece or copy it first.', 'info', 2600);
+         return;
+       }
        try {
          if (measureId == null || typeof newStartSec !== 'number' || !isFinite(newStartSec)) {
            return;
@@ -5565,6 +5580,7 @@ async function loadScoreObjectInternal(
   score: unknown,
   label = 'Load score',
   sandbox?: Omit<SandboxState, 'savedWorkspaceJson'>,
+  skipSnapshot = false,
 ) {
   try { eventBus.emit('player:requestPause'); } catch {}
   let nextSandboxState: SandboxState | null = null;
@@ -5613,7 +5629,7 @@ async function loadScoreObjectInternal(
   } catch {}
   updateVisualNotes(evaluatedNotes);
   createMeasureBars();
-  if (!sandbox) {
+  if (!sandbox && !skipSnapshot) {
     try { captureSnapshot(label); } catch {}
   }
   try { eventBus.emit('score:mutated', { reason: label }); } catch {}
@@ -5621,7 +5637,9 @@ async function loadScoreObjectInternal(
 }
 
 eventBus.on('player:loadScoreObject', ({ score, label, sandbox }) => {
-  void loadScoreObjectInternal(score, label, sandbox);
+  void loadScoreObjectInternal(score, label, sandbox).catch((e) => {
+    notify(e instanceof Error ? e.message : 'Failed to load score.', 'error');
+  });
 });
 
 registerPlayerBridge({
@@ -5736,7 +5754,7 @@ registerPlayerBridge({
         const stored = sessionStorage.getItem(SANDBOX_BACKUP_KEY);
         if (!savedJson && stored) savedJson = stored;
       } catch {}
-      await loadScoreObjectInternal(JSON.parse(savedJson), 'Previous workspace');
+      await loadScoreObjectInternal(JSON.parse(savedJson), 'Previous workspace', undefined, true);
       saveModuleTextNow(savedJson, 'sandbox-exit');
     }
   },

@@ -7,6 +7,7 @@ import { isMeasureNote } from '../note.ts';
 import { audioEngine } from '../player/audio-engine.ts';
 import { settingsStore } from '../settings/settings-store.ts';
 import { getPlayerBridge } from '../store/player-bridge.ts';
+import { moduleSnapshot, setBeforeHistoryAction } from '../store/history.ts';
 import { eventBus } from '../utils/event-bus.ts';
 import { escapeHtml } from '../utils/html-escape.ts';
 import {
@@ -37,8 +38,14 @@ const MIX_PRESETS: Record<string, ScoreMixState> = {
   'cinematic-wide': { preset: 'cinematic-wide', irPreset: 'cathedral', reverbWet: 0.46, delayTimeSec: 0.42, delayFeedback: 0.38, delayWet: 0.14, masterTiltDb: 0.6, masterCeilingDb: -1.0 },
 };
 
-let mixState: ScoreMixState = { ...MIX_PRESETS['classical-hall'], channels: {} };
+function createDefaultMixState(): ScoreMixState {
+  return { ...MIX_PRESETS['classical-hall'], channels: {} };
+}
+
+let mixState: ScoreMixState = createDefaultMixState();
 let sympatheticAmount = 0.045;
+let mixCommitTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingMixSnapshotStr: string | null = null;
 let modalEl: HTMLDivElement | null = null;
 let loadedCustomInstruments: Array<{ name: string; zones: number }> = [];
 const packStatusMap = new Map<string, string>();
@@ -159,12 +166,54 @@ function applyInstrumentToPiece(name: string): void {
   renderMixerModal();
 }
 
-function syncMixToScoreAndDsp(): void {
+function flushPendingMixSnapshot(): void {
+  if (mixCommitTimer !== null) {
+    clearTimeout(mixCommitTimer);
+    mixCommitTimer = null;
+  }
+  const snapStr = pendingMixSnapshotStr;
+  pendingMixSnapshotStr = null;
+  if (!snapStr) return;
+  const bridge = getPlayerBridge();
+  if (bridge?.getSandboxState?.()) return;
+  eventBus.emit('history:capture', { label: 'Edit mix', snapshotStr: snapStr });
+}
+
+export function adoptMixFromActiveModule(): void {
+  if (mixCommitTimer !== null) {
+    clearTimeout(mixCommitTimer);
+    mixCommitTimer = null;
+  }
+  pendingMixSnapshotStr = null;
+  const mod = getPlayerBridge()?.getModule();
+  const savedMix = (mod as unknown as { mix?: ScoreMixState } | null)?.mix;
+  mixState = savedMix ? structuredClone(savedMix) : createDefaultMixState();
+  pushMixToWorklet(mixState, sympatheticAmount);
+  if (modalEl) renderMixerModal();
+}
+
+function syncMixToScoreAndDsp(commitNow = false): void {
   const bridge = getPlayerBridge();
   const mod = bridge?.getModule();
   if (mod && !bridge?.getSandboxState?.()) {
+    const beforeSnap = moduleSnapshot(mod);
+    const beforeStr = beforeSnap.snapshotStr ?? JSON.stringify(beforeSnap.snapshot);
     (mod as unknown as { mix?: ScoreMixState }).mix = structuredClone(mixState);
-    eventBus.emit('score:mutated', { reason: 'mix' });
+    const afterSnap = moduleSnapshot(mod);
+    const afterStr = afterSnap.snapshotStr ?? JSON.stringify(afterSnap.snapshot);
+    if (afterStr !== beforeStr) {
+      if (!pendingMixSnapshotStr) {
+        eventBus.emit('history:seedIfEmpty', { label: 'Initial', snapshotStr: beforeStr });
+      }
+      pendingMixSnapshotStr = afterStr;
+      eventBus.emit('score:mutated', { reason: 'mix' });
+      if (commitNow) {
+        flushPendingMixSnapshot();
+      } else {
+        if (mixCommitTimer !== null) clearTimeout(mixCommitTimer);
+        mixCommitTimer = setTimeout(flushPendingMixSnapshot, 120);
+      }
+    }
   }
   pushMixToWorklet(mixState, sympatheticAmount);
 }
@@ -383,12 +432,13 @@ function renderMixerModal(): void {
 
   modalEl.querySelectorAll<HTMLElement>('[data-m]').forEach((el) => {
     const key = el.dataset.m!;
-    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
+    const isSelect = el.tagName === 'SELECT';
+    el.addEventListener(isSelect ? 'change' : 'input', () => {
       if (key === 'preset') {
         const chosen = MIX_PRESETS[(el as HTMLSelectElement).value];
         if (chosen) {
-          mixState = { ...chosen, channels: mixState.channels };
-          syncMixToScoreAndDsp();
+          mixState = { ...chosen, channels: mixState.channels ? structuredClone(mixState.channels) : {} };
+          syncMixToScoreAndDsp(true);
           renderMixerModal();
         }
         return;
@@ -400,8 +450,11 @@ function renderMixerModal(): void {
       } else {
         (mixState as Record<string, unknown>)[key] = Number((el as HTMLInputElement).value);
       }
-      syncMixToScoreAndDsp();
+      syncMixToScoreAndDsp(isSelect);
     });
+    if (!isSelect) {
+      el.addEventListener('change', () => flushPendingMixSnapshot());
+    }
   });
 
   modalEl.querySelectorAll<HTMLElement>('.rmt-strip[data-ch]').forEach((strip) => {
@@ -410,8 +463,9 @@ function renderMixerModal(): void {
       inp.addEventListener('input', () => {
         const ch = getOrCreateChannel(name);
         (ch as Record<string, unknown>)[inp.dataset.cfield!] = Number(inp.value);
-        syncMixToScoreAndDsp();
+        syncMixToScoreAndDsp(false);
       });
+      inp.addEventListener('change', () => flushPendingMixSnapshot());
     });
     strip.querySelectorAll<HTMLButtonElement>('[data-cact]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -419,7 +473,7 @@ function renderMixerModal(): void {
         if (btn.dataset.cact === 'mute') ch.mute = !ch.mute;
         else if (btn.dataset.cact === 'solo') ch.solo = !ch.solo;
         else if (btn.dataset.cact === 'purity') ch.purityMode = ch.purityMode === 'expressive' ? 'pure' : 'expressive';
-        syncMixToScoreAndDsp();
+        syncMixToScoreAndDsp(true);
         renderMixerModal();
       });
     });
@@ -579,7 +633,10 @@ export function toggleStudioMixer(force?: boolean): void {
   }
   const mod = getPlayerBridge()?.getModule();
   const savedMix = (mod as unknown as { mix?: ScoreMixState } | null)?.mix;
-  if (savedMix) mixState = structuredClone(savedMix);
+  if (!pendingMixSnapshotStr) {
+    mixState = savedMix ? structuredClone(savedMix) : createDefaultMixState();
+    pushMixToWorklet(mixState, sympatheticAmount);
+  }
 
   if (!modalEl) {
     modalEl = document.createElement('div');
@@ -626,6 +683,12 @@ export function initStudioAudioAndMixer(): void {
     console.warn('[studio-mixer] Instrument registration skipped:', e);
   }
 
+  setBeforeHistoryAction(flushPendingMixSnapshot);
+  adoptMixFromActiveModule();
+  eventBus.on('score:mutated', ({ reason }) => {
+    if (reason !== 'mix') adoptMixFromActiveModule();
+  });
+  eventBus.on('history:restored', () => adoptMixFromActiveModule());
   eventBus.on('mixer:toggle', (opts) => toggleStudioMixer(opts?.open));
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && modalEl) {

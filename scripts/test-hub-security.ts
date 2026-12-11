@@ -433,6 +433,25 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
     ]),
     makeScore([{ id: 1, frequency: 'base.f * 2^(1/999983) * 2^(1/999979) * 2^(1/999961) * 2^(1/999959)' }]),
     makeScore([{ id: 1, frequency: '(((((((2)^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2))^(1/2)' }]),
+    // Round-3 H2 shapes A, A-big, D, B, B2, C, C2
+    makeScore([{ id: 1, frequency: 'base.f * ((10001/10000)^(1/2))^(1180591620717411324740 - 1180591620717411303424)' }]),
+    makeScore([{ id: 1, frequency: 'base.f * ((10001/10000)^(1/2))^(1180591620717411368960 - 1180591620717411303424)' }]),
+    makeScore([
+      { id: 1, frequency: '(10001/10000)^((2^(1/2))^2 * 1000/2)' },
+      { id: 2, frequency: '[1].f^((2^(1/2))^2 * 8/2)' },
+      { id: 3, frequency: '[2].f^((2^(1/2))^2 * 8/2)' },
+    ]),
+    makeScore([{ id: 1, frequency: 'base.f * (7^356/5^430)^(1023/1024)' }]),
+    makeScore(Array.from({ length: 20 }, (_, i) => ({
+      id: i + 1,
+      frequency: 'base.f * ' + Array.from({ length: 5 }, () => '127^(65535/65536)').join(' * '),
+    }))),
+    makeScore([{ id: 1, frequency: 'base.f * 127^(4095/4096)' }]),
+    makeScore([{
+      id: 1,
+      frequency: 'base.f / (' + Array.from({ length: 12 }, (_, i) => `2^(${2 * i + 1}/12)`).join(' + ') + ' - 1)',
+    }]),
+    makeScore([{ id: 1, frequency: '100000000000 * (2^(1/16383) - 2^(1/16384))' }]),
   ];
   const t0 = performance.now();
   for (const [idx, s] of hostile.entries()) {
@@ -463,8 +482,8 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   assert.equal(validateAndCanonicalizeScore(JSON.stringify(sumScore)).ok, true, '70-term sum should pass Worker');
   assert.equal(checkScoreExactBudget(sumScore).ok, true, '70-term sum should pass client');
 
-  // Trivial equivalence canonical folding (M4)
-  const variants = ['base.f * (5/4)', 'base.f * (10/8)', 'base.f * 1.25', 'base.f * (1 * (5/4))', 'base.f * ((5/4) / 1)', 'base.f * --(5/4)'];
+  // Trivial equivalence canonical folding (M4), including unparenthesized `* 5/4` and `* 10/8`
+  const variants = ['base.f * 5/4', 'base.f * 10/8', 'base.f * (5/4)', 'base.f * (10/8)', 'base.f * 1.25', 'base.f * (1 * (5/4))', 'base.f * ((5/4) / 1)', 'base.f * --(5/4)'];
   const canons = new Set<string>();
   for (const expr of variants) {
     const r = validateAndCanonicalizeScore(JSON.stringify(makeScore([{ id: 1, frequency: expr }])));
@@ -473,7 +492,7 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   }
   assert.equal(canons.size, 1, `Expected all trivial variants to share one canonical form, got ${[...canons].join(' | ')}`);
 
-  // Module serialization retains mix, anchors, and per-note expression metadata (New #5)
+  // Module serialization retains mix, anchors, and clamped per-note metadata; addNote clears stale anchors; restoreHistoryVersion preserves v3Meta
   const richScore = {
     baseNote: { startTime: '0', duration: '1', frequency: '263' },
     notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f * (5/4)', pan: -0.35, brightness: 0.42, vibrato: 0.15, articulation: 'legato', voice: 'lead' }],
@@ -491,6 +510,30 @@ console.log('  ✓ 8. strips bidi overrides and ASCII control bytes from plain t
   assert.equal(serializedObj.notes[0].voice, 'lead');
   assert.equal(serializedObj.mix?.reverbWet, 0.6);
   assert.equal(serializedObj.anchors?.resolvesToBase, true);
+  mod.addNote({ startTime: 'base.t + base.d', duration: 'base.d', frequency: 'base.f' });
+  assert.equal(mod.createModuleJSON().anchors, undefined, 'Structural addNote should clear stale anchors');
+
+  const clampedMod = await Module.loadFromJSON({
+    baseNote: { startTime: '0', duration: '1', frequency: '263' },
+    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f', pan: 7, brightness: -2, vibrato: 5 }],
+  });
+  assert.equal(clampedMod.createModuleJSON().notes[0].pan, 1);
+  assert.equal(clampedMod.createModuleJSON().notes[0].brightness, 0);
+  assert.equal(clampedMod.createModuleJSON().notes[0].vibrato, 1);
+
+  const plainMod = await Module.loadFromJSON({
+    baseNote: { startTime: '0', duration: '1', frequency: '263' },
+    notes: [{ id: 1, startTime: 'base.t', duration: 'base.d', frequency: 'base.f' }],
+  });
+  const snap0 = plainMod.historySnapshot(false);
+  (plainMod.notes[1] as unknown as { v3Meta?: { pan?: number } }).v3Meta = { pan: 0.6 };
+  const snap1 = plainMod.historySnapshot(false);
+  const undone = await Module.loadFromJSON(JSON.parse(snap0.snapshotStr!));
+  undone._historyOrigin = snap0.version?.origin;
+  undone._historyVersion = snap0.version;
+  const restored = undone.restoreHistoryVersion(snap1.version);
+  assert.equal(restored, true);
+  assert.equal(undone.createModuleJSON().notes[0].pan, 0.6, 'restoreHistoryVersion must preserve v3Meta');
   console.log('  ✓ 18. H2 irrational bypasses blocked, 12-TET/paren/sum parity verified, trivial M4 folds hashed equally, Module serializes mix/anchors/v3Meta');
 }
 

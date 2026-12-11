@@ -579,7 +579,7 @@ function buildCards(tabOverride?: BrowserTab): UnifiedCard[] {
       if (!cm || typeof cm.slug !== 'string' || typeof cm.title !== 'string') continue;
       const ver = Number(cm.latestVersion) || 1;
       const author = typeof cm.authorHandle === 'string' ? cm.authorHandle : 'unknown';
-      const license = typeof cm.license === 'string' ? cm.license : 'CC0-1.0';
+      const license = typeof cm.license === 'string' && cm.license.trim() ? cm.license : '?';
       const desc = typeof cm.description === 'string' ? cm.description : '';
       const tags = Array.isArray(cm.tags) ? cm.tags.filter((t): t is string => typeof t === 'string') : [];
       const stats = cm.stats && typeof cm.stats === 'object' ? cm.stats : null;
@@ -704,7 +704,11 @@ async function compileCardScore(card: UnifiedCard): Promise<{ score: InputScore;
     if (!cached) {
       const resp = await fetch(`/modules/${card.shipped.file.split('/').map(encodeURIComponent).join('/')}`);
       if (!resp.ok) return null;
-      cached = (await resp.json()) as InputScore;
+      try {
+        cached = (await resp.json()) as InputScore;
+      } catch {
+        throw new Error(`Module file "${card.title}" is not valid JSON.`);
+      }
       shippedScoreCache.set(card.shipped.file, cached);
     }
     return { score: cached };

@@ -390,9 +390,12 @@ export async function analyzeModulePlacement(
   );
   if (timeShiftInvariant) {
     for (const [id, e1] of p1.entries) {
-      if (e1.start == null) continue;
       const eS = pShift.entries.get(id);
-      if (!eS || eS.start == null || !X.equals(X.sub(eS.start, e1.start), shiftTen)) {
+      if (e1.start != null && (!eS || eS.start == null || !X.equals(X.sub(eS.start, e1.start), shiftTen))) {
+        timeShiftInvariant = false;
+        break;
+      }
+      if (e1.freq != null && (!eS || eS.freq == null || !X.equals(eS.freq, e1.freq))) {
         timeShiftInvariant = false;
         break;
       }

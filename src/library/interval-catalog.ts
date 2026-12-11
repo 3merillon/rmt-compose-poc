@@ -260,7 +260,7 @@ const RAW_RATIOS: RawRatio[] = [
   [7, 6, 'Septimal minor 3rd', 'subminor', ['7-limit-ji', 'barbershop', 'bohlen-pierce'], ['m3', 'subminor 3rd', 'septimal']],
   [25, 21, 'Septimal augmented 2nd', 'augmented', ['7-limit-ji'], ['A2', 'septimal']],
   [49, 40, 'Septimal neutral 3rd (49/40)', 'neutral', ['7-limit-ji'], ['n3', 'septimal']],
-  [64, 49, 'Septimal diminished 4th (Double 7/8)', 'diminished', ['7-limit-ji'], ['d4', 'subfourth', 'septimal']],
+  [64, 49, 'Septimal diminished 4th (Double 8/7)', 'diminished', ['7-limit-ji'], ['d4', 'subfourth', 'septimal']],
   [9, 7, 'Septimal major 3rd', 'supermajor', ['7-limit-ji', 'bohlen-pierce'], ['M3', 'supermajor 3rd', 'septimal']],
   [35, 27, 'Septimal wide major 3rd (35/27)', 'supermajor', ['7-limit-ji'], ['M3', 'd4', 'septimal']],
   [21, 16, 'Septimal fourth (Narrow 4th)', 'perfect', ['7-limit-ji'], ['P4', 'septimal fourth', 'subfourth']],

@@ -1,0 +1,115 @@
+/**
+ * Dedicated module Web Worker for timeout-bounded evaluation of untrusted
+ * (community hub, shared link, local JSON upload, and audition) scores.
+ * Terminating the worker on timeout guarantees no algebraic edge case can
+ * ever block or freeze the main browser UI thread.
+ */
+import { Module } from '../module.ts';
+import { isMeasureNote } from '../note.ts';
+import type { InputScore } from '../model-types.ts';
+import * as X from '../value/exact.ts';
+
+export type SandboxEvalRequest =
+  | { mode: 'stats'; score: InputScore }
+  | { mode: 'audition'; score: InputScore };
+
+export type SandboxEvalResponse =
+  | {
+      ok: true;
+      mode: 'stats';
+      errors: string[];
+      warnings: string[];
+      events: Array<{ t: number; delta: number }>;
+      soundingCount: number;
+      maxEnd: number;
+      minHz: number | null;
+      maxHz: number | null;
+    }
+  | {
+      ok: true;
+      mode: 'audition';
+      notes: Array<{ startSec: number; durSec: number; freqHz: number; instrument?: string }>;
+    }
+  | { ok: false; error: string };
+
+self.onmessage = async (ev: MessageEvent<SandboxEvalRequest>) => {
+  const { mode, score } = ev.data;
+  const evalErrors: string[] = [];
+  const prevErr = console.error;
+  const prevInfo = console.info;
+  console.error = (...args: unknown[]) => evalErrors.push(args.map(String).join(' '));
+  console.info = () => {};
+  try {
+    const mod = await Module.loadFromJSON(score);
+    mod.evaluateModule();
+
+    if (mode === 'audition') {
+      const notes: Array<{ startSec: number; durSec: number; freqHz: number; instrument?: string }> = [];
+      for (const key of Object.keys(mod.notes)) {
+        const nid = Number(key);
+        if (nid === 0) continue;
+        const note = mod.notes[nid];
+        if (isMeasureNote(note) || !note.hasExpression('frequency') || !note.hasExpression('startTime') || !note.hasExpression('duration')) continue;
+        const f = X.toNumber(note.getExactVariable('frequency'), NaN);
+        const s = X.toNumber(note.getExactVariable('startTime'), NaN);
+        const d = X.toNumber(note.getExactVariable('duration'), NaN);
+        if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d)) continue;
+        notes.push({
+          startSec: s,
+          durSec: d,
+          freqHz: f,
+          instrument: note.properties.instrument ?? undefined,
+        });
+      }
+      const res: SandboxEvalResponse = { ok: true, mode: 'audition', notes };
+      self.postMessage(res);
+      return;
+    }
+
+    if (evalErrors.some((e) => /cycle/i.test(e))) {
+      const res: SandboxEvalResponse = { ok: false, error: 'Dependency cycle detected — cyclic modules cannot be uploaded.' };
+      self.postMessage(res);
+      return;
+    }
+
+    const events: Array<{ t: number; delta: number }> = [];
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    let soundingCount = 0;
+    let maxEnd = 0;
+    let minHz: number | null = null;
+    let maxHz: number | null = null;
+    for (const key of Object.keys(mod.notes)) {
+      const id = Number(key);
+      if (id === 0) continue;
+      const note = mod.notes[id];
+      if (isMeasureNote(note)) continue;
+      if (!note.hasExpression('frequency') || !note.hasExpression('startTime') || !note.hasExpression('duration')) continue;
+      const f = X.toNumber(note.getExactVariable('frequency'), NaN);
+      const s = X.toNumber(note.getExactVariable('startTime'), NaN);
+      const d = X.toNumber(note.getExactVariable('duration'), NaN);
+      if (!Number.isFinite(f) || !Number.isFinite(s) || !Number.isFinite(d)) {
+        errors.push(`Note [${id}] evaluates to non-finite frequency, start, or duration.`);
+        if (errors.length >= 10) break;
+        continue;
+      }
+      if (f <= 0 || d <= 0) {
+        warnings.push(`Note [${id}] has non-positive pitch or duration and will be silent.`);
+        continue;
+      }
+      soundingCount++;
+      if (minHz === null || f < minHz) minHz = f;
+      if (maxHz === null || f > maxHz) maxHz = f;
+      maxEnd = Math.max(maxEnd, s + d);
+      events.push({ t: s, delta: 1 }, { t: s + d, delta: -1 });
+    }
+    const res: SandboxEvalResponse = { ok: true, mode: 'stats', errors, warnings, events, soundingCount, maxEnd, minHz, maxHz };
+    self.postMessage(res);
+  } catch (e) {
+    const res: SandboxEvalResponse = { ok: false, error: `Evaluation failed: ${e instanceof Error ? e.message : String(e)}` };
+    self.postMessage(res);
+  } finally {
+    console.error = prevErr;
+    console.info = prevInfo;
+  }
+};
