@@ -834,10 +834,9 @@ export async function runScheduledGc(env: Env): Promise<void> {
   ];
   await gcOrphanedBlobs(env, shas);
 
-  // Age out 30-day community auto-quarantine withdrawal strikes so idle tombstones recover on schedule
+  // Age out and delete 30-day community auto-quarantine withdrawal strike/contour rows so idle or erased tombstones retain no pitch contours past 30 days
   const agedStrikeRows = await env.DB.prepare(
-    `UPDATE audit_log
-     SET action = 'community_withdraw_strike_aged'
+    `DELETE FROM audit_log
      WHERE target_type = 'tombstone'
        AND action = 'community_withdraw_strike'
        AND created_at < datetime('now', '-30 days')
@@ -854,6 +853,12 @@ export async function runScheduledGc(env: Env): Promise<void> {
       ).bind(dec, sub).run();
     }
   }
+  await env.DB.prepare(
+    `DELETE FROM audit_log
+     WHERE target_type = 'tombstone'
+       AND action IN ('community_withdraw_strike_aged', 'admin_withdraw_strike')
+       AND created_at < datetime('now', '-30 days')`,
+  ).run();
 
   // Sweep unreferenced D1 module_blobs rows older than 15 minutes (grace window protects in-flight uploads)
   await env.DB.prepare(
@@ -1062,14 +1067,21 @@ async function resolveEffectiveTombstoneStrikes(
   if (rawStrikes === 0 || !tombstone.subject_hmac) return rawStrikes;
 
   const aged = await env.DB.prepare(
-    `UPDATE audit_log
-     SET action = 'community_withdraw_strike_aged'
+    `DELETE FROM audit_log
      WHERE target_type = 'tombstone'
        AND target_id = ?
        AND action = 'community_withdraw_strike'
        AND created_at < datetime('now', '-30 days')
      RETURNING id`,
   ).bind(tombstone.subject_hmac).all<{ id: string }>();
+
+  await env.DB.prepare(
+    `DELETE FROM audit_log
+     WHERE target_type = 'tombstone'
+       AND target_id = ?
+       AND action IN ('community_withdraw_strike_aged', 'admin_withdraw_strike')
+       AND created_at < datetime('now', '-30 days')`,
+  ).bind(tombstone.subject_hmac).run();
 
   const agedCount = aged.results.length;
   if (agedCount > 0) {
@@ -2391,14 +2403,12 @@ export async function handleRequest(
         const alreadyAged = isCommunityQuar && Number.isFinite(quarMs) && (Date.now() - quarMs) > 30 * 86_400_000;
         if (!alreadyAged) {
           strikesOnErase += isCommunityQuar ? 1 : 3;
+          eraseStrikeEvents.push({
+            action: isCommunityQuar ? 'community_withdraw_strike' : 'admin_withdraw_strike',
+            createdAt: qh.quarantined_at ?? null,
+            pitchContour: contour,
+          });
         }
-        eraseStrikeEvents.push({
-          action: !isCommunityQuar
-            ? 'admin_withdraw_strike'
-            : (alreadyAged ? 'community_withdraw_strike_aged' : 'community_withdraw_strike'),
-          createdAt: qh.quarantined_at ?? null,
-          pitchContour: contour,
-        });
       }
     }
 
@@ -2447,7 +2457,7 @@ export async function handleRequest(
           crypto.randomUUID(),
           ev.action,
           eraseSubjectKey,
-          JSON.stringify({ erased: true, ...(ev.pitchContour ? { pitchContour: ev.pitchContour } : {}) }),
+          ev.pitchContour ? JSON.stringify({ pitchContour: ev.pitchContour }) : '{}',
           ev.createdAt,
         ),
       );
@@ -2596,29 +2606,29 @@ export async function handleRequest(
         const isCommunityQuar = !mod.quarantine_reason || mod.quarantine_reason === 'auto_report_threshold';
         const quarMs = parseSqliteUtcMs(mod.quarantined_at);
         const alreadyAged = isCommunityQuar && Number.isFinite(quarMs) && (Date.now() - quarMs) > 30 * 86_400_000;
-        const strikeDelta = alreadyAged ? 0 : (isCommunityQuar ? 1 : 3);
-        const auditAction = !isCommunityQuar
-          ? 'admin_withdraw_strike'
-          : (alreadyAged ? 'community_withdraw_strike_aged' : 'community_withdraw_strike');
-        if (user.subjectHmac && strikeDelta > 0) {
+        if (!alreadyAged) {
+          const strikeDelta = isCommunityQuar ? 1 : 3;
+          const auditAction = isCommunityQuar ? 'community_withdraw_strike' : 'admin_withdraw_strike';
+          if (user.subjectHmac) {
+            delStmts.push(
+              env.DB.prepare(
+                'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + ? WHERE subject_hmac = ?',
+              ).bind(strikeDelta, user.subjectHmac),
+            );
+          }
           delStmts.push(
             env.DB.prepare(
-              'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + ? WHERE subject_hmac = ?',
-            ).bind(strikeDelta, user.subjectHmac),
+              `INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json, created_at)
+               VALUES (?, NULL, ?, 'tombstone', ?, ?, COALESCE(?, datetime('now')))`,
+            ).bind(
+              crypto.randomUUID(),
+              auditAction,
+              authorSubjectKey,
+              pitchContour ? JSON.stringify({ pitchContour }) : '{}',
+              mod.quarantined_at ?? null,
+            ),
           );
         }
-        delStmts.push(
-          env.DB.prepare(
-            `INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json, created_at)
-             VALUES (?, NULL, ?, 'tombstone', ?, ?, COALESCE(?, datetime('now')))`,
-          ).bind(
-            crypto.randomUUID(),
-            auditAction,
-            authorSubjectKey,
-            JSON.stringify({ slug: delModMatch[1], ...(pitchContour ? { pitchContour } : {}) }),
-            mod.quarantined_at ?? null,
-          ),
-        );
       }
       await execBatch(env.DB, delStmts);
     } else {
@@ -3228,7 +3238,8 @@ export async function handleRequest(
       `SELECT detail_json FROM audit_log
        WHERE target_type = 'tombstone'
          AND target_id = ?
-         AND action IN ('community_withdraw_strike', 'community_withdraw_strike_aged', 'admin_withdraw_strike')
+         AND action IN ('community_withdraw_strike', 'admin_withdraw_strike')
+         AND created_at >= datetime('now', '-30 days')
        ORDER BY created_at DESC
        LIMIT 25`,
     ).bind(authorSubjectKey).all<{ detail_json: string }>();

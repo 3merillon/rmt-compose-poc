@@ -3828,8 +3828,20 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
   assert.equal(quotaAfterWithdraw.dailyLimit, 2);
   assert.equal(quotaAfterWithdraw.maxActive, 10);
 
+  // Within the 30-day quarantine window, tombstone audit_log rows store ONLY `{ pitchContour }` (never `slug`)
+  // and 1-pitch tweak of the withdrawn quarantined phrase returns 403 BLOCKED_HASH
+  const tombLogsBefore30d = hP7.sqlite.prepare("SELECT detail_json FROM audit_log WHERE target_type = 'tombstone'").all() as Array<{ detail_json: string }>;
+  assert.equal(tombLogsBefore30d.length, 3);
+  for (const tl of tombLogsBefore30d) {
+    const parsed = JSON.parse(tl.detail_json) as Record<string, unknown>;
+    assert.equal('slug' in parsed, false, 'Tombstone withdraw log must not retain public slug');
+    assert.equal('erased' in parsed, false, 'Tombstone withdraw log must store only minimal pitchContour');
+  }
+  hP7.sqlite.exec('DELETE FROM rate_limits');
+  assert.equal((await publishValidScore(hP7, vetP7, onePitchTweaked, '198.51.100.71')).status, 403, '1-pitch tweak of withdrawn quarantined module must be blocked (403) during 30-day window');
+
   // After 31 days pass, withdrawn community strikes age out back to 0 -> veteran 15/day, max 150 active,
-  // while 1-pitch tweak of the withdrawn quarantined phrase STILL returns 403 BLOCKED_HASH!
+  // AND the tombstone pitch-contour rows are physically deleted (matching public/privacy.html 30-day retention)!
   hP7.sqlite.exec("UPDATE audit_log SET created_at = datetime('now', '-31 days') WHERE action = 'community_withdraw_strike'");
   const quotaAfter31d = ((await (await hP7.call(new Request('https://hub.rmt.world/api/v1/auth/me', { headers: { Cookie: vetP7.cookie } }))).json()) as {
     user: { quota: { dailyLimit: number; maxActive: number } };
@@ -3841,8 +3853,59 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
     0,
     'Tombstone quarantine_strikes must decay back to 0 once 30-day community strikes expire',
   );
-  hP7.sqlite.exec('DELETE FROM rate_limits');
-  assert.equal((await publishValidScore(hP7, vetP7, onePitchTweaked, '198.51.100.71')).status, 403, '1-pitch tweak of withdrawn quarantined module must stay blocked (403)');
+  assert.equal(
+    Number(hP7.sqlite.prepare("SELECT COUNT(*) AS c FROM audit_log WHERE target_type = 'tombstone'").get()?.c ?? -1),
+    0,
+    'Expired >30-day tombstone pitch-contour audit_log rows must be deleted',
+  );
+  const privacyHtmlText = readFileSync(join(root, 'public/privacy.html'), 'utf8');
+  assert.ok(
+    privacyHtmlText.includes('30-day normalized pitch-interval contour') && privacyHtmlText.includes('automatically deleted after 30 days'),
+    'public/privacy.html Section 4 must accurately disclose the 30-day expiring quarantined pitch-interval contour',
+  );
+
+  // Erasing an account with 2 quarantined modules (`DELETE /api/v1/auth/me`) also purges its 2 tombstone contour rows after 30 days via `runScheduledGc`
+  const eraseP7 = await mkP7User(970099, '198.51.100.79');
+  const eraseSlugs: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    hP7.sqlite.exec('DELETE FROM rate_limits');
+    const pr = await publishValidScore(hP7, eraseP7, makeDistinctPublicScore(760 + i * 7), '198.51.100.79');
+    assert.equal(pr.status, 201);
+    eraseSlugs.push(((await pr.json()) as { module: { slug: string } }).module.slug);
+  }
+  for (const sl of eraseSlugs) {
+    for (const [idx, rep] of p7Reps.entries()) {
+      await hP7.call(new Request(`https://hub.rmt.world/api/v1/modules/${sl}/report`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://rmt.world',
+          Cookie: rep.cookie,
+          'X-CSRF-Token': rep.csrfToken,
+          'CF-Connecting-IP': `2001:db8:${700 + idx}::1`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ reason: 'spam-duplicate' }),
+      }));
+    }
+  }
+  const delEraseP7 = await hP7.call(new Request('https://hub.rmt.world/api/v1/auth/me', {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: eraseP7.cookie,
+      'X-CSRF-Token': eraseP7.csrfToken,
+      'CF-Connecting-IP': '198.51.100.79',
+    },
+  }));
+  assert.equal(delEraseP7.status, 200);
+  assert.equal(Number(hP7.sqlite.prepare("SELECT COUNT(*) AS c FROM audit_log WHERE target_type = 'tombstone'").get()?.c ?? -1), 2);
+  hP7.sqlite.exec("UPDATE audit_log SET created_at = datetime('now', '-31 days') WHERE target_type = 'tombstone'");
+  await runScheduledGc(hP7.env);
+  assert.equal(
+    Number(hP7.sqlite.prepare("SELECT COUNT(*) AS c FROM audit_log WHERE target_type = 'tombstone'").get()?.c ?? -1),
+    0,
+    'runScheduledGc must delete >30-day tombstone pitch-contour rows for erased accounts as well',
+  );
 
   // Admin takedown with `strikeAuthor: true` (+3) does NOT expire after 31 days
   const adminTd = await hP7.call(new Request(`https://hub.rmt.world/api/v1/admin/modules/${vetP7Slugs[3]}/takedown`, {
