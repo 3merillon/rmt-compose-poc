@@ -25,9 +25,9 @@
   },
   "vars": {
     // Operational mode: "off" (fail-closed default) | "read_only" (smoke test / emergency pause) | "public" (live unsupervised hub)
-    "HUB_MODE": "off",
+    "HUB_MODE": "public",
     // Kept aligned with HUB_MODE for legacy compatibility
-    "PUBLIC_HUB_ENABLED": "false",
+    "PUBLIC_HUB_ENABLED": "true",
     // Canonical score blob backend: "auto" (R2 when BUCKET bound, else D1) | "d1" | "r2"
     "BLOB_STORAGE_MODE": "auto",
     "D1_TOTAL_BLOB_MAX_BYTES": "400000000",
