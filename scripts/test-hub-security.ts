@@ -3670,7 +3670,267 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
   }
   assert.equal(decodeAudioDataCalls, 0, 'Oversized resampled WAV, OGG, and MP3 must ALL be rejected BEFORE ctx.decodeAudioData runs');
 
-  console.log('  ✓ 30. Pass-5 & Pass-6 audit regressions (local load & My Library decoupled from Hub caps, startup-vs-eval Worker timeout split, 5-slot unloadable_history + UI recovery, q+popular search paging, zero-false-positive bitmap guard, quarantine tier stability + 1-note-tweak block, 26-digit ratio literals + Nacre/La Veilleuse budgets, and WAV/FLAC/OGG/MP3 SFZ pre-decode resample caps) verified');
+  // 30G. Pass-7 audit regressions:
+  //   (1) Equal-step (whole-tone, 7-EDO, Bohlen-Pierce) & 6-semitone cluster chord+melody writing accepted without bitmap false positives
+  const wtStep = (k: number) => `2^(${2 * k}/12)`;
+  const edo7Step = (k: number) => `2^(${k}/7)`;
+  const bpStep = (k: number) => `3^(${k}/13)`;
+  const chromStep = (k: number) => `2^(${k}/12)`;
+  const wtChordMelody = (() => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    let t = 0;
+    const line = [0, 2, 4, 5, 3, 1, 2, 4];
+    for (let r = 0; r < 4; r++) {
+      for (let k = 0; k < 6; k++) ev.push({ t, d: 0.2, f: wtStep(k) });
+      t += 0.5;
+      for (let i = 0; i < 4; i++) {
+        ev.push({ t, d: 0.2, f: wtStep(line[(r * 3 + i) % 8]) });
+        t += 0.5;
+      }
+    }
+    return mkTex(ev);
+  })();
+  const edo7ChordPairSingle = (() => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    let t = 0;
+    for (let r = 0; r < 5; r++) {
+      for (let k = 0; k < 7; k++) ev.push({ t, d: 0.15, f: edo7Step(k) });
+      t += 0.4;
+      ev.push({ t, d: 0.15, f: edo7Step((r * 2) % 7) });
+      ev.push({ t, d: 0.15, f: edo7Step((r * 2 + 3) % 7) });
+      t += 0.4;
+      ev.push({ t, d: 0.15, f: edo7Step((r * 3 + 1) % 7) });
+      t += 0.4;
+    }
+    return mkTex(ev);
+  })();
+  const bpChordSteps = (() => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    let t = 0;
+    for (let r = 0; r < 4; r++) {
+      for (let k = 0; k < 6; k++) ev.push({ t, d: 0.2, f: bpStep(k) });
+      t += 0.5;
+      for (let i = 0; i < 4; i++) {
+        ev.push({ t, d: 0.2, f: bpStep((r + i * 2) % 6) });
+        t += 0.5;
+      }
+    }
+    return mkTex(ev);
+  })();
+  const cluster6PlusSingle = (() => {
+    const ev: Array<{ t: number; d: number; f: string }> = [];
+    let t = 0;
+    for (let r = 0; r < 4; r++) {
+      for (let k = 0; k < 6; k++) ev.push({ t, d: 0.5, f: chromStep(k + (r % 2)) });
+      t += 0.5;
+      for (let i = 0; i < 3; i++) {
+        ev.push({ t, d: 0.5, f: chromStep((r * 2 + i * 3) % 7) });
+        t += 0.5;
+      }
+    }
+    return mkTex(ev);
+  })();
+  for (const [lbl, sc] of [
+    ['whole-tone staccato 6-note chord + melody', wtChordMelody],
+    ['7-EDO staccato 7-note chord + pair + single', edo7ChordPairSingle],
+    ['Bohlen-Pierce staccato 6-note stack + steps', bpChordSteps],
+    ['6-semitone cluster + 3 single notes', cluster6PlusSingle],
+  ] as const) {
+    const vr = validateAndCanonicalizeScore(JSON.stringify(sc));
+    assert.equal(vr.ok, true, `Pass-7 equal-step/cluster piece "${lbl}" must pass: ${vr.ok ? '' : vr.error}`);
+  }
+
+  //   (2) Withdrawn community-quarantine strikes age out after 30 days (while admin takedown strikes persist),
+  //       AND 1-pitch-tweak / 1-appended-note evasions on an author's quarantined >=5-note score are blocked!
+  const hP7 = createWorkerSqliteHarness({ MAX_UPLOADS_PER_HOUR: '500', GLOBAL_MAX_UPLOADS_PER_HOUR: '5000' });
+  const mkP7User = async (gid: number, ip: string) => {
+    hP7.setOAuthProfile({ githubId: gid });
+    const u = (await hP7.signInOAuth('github', ip)).session!;
+    hP7.sqlite.prepare("UPDATE users SET created_at = datetime('now', '-40 days') WHERE id = ?").run(u.userId);
+    hP7.sqlite.prepare("UPDATE account_tombstones SET first_seen_at = datetime('now', '-40 days') WHERE pseudonym = ?").run(u.pseudonym);
+    return u;
+  };
+  const vetP7 = await mkP7User(970001, '198.51.100.71');
+  const otherP7 = await mkP7User(970002, '198.51.100.72');
+  const p7Reps = [
+    await mkP7User(970010, '2001:db8:700::1'),
+    await mkP7User(970011, '2001:db8:701::1'),
+    await mkP7User(970012, '2001:db8:702::1'),
+    await mkP7User(970013, '2001:db8:703::1'),
+  ];
+  const fiveNotePhrase = {
+    baseNote: { frequency: '220', startTime: '0', duration: '1/2', instrument: 'piano' },
+    notes: [
+      { id: 1, startTime: '0', duration: '0.5', frequency: 'base.f' },
+      { id: 2, startTime: '0.5', duration: '0.5', frequency: 'base.f * (9/8)' },
+      { id: 3, startTime: '1', duration: '0.5', frequency: 'base.f * (5/4)' },
+      { id: 4, startTime: '1.5', duration: '0.5', frequency: 'base.f * (3/2)' },
+      { id: 5, startTime: '2', duration: '1', frequency: 'base.f * (5/3)' },
+    ],
+  };
+  const vetP7Slugs: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    hP7.sqlite.exec('DELETE FROM rate_limits');
+    const sc = i === 0 ? fiveNotePhrase : makeDistinctPublicScore(700 + i * 7);
+    const pr = await publishValidScore(hP7, vetP7, sc, '198.51.100.71');
+    assert.equal(pr.status, 201);
+    vetP7Slugs.push(((await pr.json()) as { module: { slug: string } }).module.slug);
+  }
+  for (let k = 0; k < 3; k++) {
+    for (const [idx, rep] of p7Reps.entries()) {
+      const rr = await hP7.call(new Request(`https://hub.rmt.world/api/v1/modules/${vetP7Slugs[k]}/report`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://rmt.world',
+          Cookie: rep.cookie,
+          'X-CSRF-Token': rep.csrfToken,
+          'CF-Connecting-IP': `2001:db8:${700 + idx}::1`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ reason: 'audio-hazard' }),
+      }));
+      assert.equal(rr.status, 201);
+    }
+  }
+  // 1-pitch-changed (`5/3 -> 27/16`) and 1-extra-note-appended copies by `vetP7` are blocked while quarantined (409),
+  // whereas `otherP7` with a distinct rhythm on those pitches is allowed (201)!
+  const onePitchTweaked = JSON.parse(JSON.stringify(fiveNotePhrase)) as { notes: Array<Record<string, unknown>> };
+  onePitchTweaked.notes[4].frequency = 'base.f * (27/16)';
+  const oneNoteAppended = JSON.parse(JSON.stringify(fiveNotePhrase)) as { notes: Array<Record<string, unknown>> };
+  oneNoteAppended.notes.push({ id: 6, startTime: '3', duration: '0.5', frequency: 'base.f * 2' });
+  const otherRhythmCopy = JSON.parse(JSON.stringify(fiveNotePhrase)) as { notes: Array<Record<string, unknown>> };
+  otherRhythmCopy.notes.forEach((n, idx) => { n.startTime = String(idx * 0.75); n.duration = '0.6'; });
+
+  // Temporarily age 1 of the 3 quarantines so `vetP7` is not at `QUOTA_DAILY` when testing contour rejection
+  hP7.sqlite.prepare("UPDATE modules SET quarantined_at = datetime('now', '-31 days') WHERE slug = ?").run(vetP7Slugs[2]);
+  hP7.sqlite.exec('DELETE FROM rate_limits');
+  assert.equal((await publishValidScore(hP7, vetP7, onePitchTweaked, '198.51.100.71')).status, 409, '1-pitch tweak on quarantined 5-note phrase must return 409');
+  assert.equal((await publishValidScore(hP7, vetP7, oneNoteAppended, '198.51.100.71')).status, 409, '1-note append on quarantined 5-note phrase must return 409');
+  assert.equal((await publishValidScore(hP7, otherP7, otherRhythmCopy, '198.51.100.72')).status, 201, 'Other account with new rhythm must not be blocked');
+
+  // Put `vetP7Slugs[2]` back to fresh quarantine, then withdraw all 3 quarantined modules -> 3 active strikes -> 2/day, max 10 active
+  hP7.sqlite.prepare("UPDATE modules SET quarantined_at = datetime('now') WHERE slug = ?").run(vetP7Slugs[2]);
+  for (let k = 0; k < 3; k++) {
+    const dr = await hP7.call(new Request(`https://hub.rmt.world/api/v1/modules/${vetP7Slugs[k]}`, {
+      method: 'DELETE',
+      headers: {
+        Origin: 'https://rmt.world',
+        Cookie: vetP7.cookie,
+        'X-CSRF-Token': vetP7.csrfToken,
+        'CF-Connecting-IP': '198.51.100.71',
+      },
+    }));
+    assert.equal(dr.status, 200);
+  }
+  const quotaAfterWithdraw = ((await (await hP7.call(new Request('https://hub.rmt.world/api/v1/auth/me', { headers: { Cookie: vetP7.cookie } }))).json()) as {
+    user: { quota: { dailyLimit: number; maxActive: number } };
+  }).user.quota;
+  assert.equal(quotaAfterWithdraw.dailyLimit, 2);
+  assert.equal(quotaAfterWithdraw.maxActive, 10);
+
+  // After 31 days pass, withdrawn community strikes age out back to 0 -> veteran 15/day, max 150 active,
+  // while 1-pitch tweak of the withdrawn quarantined phrase STILL returns 403 BLOCKED_HASH!
+  hP7.sqlite.exec("UPDATE audit_log SET created_at = datetime('now', '-31 days') WHERE action = 'community_withdraw_strike'");
+  const quotaAfter31d = ((await (await hP7.call(new Request('https://hub.rmt.world/api/v1/auth/me', { headers: { Cookie: vetP7.cookie } }))).json()) as {
+    user: { quota: { dailyLimit: number; maxActive: number } };
+  }).user.quota;
+  assert.equal(quotaAfter31d.dailyLimit, 15, 'Withdrawn community-quarantine strikes must age out after 30 days');
+  assert.equal(quotaAfter31d.maxActive, 150);
+  assert.equal(
+    Number(hP7.sqlite.prepare('SELECT quarantine_strikes AS s FROM account_tombstones WHERE pseudonym = ?').get(vetP7.pseudonym)?.s ?? -1),
+    0,
+    'Tombstone quarantine_strikes must decay back to 0 once 30-day community strikes expire',
+  );
+  hP7.sqlite.exec('DELETE FROM rate_limits');
+  assert.equal((await publishValidScore(hP7, vetP7, onePitchTweaked, '198.51.100.71')).status, 403, '1-pitch tweak of withdrawn quarantined module must stay blocked (403)');
+
+  // Admin takedown with `strikeAuthor: true` (+3) does NOT expire after 31 days
+  const adminTd = await hP7.call(new Request(`https://hub.rmt.world/api/v1/admin/modules/${vetP7Slugs[3]}/takedown`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${TEST_ADMIN_BEARER_FIXTURE}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ blockHashes: true, strikeAuthor: true, reason: 'confirmed_abuse' }),
+  }));
+  assert.equal(adminTd.status, 200);
+  hP7.sqlite.exec("UPDATE audit_log SET created_at = datetime('now', '-60 days')");
+  await runScheduledGc(hP7.env);
+  const quotaAfterAdminStrike = ((await (await hP7.call(new Request('https://hub.rmt.world/api/v1/auth/me', { headers: { Cookie: vetP7.cookie } }))).json()) as {
+    user: { quota: { dailyLimit: number; maxActive: number } };
+  }).user.quota;
+  assert.equal(quotaAfterAdminStrike.dailyLimit, 2, 'Admin takedown strikes must not expire after 30 days');
+  hP7.sqlite.close();
+
+  //   (3) Real shipped `.m4a` sample estimate AND oversized low-rate `.m4a` (including zeroed-mdhd/stts-only `.m4a`) pre-decode SFZ rejection
+  const realM4aPath = join(root, 'public/samples/piano/C4.m4a');
+  if (existsSync(realM4aPath)) {
+    const c4Buf = readFileSync(realM4aPath);
+    const c4Ab: ArrayBuffer = new Uint8Array(c4Buf).buffer;
+    const c4Est = estimateAudioContainerChannelFrames(c4Ab, 48_000);
+    assert.ok(c4Est !== null && c4Est > 500_000 && c4Est < 900_000, `Expected C4.m4a ~678k frames @ 48kHz, got ${c4Est}`);
+  }
+  const buildTestM4a = (opts: { mdhdDuration: number; sttsSampleCount: number; sampleRate: number; channels: number }): ArrayBuffer => {
+    const box = (type: string, payload: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(8 + payload.byteLength);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, out.byteLength, false);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(payload, 8);
+      return out;
+    };
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const len = arrs.reduce((s, a) => s + a.byteLength, 0);
+      const out = new Uint8Array(len);
+      let off = 0;
+      for (const a of arrs) { out.set(a, off); off += a.byteLength; }
+      return out;
+    };
+    const ftypBody = new Uint8Array(12);
+    ['M', '4', 'A', ' '].forEach((c, i) => { ftypBody[i] = c.charCodeAt(0); });
+    const mvhdBody = new Uint8Array(20);
+    const mvhdDv = new DataView(mvhdBody.buffer);
+    mvhdDv.setUint32(12, opts.sampleRate, false);
+    mvhdDv.setUint32(16, opts.mdhdDuration, false);
+    const mdhdBody = new Uint8Array(20);
+    const mdhdDv = new DataView(mdhdBody.buffer);
+    mdhdDv.setUint32(12, opts.sampleRate, false);
+    mdhdDv.setUint32(16, opts.mdhdDuration, false);
+    const hdlrBody = new Uint8Array(16);
+    ['s', 'o', 'u', 'n'].forEach((c, i) => { hdlrBody[8 + i] = c.charCodeAt(0); });
+    const mp4aBody = new Uint8Array(28);
+    const mp4aDv = new DataView(mp4aBody.buffer);
+    mp4aDv.setUint16(6, 1, false);
+    mp4aDv.setUint16(16, opts.channels, false);
+    mp4aDv.setUint16(18, 16, false);
+    mp4aDv.setUint32(24, (opts.sampleRate & 0xffff) << 16, false);
+    const stsdHeader = new Uint8Array(8);
+    new DataView(stsdHeader.buffer).setUint32(4, 1, false);
+    const stsd = box('stsd', concat(stsdHeader, box('mp4a', mp4aBody)));
+    const sttsBody = new Uint8Array(16);
+    const sttsDv = new DataView(sttsBody.buffer);
+    sttsDv.setUint32(4, 1, false);
+    sttsDv.setUint32(8, opts.sttsSampleCount, false);
+    sttsDv.setUint32(12, 1024, false);
+    const stbl = box('stbl', concat(stsd, box('stts', sttsBody)));
+    const minf = box('minf', concat(box('smhd', new Uint8Array(8)), stbl));
+    const mdia = box('mdia', concat(box('mdhd', mdhdBody), box('hdlr', hdlrBody), minf));
+    const moov = box('moov', concat(box('mvhd', mvhdBody), box('trak', mdia)));
+    const file = concat(box('ftyp', ftypBody), moov);
+    return new Uint8Array(file).buffer;
+  };
+  const m4aOversized = buildTestM4a({ mdhdDuration: 9_600_000, sttsSampleCount: 9_375, sampleRate: 8_000, channels: 1 }); // 1200s @ 8kHz -> 57.6M @ 48kHz
+  const m4aZeroMdhdSpoof = buildTestM4a({ mdhdDuration: 0, sttsSampleCount: 10_000, sampleRate: 8_000, channels: 1 }); // 10,240,000 ticks @ 8kHz -> 61.44M @ 48kHz
+  assert.equal(estimateAudioContainerChannelFrames(m4aOversized, 48_000), 57_600_000);
+  assert.equal(estimateAudioContainerChannelFrames(m4aZeroMdhdSpoof, 48_000), 61_440_000);
+  for (const [tag, m4aBuf] of [['m4a-std', m4aOversized], ['m4a-stts', m4aZeroMdhdSpoof]] as const) {
+    const sfzFile = new File(['<region> sample=lowrate.m4a key=60\n'], `${tag}.sfz`, { type: 'text/plain' });
+    const sampleFile = new File([m4aBuf], 'lowrate.m4a', { type: 'audio/mp4' });
+    await assert.rejects(
+      () => loadLocalSfzFiles(mockCtx48k, [sfzFile, sampleFile]),
+      /maximum decoded PCM memory budget/,
+    );
+  }
+  assert.equal(decodeAudioDataCalls, 0, 'Oversized resampled M4A (including zeroed-mdhd stts spoof) must be rejected BEFORE ctx.decodeAudioData runs');
+
+  console.log('  ✓ 30. Pass-5, Pass-6 & Pass-7 audit regressions (local load & My Library decoupled from Hub caps, startup-vs-eval Worker timeout split, 5-slot unloadable_history + UTC/confirm UI, q+popular search paging, zero-false-positive bitmap guard, 30-day withdrawn strike ageing + 1-pitch-tweak quarantine block, 26-digit ratio literals + Nacre/La Veilleuse budgets, and WAV/FLAC/OGG/MP3/M4A SFZ pre-decode resample caps) verified');
 }
 
 console.log('\nAll 30 community hub adversarial security & full-stack parity suites passed.');

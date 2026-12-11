@@ -617,6 +617,225 @@ export function estimateAudioContainerChannelFrames(ab: ArrayBuffer, targetSampl
         }
       }
     }
+  } else if (ab.byteLength >= 36 && fourcc(4) === 'ftyp') {
+    // ISO BMFF / MP4 / M4A (AAC, ALAC, Opus, FLAC, LPCM in .m4a / .mp4 container)
+    const AUDIO_SAMPLE_ENTRIES = new Set([
+      'mp4a', 'alac', 'Opus', 'fLaC', 'lpcm', 'sowt', 'twos',
+      'fl32', 'fl64', 'in24', 'in32', 'ulaw', 'alaw', 'ac-3', 'ec-3',
+    ]);
+    const readBoxHeader = (pos: number, end: number): { type: string; body: number; next: number } | null => {
+      if (pos + 8 > end) return null;
+      const size32 = view.getUint32(pos, false);
+      const type = fourcc(pos + 4);
+      let hdr = 8;
+      let total = size32;
+      if (size32 === 1) {
+        if (pos + 16 > end) return null;
+        total = view.getUint32(pos + 8, false) * 0x100000000 + view.getUint32(pos + 12, false);
+        hdr = 16;
+      } else if (size32 === 0) {
+        total = end - pos;
+      }
+      if (!Number.isFinite(total) || total < hdr || pos + total > end) return null;
+      return { type, body: pos + hdr, next: pos + total };
+    };
+
+    let mvhdTimescale = 0;
+    let mvhdDuration = 0;
+    let moofTotalTicks = 0;
+    let moofDefaultSampleDur = 1024;
+    const audioTracks: Array<{ ch: number; fileRate: number; mdhdTimescale: number; mdhdTicks: number }> = [];
+
+    let topPos = 0;
+    while (topPos + 8 <= ab.byteLength) {
+      const box = readBoxHeader(topPos, ab.byteLength);
+      if (!box) break;
+      if (box.type === 'moov') {
+        let moovPos = box.body;
+        while (moovPos + 8 <= box.next) {
+          const cb = readBoxHeader(moovPos, box.next);
+          if (!cb) break;
+          if (cb.type === 'mvhd') {
+            const ver = view.getUint8(cb.body);
+            if (ver === 1 && cb.body + 32 <= cb.next) {
+              mvhdTimescale = view.getUint32(cb.body + 20, false);
+              mvhdDuration = view.getUint32(cb.body + 24, false) * 0x100000000 + view.getUint32(cb.body + 28, false);
+            } else if (ver === 0 && cb.body + 20 <= cb.next) {
+              mvhdTimescale = view.getUint32(cb.body + 12, false);
+              mvhdDuration = view.getUint32(cb.body + 16, false);
+            }
+          } else if (cb.type === 'mvex') {
+            let mvPos = cb.body;
+            while (mvPos + 8 <= cb.next) {
+              const mb = readBoxHeader(mvPos, cb.next);
+              if (!mb) break;
+              if (mb.type === 'trex' && mb.body + 20 <= mb.next) {
+                const defDur = view.getUint32(mb.body + 12, false);
+                if (defDur > 0) moofDefaultSampleDur = defDur;
+              }
+              mvPos = mb.next;
+            }
+          } else if (cb.type === 'trak') {
+            let isAudioTrack = false;
+            let mdhdTimescale = 0;
+            let mdhdDuration = 0;
+            let stsdChannels = 0;
+            let stsdSampleRate = 0;
+            let sttsDurationTicks = 0;
+
+            let trakPos = cb.body;
+            while (trakPos + 8 <= cb.next) {
+              const tb = readBoxHeader(trakPos, cb.next);
+              if (!tb) break;
+              if (tb.type === 'mdia') {
+                let mdiaPos = tb.body;
+                while (mdiaPos + 8 <= tb.next) {
+                  const mb = readBoxHeader(mdiaPos, tb.next);
+                  if (!mb) break;
+                  if (mb.type === 'mdhd') {
+                    const ver = view.getUint8(mb.body);
+                    if (ver === 1 && mb.body + 32 <= mb.next) {
+                      mdhdTimescale = view.getUint32(mb.body + 20, false);
+                      mdhdDuration = view.getUint32(mb.body + 24, false) * 0x100000000 + view.getUint32(mb.body + 28, false);
+                    } else if (ver === 0 && mb.body + 20 <= mb.next) {
+                      mdhdTimescale = view.getUint32(mb.body + 12, false);
+                      mdhdDuration = view.getUint32(mb.body + 16, false);
+                    }
+                  } else if (mb.type === 'hdlr' && mb.body + 12 <= mb.next) {
+                    if (fourcc(mb.body + 8) === 'soun') isAudioTrack = true;
+                  } else if (mb.type === 'minf') {
+                    let minfPos = mb.body;
+                    while (minfPos + 8 <= mb.next) {
+                      const fb = readBoxHeader(minfPos, mb.next);
+                      if (!fb) break;
+                      if (fb.type === 'smhd') {
+                        isAudioTrack = true;
+                      } else if (fb.type === 'stbl') {
+                        let stblPos = fb.body;
+                        while (stblPos + 8 <= fb.next) {
+                          const sb = readBoxHeader(stblPos, fb.next);
+                          if (!sb) break;
+                          if (sb.type === 'stsd' && sb.body + 8 <= sb.next) {
+                            const entryCount = view.getUint32(sb.body + 4, false);
+                            if (entryCount >= 1) {
+                              const ent = readBoxHeader(sb.body + 8, sb.next);
+                              if (ent && AUDIO_SAMPLE_ENTRIES.has(ent.type)) {
+                                isAudioTrack = true;
+                                if (ent.body + 28 <= ent.next) {
+                                  const qtVer = view.getUint16(ent.body + 8, false);
+                                  if (qtVer === 2 && ent.body + 40 <= ent.next) {
+                                    stsdSampleRate = view.getFloat64(ent.body + 28, false);
+                                    stsdChannels = view.getUint32(ent.body + 36, false);
+                                  } else {
+                                    stsdChannels = view.getUint16(ent.body + 16, false);
+                                    stsdSampleRate = view.getUint32(ent.body + 24, false) >>> 16;
+                                  }
+                                  const childStart = ent.body + (qtVer === 2 ? 64 : qtVer === 1 ? 44 : 28);
+                                  let cp = childStart;
+                                  while (cp + 8 <= ent.next) {
+                                    const acb = readBoxHeader(cp, ent.next);
+                                    if (!acb) break;
+                                    if (acb.type === 'alac' && acb.body + 28 <= acb.next) {
+                                      const alacCh = view.getUint8(acb.body + 13);
+                                      const alacSr = view.getUint32(acb.body + 24, false);
+                                      if (alacCh > stsdChannels) stsdChannels = alacCh;
+                                      if (alacSr > 0) stsdSampleRate = alacSr;
+                                    }
+                                    cp = acb.next;
+                                  }
+                                }
+                              }
+                            }
+                          } else if (sb.type === 'stts' && sb.body + 8 <= sb.next) {
+                            const count = view.getUint32(sb.body + 4, false);
+                            const maxEntries = Math.min(count, Math.floor((sb.next - (sb.body + 8)) / 8));
+                            let ep = sb.body + 8;
+                            for (let k = 0; k < maxEntries; k++, ep += 8) {
+                              const sc = view.getUint32(ep, false);
+                              const sd = view.getUint32(ep + 4, false);
+                              sttsDurationTicks += sc * sd;
+                            }
+                          }
+                          stblPos = sb.next;
+                        }
+                      }
+                      minfPos = fb.next;
+                    }
+                  }
+                  mdiaPos = mb.next;
+                }
+              }
+              trakPos = tb.next;
+            }
+
+            if (isAudioTrack) {
+              const ch = Math.max(1, Math.min(32, stsdChannels || 2));
+              const fileRate = stsdSampleRate > 0 ? stsdSampleRate : (mdhdTimescale > 0 ? mdhdTimescale : 48_000);
+              audioTracks.push({
+                ch,
+                fileRate,
+                mdhdTimescale,
+                mdhdTicks: Math.max(mdhdDuration, sttsDurationTicks),
+              });
+            }
+          }
+          moovPos = cb.next;
+        }
+      } else if (box.type === 'moof') {
+        let moofPos = box.body;
+        while (moofPos + 8 <= box.next) {
+          const tb = readBoxHeader(moofPos, box.next);
+          if (!tb) break;
+          if (tb.type === 'traf') {
+            let trafDefaultDur = moofDefaultSampleDur;
+            let trafPos = tb.body;
+            while (trafPos + 8 <= tb.next) {
+              const rb = readBoxHeader(trafPos, tb.next);
+              if (!rb) break;
+              if (rb.type === 'tfhd' && rb.body + 8 <= rb.next) {
+                const flags = (view.getUint8(rb.body + 1) << 16) | (view.getUint8(rb.body + 2) << 8) | view.getUint8(rb.body + 3);
+                let off = rb.body + 8;
+                if (flags & 0x000001) off += 8;
+                if (flags & 0x000002) off += 4;
+                if ((flags & 0x000008) && off + 4 <= rb.next) trafDefaultDur = view.getUint32(off, false);
+              } else if (rb.type === 'trun' && rb.body + 8 <= rb.next) {
+                const flags = (view.getUint8(rb.body + 1) << 16) | (view.getUint8(rb.body + 2) << 8) | view.getUint8(rb.body + 3);
+                const sampleCount = view.getUint32(rb.body + 4, false);
+                if (flags & 0x000100) {
+                  let off = rb.body + 8 + ((flags & 0x000001) ? 4 : 0) + ((flags & 0x000004) ? 4 : 0);
+                  const stride = 4 + ((flags & 0x000200) ? 4 : 0) + ((flags & 0x000400) ? 4 : 0) + ((flags & 0x000800) ? 4 : 0);
+                  const maxN = Math.min(sampleCount, Math.floor(Math.max(0, rb.next - off) / stride));
+                  for (let k = 0; k < maxN; k++, off += stride) {
+                    moofTotalTicks += view.getUint32(off, false);
+                  }
+                } else {
+                  moofTotalTicks += sampleCount * trafDefaultDur;
+                }
+              }
+              trafPos = rb.next;
+            }
+          }
+          moofPos = tb.next;
+        }
+      }
+      topPos = box.next;
+    }
+
+    let bestAudioFrames = 0;
+    const mvhdSec = mvhdTimescale > 0 ? mvhdDuration / mvhdTimescale : 0;
+    for (const tr of audioTracks) {
+      const ts = tr.mdhdTimescale > 0 ? tr.mdhdTimescale : tr.fileRate;
+      const mdhdSec = ts > 0 ? tr.mdhdTicks / ts : 0;
+      const moofSec = ts > 0 ? moofTotalTicks / ts : 0;
+      const durSec = Math.max(mdhdSec, mvhdSec, moofSec);
+      if (durSec > 0 && Number.isFinite(durSec)) {
+        const estFrames = Math.ceil(durSec * tr.fileRate * tr.ch * scaleForRate(tr.fileRate));
+        if (estFrames > bestAudioFrames) bestAudioFrames = estFrames;
+      }
+    }
+    if (bestAudioFrames > 0) {
+      return bestAudioFrames;
+    }
   } else {
     // MP3 (optional ID3v2 header(s) followed by MPEG-1 / MPEG-2 / MPEG-2.5 Layer I/II/III frames)
     let pos = 0;

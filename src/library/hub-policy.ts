@@ -695,6 +695,7 @@ export function detectPianoRollRaster(
     let nonEmptyCols = 0;
     let fullStemCols = 0;
     let thinCrossbarCols = 0;
+    let borderSpanCrossbarCols = 0;
     let maxRowsInCol = 0;
     let parity0 = 0;
     let parity1 = 0;
@@ -705,6 +706,9 @@ export function detectPianoRollRaster(
       occupiedCells += rows.size;
       if (rows.size >= fullStemThreshold) fullStemCols++;
       if (rows.size >= 1 && rows.size <= 3) thinCrossbarCols++;
+      if (rows.size >= 2 && rows.size <= 3 && rows.has(0) && rows.has(numRows - 1)) {
+        borderSpanCrossbarCols++;
+      }
       if (rows.size > maxRowsInCol) maxRowsInCol = rows.size;
       for (const r of rows) {
         if (((c + r) & 1) === 0) parity0++;
@@ -757,7 +761,7 @@ export function detectPianoRollRaster(
       && meanColDensity >= 1.5;
 
     // 2. Detached equal-step pitch-row pixel matrix (>= 6 evenly spaced pitch tracks with >= 5-row vertical stems
-    //    and thin crossbars; never fires on JI harmonies, legato accompaniment, oom-pah, or 3/4-voice voicings):
+    //    and top+bottom frame-border crossbars; never fires on equal-step or cluster chord+melody writing):
     const isUniformPixelMatrix =
       numRows >= 6
       && nonEmptyCols >= 8
@@ -766,10 +770,11 @@ export function detectPianoRollRaster(
       && uniformRowGapShare >= 0.85
       && maxRowsInCol >= 5
       && fullStemCols >= 3
-      && thinCrossbarCols >= 2;
+      && thinCrossbarCols >= 2
+      && borderSpanCrossbarCols >= 3;
 
     // 3. Dense adjacent-semitone chromatic bitmap banner (>= 7 consecutive ~100-cent tracks with >= 6-semitone
-    //    cluster stems interleaved with thin crossbars):
+    //    cluster stems interleaved with top+bottom frame-border crossbars):
     const isChromaticClusterBitmap =
       numRows >= 7
       && nonEmptyCols >= 8
@@ -779,7 +784,8 @@ export function detectPianoRollRaster(
       && medianRowGap <= 125
       && maxRowsInCol >= 6
       && fullStemCols >= 3
-      && thinCrossbarCols >= 3;
+      && thinCrossbarCols >= 3
+      && borderSpanCrossbarCols >= 3;
 
     if (isCheckerboard || isUniformPixelMatrix || isChromaticClusterBitmap) {
       return {
@@ -1076,6 +1082,92 @@ export function analyzePublicScoreEvents(
       pitchContourCanonical,
     },
   };
+}
+
+function flattenPitchContourBins(contour: string): number[] | null {
+  if (typeof contour !== 'string' || !contour.startsWith('pc1|')) return null;
+  const body = contour.slice(4);
+  if (!body) return null;
+  const out: number[] = [];
+  for (const step of body.split(';')) {
+    if (!step) continue;
+    for (const tok of step.split(',')) {
+      if (!tok) continue;
+      const v = Number(tok);
+      if (!Number.isInteger(v)) return null;
+      out.push(v);
+      if (out.length > PUBLIC_MAX_NOTES) return null;
+    }
+  }
+  return out;
+}
+
+/**
+ * Per-author near-duplicate pitch-contour matcher (>= 5 notes, >= 80% ordered
+ * Sørensen–Dice overlap within ±10 cents across transposition-aligned anchors).
+ * Used strictly on an author's own quarantined/withdrawn modules so changing
+ * one pitch or appending one note cannot launder an active quarantine.
+ */
+export function arePitchContoursNearDuplicate(contourA: string, contourB: string): boolean {
+  if (contourA === contourB && contourA.startsWith('pc1|')) return true;
+  const a = flattenPitchContourBins(contourA);
+  const b = flattenPitchContourBins(contourB);
+  if (!a || !b) return false;
+  const n = a.length;
+  const m = b.length;
+  if (n < 5 || m < 5) return false;
+  const total = n + m;
+  const minMatched = Math.ceil(0.40 * total); // 2 * matched / (n + m) >= 0.80
+  if (Math.min(n, m) < minMatched) return false;
+
+  const anchorIndices = (len: number): number[] => {
+    const set = new Set<number>();
+    const mid = len >> 1;
+    for (const idx of [0, 1, 2, mid - 1, mid, mid + 1, len - 3, len - 2, len - 1]) {
+      if (idx >= 0 && idx < len) set.add(idx);
+    }
+    return [...set];
+  };
+  const aAnchors = anchorIndices(n);
+  const bAnchors = anchorIndices(m);
+  const maxBand = Math.min(48, (total - 2 * minMatched) + 2);
+  const deltas = new Set<number>([0]);
+  for (const ia of aAnchors) {
+    for (const ib of bAnchors) {
+      if (Math.abs(ia - ib) <= maxBand + 2) {
+        deltas.add(b[ib] - a[ia]);
+      }
+    }
+  }
+
+  let prev = new Int32Array(m + 1);
+  let curr = new Int32Array(m + 1);
+  for (const delta of deltas) {
+    prev.fill(0);
+    for (let i = 1; i <= n; i++) {
+      const jLo = Math.max(1, i - maxBand);
+      const jHi = Math.min(m, i + maxBand);
+      curr[jLo - 1] = 0;
+      const ai = a[i - 1] + delta;
+      const prevHi = Math.min(m, i - 1 + maxBand);
+      for (let j = jLo; j <= jHi; j++) {
+        const diag = j - 1 <= prevHi ? prev[j - 1] : 0;
+        if (Math.abs(ai - b[j - 1]) <= 1) {
+          curr[j] = diag + 1;
+        } else {
+          const up = j <= prevHi ? prev[j] : 0;
+          const left = curr[j - 1];
+          curr[j] = up >= left ? up : left;
+        }
+      }
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
+    }
+    const finalHi = Math.min(m, n + maxBand);
+    if (prev[finalHi] >= minMatched) return true;
+  }
+  return false;
 }
 
 const KIND_DISPLAY_WORD: Readonly<Record<PublicModuleKind, string>> = Object.freeze({

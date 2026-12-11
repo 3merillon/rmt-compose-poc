@@ -24,6 +24,7 @@ import {
   PUBLIC_HUB_CONSENT_VERSION,
   PUBLIC_HUB_LICENSE,
   PUBLIC_MAX_SCORE_BYTES,
+  arePitchContoursNearDuplicate,
   computeStructureSha256,
   isAllowedPublicKind,
   isAllowedReportReason,
@@ -577,17 +578,16 @@ async function readCanonicalBlob(env: Env, r2Key: string, sha256: string): Promi
   return null;
 }
 
-async function computeAuthorPitchDigestFromBlob(
+async function extractPitchContourFromBlob(
   env: Env,
   sha256: string,
-  authorSubjectKey: string,
 ): Promise<string | null> {
-  if (!sha256 || !authorSubjectKey) return null;
+  if (!sha256) return null;
   const raw = await readCanonicalBlob(env, `modules/sha256/${sha256}.json`, sha256);
   if (!raw) return null;
   const v = validateAndCanonicalizeScore(raw, { mode: 'public' });
   if (!v.ok || !v.pitchContourCanonical) return null;
-  return sha256Hex(`author_pitch:${authorSubjectKey}:${v.pitchContourCanonical}`);
+  return v.pitchContourCanonical;
 }
 
 function baseHeaders(env: Env, reqOrigin: string | null): Headers {
@@ -834,6 +834,27 @@ export async function runScheduledGc(env: Env): Promise<void> {
   ];
   await gcOrphanedBlobs(env, shas);
 
+  // Age out 30-day community auto-quarantine withdrawal strikes so idle tombstones recover on schedule
+  const agedStrikeRows = await env.DB.prepare(
+    `UPDATE audit_log
+     SET action = 'community_withdraw_strike_aged'
+     WHERE target_type = 'tombstone'
+       AND action = 'community_withdraw_strike'
+       AND created_at < datetime('now', '-30 days')
+     RETURNING target_id`,
+  ).all<{ target_id: string }>();
+  if (agedStrikeRows.results.length > 0) {
+    const decBySubject = new Map<string, number>();
+    for (const r of agedStrikeRows.results) {
+      if (r.target_id) decBySubject.set(r.target_id, (decBySubject.get(r.target_id) ?? 0) + 1);
+    }
+    for (const [sub, dec] of decBySubject) {
+      await env.DB.prepare(
+        'UPDATE account_tombstones SET quarantine_strikes = MAX(0, quarantine_strikes - ?) WHERE subject_hmac = ?',
+      ).bind(dec, sub).run();
+    }
+  }
+
   // Sweep unreferenced D1 module_blobs rows older than 15 minutes (grace window protects in-flight uploads)
   await env.DB.prepare(
     `DELETE FROM module_blobs
@@ -1032,6 +1053,36 @@ interface UserQuotaState {
   cooldownRetryAfterSec: number;
 }
 
+async function resolveEffectiveTombstoneStrikes(
+  env: Env,
+  tombstone: TombstoneRow | null,
+): Promise<number> {
+  if (!tombstone) return 0;
+  const rawStrikes = Math.max(0, Number(tombstone.quarantine_strikes ?? 0));
+  if (rawStrikes === 0 || !tombstone.subject_hmac) return rawStrikes;
+
+  const aged = await env.DB.prepare(
+    `UPDATE audit_log
+     SET action = 'community_withdraw_strike_aged'
+     WHERE target_type = 'tombstone'
+       AND target_id = ?
+       AND action = 'community_withdraw_strike'
+       AND created_at < datetime('now', '-30 days')
+     RETURNING id`,
+  ).bind(tombstone.subject_hmac).all<{ id: string }>();
+
+  const agedCount = aged.results.length;
+  if (agedCount > 0) {
+    await env.DB.prepare(
+      'UPDATE account_tombstones SET quarantine_strikes = MAX(0, quarantine_strikes - ?) WHERE subject_hmac = ?',
+    ).bind(agedCount, tombstone.subject_hmac).run();
+    const next = Math.max(0, rawStrikes - agedCount);
+    tombstone.quarantine_strikes = next;
+    return next;
+  }
+  return rawStrikes;
+}
+
 async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQuotaState> {
   const subjectKey = user.subjectHmac || user.id;
   const tombstone = user.subjectHmac
@@ -1060,7 +1111,7 @@ async function computeUserQuotaState(env: Env, user: AuthedUser): Promise<UserQu
   const quarantinedCount = Number(counts?.quar_cnt ?? 0);
   const recentAutoQuarCount = Number(counts?.recent_auto_quar_cnt ?? 0);
   const adminQuarCount = Number(counts?.admin_quar_cnt ?? 0);
-  const strikes = Number(tombstone?.quarantine_strikes ?? 0);
+  const strikes = await resolveEffectiveTombstoneStrikes(env, tombstone);
   let effectiveStartMs: number;
   if (tombstone) {
     const firstMs = parseSqliteUtcMs(tombstone.first_seen_at);
@@ -2311,18 +2362,43 @@ export async function handleRequest(
       'SELECT DISTINCT latest_sha256 AS sha256 FROM modules WHERE author_id = ?',
     ).bind(user.id).all<{ sha256: string }>();
     const quarHashes = await env.DB.prepare(
-      `SELECT status, latest_sha256, structure_sha256 FROM modules
+      `SELECT status, quarantined_at, quarantine_reason, latest_sha256, structure_sha256 FROM modules
        WHERE author_id = ?
          AND (status = 'quarantined' OR (status = 'removed' AND quarantine_reason IS NOT NULL))`,
-    ).bind(user.id).all<{ status: string; latest_sha256: string; structure_sha256: string }>();
+    ).bind(user.id).all<{
+      status: string;
+      quarantined_at: string | null;
+      quarantine_reason: string | null;
+      latest_sha256: string;
+      structure_sha256: string;
+    }>();
     const shas = [...verShas.results, ...modShas.results].map((r) => r.sha256);
     const eraseSubjectKey = user.subjectHmac || `uid:${user.id}`;
-    const activeQuarCountOnErase = quarHashes.results.filter((q) => q.status === 'quarantined').length;
+    let strikesOnErase = 0;
+    const eraseStrikeEvents: Array<{ action: string; createdAt: string | null; pitchContour: string | null }> = [];
     const pitchDigestsOnErase: string[] = [];
     for (const qh of quarHashes.results) {
+      let contour: string | null = null;
       if (qh.latest_sha256) {
-        const pd = await computeAuthorPitchDigestFromBlob(env, qh.latest_sha256, eraseSubjectKey);
-        if (pd) pitchDigestsOnErase.push(pd);
+        contour = await extractPitchContourFromBlob(env, qh.latest_sha256);
+        if (contour) {
+          pitchDigestsOnErase.push(await sha256Hex(`author_pitch:${eraseSubjectKey}:${contour}`));
+        }
+      }
+      if (qh.status === 'quarantined') {
+        const isCommunityQuar = !qh.quarantine_reason || qh.quarantine_reason === 'auto_report_threshold';
+        const quarMs = parseSqliteUtcMs(qh.quarantined_at);
+        const alreadyAged = isCommunityQuar && Number.isFinite(quarMs) && (Date.now() - quarMs) > 30 * 86_400_000;
+        if (!alreadyAged) {
+          strikesOnErase += isCommunityQuar ? 1 : 3;
+        }
+        eraseStrikeEvents.push({
+          action: !isCommunityQuar
+            ? 'admin_withdraw_strike'
+            : (alreadyAged ? 'community_withdraw_strike_aged' : 'community_withdraw_strike'),
+          createdAt: qh.quarantined_at ?? null,
+          pitchContour: contour,
+        });
       }
     }
 
@@ -2359,7 +2435,21 @@ export async function handleRequest(
              delete_count = account_tombstones.delete_count + 1,
              quarantine_strikes = account_tombstones.quarantine_strikes + ?,
              cooldown_until = datetime('now', '+24 hours')`,
-        ).bind(user.subjectHmac, user.handle, activeQuarCountOnErase, activeQuarCountOnErase),
+        ).bind(user.subjectHmac, user.handle, strikesOnErase, strikesOnErase),
+      );
+    }
+    for (const ev of eraseStrikeEvents) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json, created_at)
+           VALUES (?, NULL, ?, 'tombstone', ?, ?, COALESCE(?, datetime('now')))`,
+        ).bind(
+          crypto.randomUUID(),
+          ev.action,
+          eraseSubjectKey,
+          JSON.stringify({ erased: true, ...(ev.pitchContour ? { pitchContour: ev.pitchContour } : {}) }),
+          ev.createdAt,
+        ),
       );
     }
     stmts.push(
@@ -2442,11 +2532,12 @@ export async function handleRequest(
     if (!user) return jsonResp(env, request, 401, { error: 'Sign in required.' });
     if (!verifyCsrf(request, user)) return jsonResp(env, request, 403, { error: 'Invalid CSRF token.' });
     const mod = await env.DB.prepare(
-      'SELECT id, author_id, status, quarantine_reason, latest_sha256, structure_sha256 FROM modules WHERE slug = ? AND status != \'removed\'',
+      'SELECT id, author_id, status, quarantined_at, quarantine_reason, latest_sha256, structure_sha256 FROM modules WHERE slug = ? AND status != \'removed\'',
     ).bind(delModMatch[1]).first<{
       id: string;
       author_id: string;
       status: string;
+      quarantined_at: string | null;
       quarantine_reason: string | null;
       latest_sha256: string;
       structure_sha256: string;
@@ -2458,10 +2549,13 @@ export async function handleRequest(
 
     if (mod.status === 'quarantined' || mod.quarantine_reason) {
       // Soft-remove actually quarantined modules (never modules with below-threshold single reports!)
-      // so deleting + re-uploading or tweaking one duration cannot launder an active quarantine.
+      // so deleting + re-uploading or tweaking one duration/pitch cannot launder an active quarantine.
       const authorSubjectKey = user.subjectHmac || `uid:${user.id}`;
-      const pitchDigest = mod.status === 'quarantined'
-        ? await computeAuthorPitchDigestFromBlob(env, mod.latest_sha256, authorSubjectKey)
+      const pitchContour = mod.status === 'quarantined'
+        ? await extractPitchContourFromBlob(env, mod.latest_sha256)
+        : null;
+      const pitchDigest = pitchContour
+        ? await sha256Hex(`author_pitch:${authorSubjectKey}:${pitchContour}`)
         : null;
       const reason = mod.quarantine_reason || 'withdrawn_while_quarantined';
       const delStmts: D1Prepared[] = [
@@ -2499,13 +2593,32 @@ export async function handleRequest(
             ).bind(pitchDigest),
           );
         }
-        if (user.subjectHmac) {
+        const isCommunityQuar = !mod.quarantine_reason || mod.quarantine_reason === 'auto_report_threshold';
+        const quarMs = parseSqliteUtcMs(mod.quarantined_at);
+        const alreadyAged = isCommunityQuar && Number.isFinite(quarMs) && (Date.now() - quarMs) > 30 * 86_400_000;
+        const strikeDelta = alreadyAged ? 0 : (isCommunityQuar ? 1 : 3);
+        const auditAction = !isCommunityQuar
+          ? 'admin_withdraw_strike'
+          : (alreadyAged ? 'community_withdraw_strike_aged' : 'community_withdraw_strike');
+        if (user.subjectHmac && strikeDelta > 0) {
           delStmts.push(
             env.DB.prepare(
-              'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + 1 WHERE subject_hmac = ?',
-            ).bind(user.subjectHmac),
+              'UPDATE account_tombstones SET quarantine_strikes = quarantine_strikes + ? WHERE subject_hmac = ?',
+            ).bind(strikeDelta, user.subjectHmac),
           );
         }
+        delStmts.push(
+          env.DB.prepare(
+            `INSERT INTO audit_log (id, actor_id, action, target_type, target_id, detail_json, created_at)
+             VALUES (?, NULL, ?, 'tombstone', ?, ?, COALESCE(?, datetime('now')))`,
+          ).bind(
+            crypto.randomUUID(),
+            auditAction,
+            authorSubjectKey,
+            JSON.stringify({ slug: delModMatch[1], ...(pitchContour ? { pitchContour } : {}) }),
+            mod.quarantined_at ?? null,
+          ),
+        );
       }
       await execBatch(env.DB, delStmts);
     } else {
@@ -3094,15 +3207,36 @@ export async function handleRequest(
     }
 
     const activeAuthorQuar = await env.DB.prepare(
-      "SELECT latest_sha256 FROM modules WHERE author_id = ? AND status = 'quarantined' LIMIT 5",
+      "SELECT latest_sha256 FROM modules WHERE author_id = ? AND status = 'quarantined' LIMIT 10",
     ).bind(user.id).all<{ latest_sha256: string }>();
     for (const aq of activeAuthorQuar.results) {
-      const aqPitch = await computeAuthorPitchDigestFromBlob(env, aq.latest_sha256, authorSubjectKey);
-      if (aqPitch && aqPitch === authorPitchDigest) {
+      const aqContour = await extractPitchContourFromBlob(env, aq.latest_sha256);
+      if (!aqContour) continue;
+      const aqPitch = await sha256Hex(`author_pitch:${authorSubjectKey}:${aqContour}`);
+      if (
+        aqPitch === authorPitchDigest
+        || arePitchContoursNearDuplicate(validated.pitchContourCanonical, aqContour)
+      ) {
         return jsonResp(env, request, 409, {
           error: 'This score shares the pitch contour of one of your quarantined modules and cannot be re-published.',
           code: 'QUARANTINED_SCORE',
         });
+      }
+    }
+
+    const withdrawnAuthorQuar = await env.DB.prepare(
+      `SELECT detail_json FROM audit_log
+       WHERE target_type = 'tombstone'
+         AND target_id = ?
+         AND action IN ('community_withdraw_strike', 'community_withdraw_strike_aged', 'admin_withdraw_strike')
+       ORDER BY created_at DESC
+       LIMIT 25`,
+    ).bind(authorSubjectKey).all<{ detail_json: string }>();
+    for (const row of withdrawnAuthorQuar.results) {
+      const detail = parseStatsJsonSafe(row.detail_json);
+      const prevContour = typeof detail.pitchContour === 'string' ? detail.pitchContour : '';
+      if (prevContour && arePitchContoursNearDuplicate(validated.pitchContourCanonical, prevContour)) {
+        return jsonResp(env, request, 403, { error: 'This score content has been blocked.', code: 'BLOCKED_HASH' });
       }
     }
 
@@ -3488,7 +3622,7 @@ export async function handleRequest(
 
     // Compute reporter_weight (1 only for privileged roles OR clean accounts >= MIN_REPORTER_AGE_HOURS)
     const isPrivileged = user.role === 'trusted' || user.role === 'moderator' || user.role === 'admin';
-    const strikes = Number(tombstone?.quarantine_strikes ?? 0);
+    const strikes = await resolveEffectiveTombstoneStrikes(env, tombstone);
     let originMs: number;
     if (tombstone) {
       const firstMs = parseSqliteUtcMs(tombstone.first_seen_at);

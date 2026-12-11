@@ -813,7 +813,7 @@ function buildResetActions() {
     recoveryHost.appendChild(el('div', 'rmt-set-subhead', `Recovered set-aside sessions (${entries.length})`));
     const chips = el('div', 'rmt-set-chips');
     entries.forEach((entry, idx) => {
-      const stamp = entry.savedAt ? entry.savedAt.replace('T', ' ').slice(0, 16) : `#${idx + 1}`;
+      const stamp = entry.savedAt ? `${entry.savedAt.replace('T', ' ').slice(0, 16)} UTC` : `#${idx + 1}`;
       const dl = el('button', 'rmt-set-chip', `Download #${idx + 1} (${stamp})`);
       dl.type = 'button';
       dl.addEventListener('click', () => {
@@ -832,9 +832,18 @@ function buildResetActions() {
     const clearBtn = el('button', 'rmt-set-chip', 'Clear recovered copies');
     clearBtn.type = 'button';
     clearBtn.addEventListener('click', () => {
-      void clearUnloadableHistory().then(() => {
-        recoveryHost.innerHTML = '';
-        updatePanelHeight();
+      const label = entries.length === 1
+        ? 'the recovered session copy'
+        : `all <span style='color: var(--rmt-danger, #ff0000);'>${entries.length} recovered session copies</span>`;
+      showConfirmation({
+        messageHtml: `This will permanently remove ${label} from browser storage. Download any copy you wish to keep first. Are you sure you wish to proceed?`,
+        confirmLabel: 'Yes, Clear Copies',
+        onConfirm: () => {
+          void clearUnloadableHistory().then(() => {
+            recoveryHost.innerHTML = '';
+            updatePanelHeight();
+          });
+        },
       });
     });
     chips.appendChild(clearBtn);
