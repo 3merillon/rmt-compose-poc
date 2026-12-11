@@ -429,6 +429,7 @@ const menuAPI = (function() {
     // Arrow-to-bar (⇤ / ⇥): the bar is the target note's edge, the arrow is the module
     // being pushed against it.
     const ICON_LIBRARY = '<rect x="3" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><path d="m17 5 4 14"/>';
+    const ICON_MIXER = '<path d="M4 20v-7M4 9V4M12 20v-9M12 7V4M20 20v-5M20 11V4M2 13h4M10 9h4M18 15h4"/>';
     // Two-tone miniature timeline glyphs: filled pill = dropped module, hollow outline = target note.
     const ICON_DIR_BEFORE = '<rect x="2" y="8" width="9" height="8" rx="2" fill="currentColor" stroke="none"/><rect x="14" y="8" width="8" height="8" rx="2" stroke-width="1.8" opacity="0.65"/>';
     const ICON_DIR_AFTER = '<rect x="2" y="8" width="8" height="8" rx="2" stroke-width="1.8" opacity="0.65"/><rect x="13" y="8" width="9" height="8" rx="2" fill="currentColor" stroke="none"/>';
@@ -436,7 +437,6 @@ const menuAPI = (function() {
     const ICON_SNAP_BEFORE_LAND = '<rect x="2" y="5.5" width="12" height="6" rx="1.5" fill="currentColor" stroke="none"/><rect x="10" y="12.5" width="11" height="6" rx="1.5" stroke-width="1.7" opacity="0.75"/><path d="M10 3.5v17" stroke-width="1.4" opacity="0.6"/>';
     const ICON_SNAP_AFTER_START = '<path d="M5 3.5v17" stroke-width="1.4" opacity="0.6"/><rect x="5" y="5.5" width="13" height="6" rx="1.5" fill="currentColor" stroke="none"/><rect x="5" y="12.5" width="11" height="6" rx="1.5" stroke-width="1.7" opacity="0.75"/>';
     const ICON_SNAP_AFTER_END = '<rect x="2" y="7" width="7" height="10" rx="2" stroke-width="1.6" opacity="0.6"/><path d="M11 4v16" stroke-width="1.6" stroke-dasharray="2 2" opacity="0.75"/><rect x="13" y="7" width="9" height="10" rx="2" fill="currentColor" stroke="none"/>';
-    const ICON_PITCH_LOCK = '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>';
     const ICON_COMMIT = '<path d="M5 12.5 10 17.5 19 7"/>';
 
     function createToolButton(cls: string, label: string, iconPaths: string) {
@@ -513,6 +513,12 @@ const menuAPI = (function() {
             try { eventBus.emit('library:openBrowser', {}); } catch {}
         });
         row.appendChild(browseBtn);
+
+        const mixerBtn = createToolButton('library-mixer-btn', 'Studio Mixer & Instruments (M)', ICON_MIXER);
+        mixerBtn.addEventListener('click', () => {
+            try { eventBus.emit('mixer:toggle', {}); } catch {}
+        });
+        row.appendChild(mixerBtn);
 
         const toggle = createToolButton('library-search-toggle', 'Search modules', ICON_SEARCH);
         toggle.setAttribute('aria-expanded', 'false');
@@ -613,26 +619,9 @@ const menuAPI = (function() {
         edgeSeg.appendChild(edgeFirst);
         edgeSeg.appendChild(edgeSecond);
 
-        const pitchDivider = document.createElement('span');
-        pitchDivider.className = 'library-drop-divider';
-        pitchDivider.setAttribute('aria-hidden', 'true');
-
-        const pitchBtn = document.createElement('button');
-        pitchBtn.type = 'button';
-        pitchBtn.className = 'library-pitch-toggle';
-        pitchBtn.setAttribute('role', 'switch');
-        pitchBtn.innerHTML = `<span class="library-pitch-dot" aria-hidden="true"></span>${toolIconSVG(ICON_PITCH_LOCK)}<span class="library-seg-txt">Match pitch</span>`;
-        pitchBtn.addEventListener('click', () => {
-            backwardPitchAnchor = backwardPitchAnchor === 'resolve' ? 'base' : 'resolve';
-            syncDropModeButtons();
-            saveUIStateToLocalStorage();
-        });
-
         dropGroup.appendChild(dropLabel);
         dropGroup.appendChild(dirSeg);
         dropGroup.appendChild(edgeSeg);
-        dropGroup.appendChild(pitchDivider);
-        dropGroup.appendChild(pitchBtn);
 
         const group = document.createElement('div');
         group.className = 'library-tool-group';
@@ -746,19 +735,6 @@ const menuAPI = (function() {
             edgeSecond.classList.toggle('active', !firstActive);
             edgeSecond.setAttribute('aria-checked', !firstActive ? 'true' : 'false');
             edgeSecond.setAttribute('role', 'radio');
-        }
-
-        const divider = row.querySelector<HTMLElement>('.library-drop-divider');
-        if (divider) divider.hidden = !bw;
-        const pitchBtn = row.querySelector<HTMLButtonElement>('.library-pitch-toggle');
-        if (pitchBtn) {
-            pitchBtn.hidden = !bw;
-            const locked = backwardPitchAnchor === 'resolve';
-            pitchBtn.classList.toggle('active', locked);
-            pitchBtn.setAttribute('aria-checked', locked ? 'true' : 'false');
-            pitchBtn.title = locked
-                ? 'Match pitch ON: transpose backward drop so it resolves onto the target note pitch (click for time-only)'
-                : 'Match pitch OFF: keep base pitch (time-only backward drop; click to resolve onto target pitch)';
         }
     }
 
@@ -1179,11 +1155,7 @@ const menuAPI = (function() {
             return Promise.resolve(false);
         }
         moduleDropMode = normalizeDropMode(uiState.dropMode, defaultModuleDropMode);
-        if (uiState.backwardPitchAnchor === 'resolve' || uiState.backwardPitchAnchor === 'base' || uiState.backwardPitchAnchor === 'target-start') {
-            backwardPitchAnchor = uiState.backwardPitchAnchor;
-        } else {
-            backwardPitchAnchor = 'resolve';
-        }
+        backwardPitchAnchor = 'resolve';
         syncDropModeButtons();
         try { eventBus.emit('library:dropModeChanged', { mode: moduleDropMode }); } catch {}
         const needsMigration = uiState.libraryVersion !== LIBRARY_VERSION;
@@ -3053,18 +3025,8 @@ const menuAPI = (function() {
             .library-seg-btn:hover:not(.active) { color: var(--rmt-accent, #ffa800); background: rgba(var(--rmt-accent-rgb), 0.16); }
             .library-seg-dir .library-seg-btn.active { background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.84); color: var(--rmt-bg, #151525); font-weight: 700; }
             .library-seg-edge .library-seg-btn.active { background: rgba(var(--rmt-accent-rgb), 0.22); border-color: rgba(var(--rmt-accent-rgb), 0.72); color: var(--rmt-accent, #ffa800); font-weight: 700; }
-            .library-drop-divider { width: 1px; height: 18px; background: rgba(var(--rmt-accent-rgb), 0.34); margin: 0 1px; }
-            .library-drop-divider[hidden], .library-pitch-toggle[hidden] { display: none; }
-            .library-pitch-toggle { pointer-events: auto; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 9px; box-sizing: border-box; border-radius: 999px; border: 1px solid var(--rmt-surface-border, rgba(255,255,255,0.24)); background: rgba(var(--rmt-bg-rgb), 0.56); color: var(--rmt-text-secondary, rgba(220,225,235,0.82)); font-family: 'Roboto Mono', monospace; font-size: 10.5px; font-weight: 600; cursor: pointer; white-space: nowrap; backdrop-filter: blur(2.5px); -webkit-backdrop-filter: blur(2.5px); transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease; }
-            .library-pitch-toggle svg { width: 13px; height: 13px; flex-shrink: 0; }
-            .library-pitch-dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(160,170,185,0.45); flex-shrink: 0; transition: background-color 0.14s ease, box-shadow 0.14s ease; }
-            .library-pitch-toggle:hover { border-color: rgba(52, 211, 153, 0.7); color: #d1fae5; }
-            .library-pitch-toggle.active { border-color: rgba(52, 211, 153, 0.78); background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
-            .library-pitch-toggle.active .library-pitch-dot { background: #34d399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.85); }
             @media (max-width: 1080px) {
               .library-drop-caption { display: none; }
-              .library-pitch-toggle .library-seg-txt { display: none; }
-              .library-pitch-toggle { padding: 0 7px; }
               .library-seg-btn { padding: 0 6px; font-size: 10px; }
             }
             @media (max-width: 820px) {
@@ -3088,14 +3050,26 @@ const menuAPI = (function() {
             .library-tempo-value { min-width: 3ch; text-align: center; font-family: 'Roboto Mono', monospace; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--rmt-accent, #ffa800); white-space: nowrap; user-select: none; -webkit-user-select: none; }
             .library-tempo-unit { font-family: 'Roboto Mono', monospace; font-size: 8px; letter-spacing: 0.06em; color: var(--rmt-accent, #ffa800); user-select: none; -webkit-user-select: none; }
             .library-tempo-commit[hidden] { display: none; }
-            /* Phones: the row was already full. A shorter slider, and the tempo
-               steps aside while the search field is open so the field keeps its width. */
-            @media (max-width: 420px) {
-              .library-tempo { gap: 6px; padding: 0 8px; }
-              .library-tempo-slider { width: 44px; }
+            /* Phones: keep Library + Mixer + Search + Tempo + Drop + Undo/Redo cleanly inside 360px+ viewports,
+               and fold Tempo/Drop aside temporarily while the search input is open. */
+            @media (max-width: 640px) {
+              .library-toolbar.search-open .library-tempo,
+              .library-toolbar.search-open .library-tempo-commit,
+              .library-toolbar.search-open .library-drop-group { display: none; }
             }
-            @media (max-width: 600px) {
-              .library-toolbar.search-open .library-tempo, .library-toolbar.search-open .library-tempo-commit { display: none; }
+            @media (max-width: 500px) {
+              .library-toolbar { gap: 3px; }
+              .library-toolbar:not(.search-open) .library-search-input { margin-left: -3px; }
+              .library-tool-btn { width: 25px; }
+              .library-tool-btn svg { width: 15px; height: 15px; }
+              .library-tempo { gap: 4px; padding: 0 5px; }
+              .library-tempo-slider { width: 28px; }
+              .library-tempo-value { font-size: 10.5px; min-width: 2.5ch; }
+              .library-drop-group { gap: 3px; }
+              .library-seg { padding: 1px; gap: 1px; }
+              .library-seg-btn { padding: 0 3px; }
+              .library-seg-btn svg { width: 12.5px; height: 12.5px; }
+              .library-tool-group { margin-left: 2px; gap: 3px; }
             }
             .library-tool-btn:hover:not(:disabled), .library-tool-btn:focus-visible { outline: none; border-color: var(--rmt-accent, #ffa800); background: rgba(var(--rmt-accent-rgb), 0.18); }
             /* Nothing on the stack: dimmed and inert, but still drawn — the row must not
@@ -3302,8 +3276,8 @@ const menuAPI = (function() {
         notify: showNotification,
         getModuleDropMode: () => moduleDropMode,
         setModuleDropMode: setModuleDropMode,
-        getBackwardPitchAnchor: () => backwardPitchAnchor,
-        setBackwardPitchAnchor: (v: BackwardPitchAnchor) => { backwardPitchAnchor = v; syncDropModeButtons(); saveUIStateToLocalStorage(); }
+        getBackwardPitchAnchor: (): BackwardPitchAnchor => 'resolve',
+        setBackwardPitchAnchor: (_v: BackwardPitchAnchor) => { backwardPitchAnchor = 'resolve'; syncDropModeButtons(); }
     };
 })();
 

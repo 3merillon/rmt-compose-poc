@@ -141,11 +141,18 @@ export function initMobileDockAndPwa(): void {
     eventBus.on('library:dropModeChanged', sync);
   }
 
-  // Register PWA service worker safely in production/https or localhost.
-  // Because this module is lazy-imported, `load` may already have fired by the time it executes.
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    const reg = () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); };
-    if (document.readyState === 'complete') reg();
-    else window.addEventListener('load', reg, { once: true });
+  // Register PWA service worker only in production builds.
+  // In Vite dev mode (localhost / Wi-Fi LAN testing), unregister any stale SW so edits and audio assets are always fresh.
+  const isDev = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+  if ('serviceWorker' in navigator) {
+    if (isDev) {
+      navigator.serviceWorker.getRegistrations()
+        .then((regs) => { for (const r of regs) void r.unregister(); })
+        .catch(() => {});
+    } else if (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1') {
+      const reg = () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); };
+      if (document.readyState === 'complete') reg();
+      else window.addEventListener('load', reg, { once: true });
+    }
   }
 }

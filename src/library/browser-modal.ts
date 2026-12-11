@@ -77,6 +77,7 @@ import { getPlayerBridge } from '../store/player-bridge.ts';
 import type { DropMode } from '../module-placement.ts';
 import { menuBar } from '../menu/menu-bar.ts';
 import { renderModuleIcon } from '../menu/icon-factory.ts';
+import { settingsStore } from '../settings/settings-store.ts';
 
 type BrowserTab = 'all' | 'intervals' | 'chords' | 'progressions' | 'melodies' | 'scale-systems' | 'custom' | 'local' | 'community';
 
@@ -150,7 +151,7 @@ let voicing: VoicingStyle = 'voice-led';
 let inversion = 0;
 let beatScale = 1;
 let omitFinalRoot = false;
-let pitchAnchor: 'resolve' | 'base' = 'resolve';
+const pitchAnchor = 'resolve' as const;
 
 let selectedCardId: string | null = null;
 let visibleLimit = 80;
@@ -1232,7 +1233,7 @@ function buildCards(tabOverride?: BrowserTab): UnifiedCard[] {
     }
   }
 
-  if (tab === 'all' || tab === 'local') {
+  if (tab === 'local') {
     for (const loc of localEntries) {
       cards.push({
         id: loc.id,
@@ -1596,12 +1597,6 @@ function renderParamsStrip(): string {
       <div class="rmt-seg rmt-lib-dropseg" title="Where inserted modules land relative to target note">
         ${DROP_MODES.map((m) => `<button type="button" data-dropmode="${m.id}" title="${escapeHtml(m.tip)}" class="${mode === m.id ? 'active' : ''}">${escapeHtml(m.short)}</button>`).join('')}
       </div>
-      ${(mode === 'before' || mode === 'land-on') ? `
-        <label class="rmt-lib-inline-check" title="Anchor backward pitch to resolve onto target note">
-          <input type="checkbox" data-role="pitch-resolve" ${pitchAnchor === 'resolve' ? 'checked' : ''}>
-          <span>Resolve pitch</span>
-        </label>
-      ` : ''}
       ${mode === 'land-on' ? `
         <label class="rmt-lib-inline-check" title="Omit the final chord root when landing on an existing target note">
           <input type="checkbox" data-role="omit-root" ${omitFinalRoot ? 'checked' : ''}>
@@ -1680,6 +1675,7 @@ function renderFacetsStrip(): string {
         <button type="button" class="rmt-btn-accent" data-action="save-current">+ Save Current Piece / Module</button>
         <button type="button" class="rmt-btn-sec" data-action="upload-local">Upload JSON Safely…</button>
         <button type="button" class="rmt-btn-sec" data-action="open-publish">Publish to Community…</button>
+        <span class="rmt-user-source-tag" title="Stored locally in your browser IndexedDB">Device-Local User Uploads</span>
         <input type="file" accept=".json,application/json" data-role="local-file-input" style="display:none">
       </div>
     `;
@@ -1725,6 +1721,9 @@ function renderFacetsStrip(): string {
         <button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="refresh-hub">Refresh</button>
         ${customOverride ? '<button type="button" class="rmt-btn-sec rmt-btn-xs" data-action="reset-hub-url" title="Clear local hub URL override">Custom hub ×</button>' : ''}
         <span class="rmt-hub-auth-strip" data-role="hub-auth-strip">${renderCommunityAuthHtml()}</span>
+      </div>
+      <div class="rmt-user-content-notice" role="note">
+        <strong>User-Submitted Public Uploads (Unmoderated · CC0)</strong> — Automated acoustic &amp; safety checks only; modules open in an isolated Read-Only Sandbox so your piece stays untouched.
       </div>
       ${readOnly ? `<div class="rmt-hub-mode-banner" role="status">Read-only mode: browsing and sandbox preview are active; new uploads, stars, and reports are temporarily paused.</div>` : ''}
     `;
@@ -1945,16 +1944,18 @@ function renderShell(): void {
     clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
   }
-  const tabs: Array<[BrowserTab, string]> = [
+  const officialTabs: Array<[BrowserTab, string]> = [
     ['progressions', `Progressions (${PROGRESSION_CATALOG.length})`],
     ['chords', `Chords (${CHORD_SHAPES.length})`],
     ['intervals', `Intervals (${INTERVAL_CATALOG.length})`],
     ['melodies', 'Melodies'],
     ['scale-systems', 'Scales'],
     ['custom', 'Pieces'],
-    ['local', `My Library (${localEntries.length})`],
-    ['community', 'Community'],
-    ['all', 'All'],
+    ['all', 'All Official'],
+  ];
+  const userTabs: Array<[BrowserTab, string]> = [
+    ['local', `My Uploads (${localEntries.length})`],
+    ['community', 'Community Hub'],
   ];
 
   drawerEl.classList.toggle('docked', docked);
@@ -1980,7 +1981,11 @@ function renderShell(): void {
       </div>
     </div>
     <div class="rmt-lib-tabs" role="tablist">
-      ${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${activeTab === id}" class="rmt-lib-tab ${activeTab === id ? 'active' : ''}" data-tab="${id}">${escapeHtml(label)}</button>`).join('')}
+      <span class="rmt-lib-tab-group-lbl" title="Curated, mathematically verified RMT studio modules">Official</span>
+      ${officialTabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${activeTab === id}" class="rmt-lib-tab ${activeTab === id ? 'active' : ''}" data-tab="${id}">${escapeHtml(label)}</button>`).join('')}
+      <span class="rmt-lib-tab-sep" aria-hidden="true"></span>
+      <span class="rmt-lib-tab-group-lbl user" title="User-created local uploads and unmoderated public Community Hub shares">User-Made</span>
+      ${userTabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${activeTab === id}" class="rmt-lib-tab rmt-lib-tab-user ${activeTab === id ? 'active' : ''}" data-tab="${id}">${escapeHtml(label)}</button>`).join('')}
     </div>
     ${renderParamsStrip()}
     ${renderFacetsStrip()}
@@ -2050,10 +2055,6 @@ function bindShellEvents(): void {
     facetResolution = (e.target as HTMLSelectElement).value;
     visibleLimit = 80;
     renderGridOnly();
-  });
-  drawerEl.querySelector<HTMLInputElement>('[data-role="pitch-resolve"]')?.addEventListener('change', (e) => {
-    pitchAnchor = (e.target as HTMLInputElement).checked ? 'resolve' : 'base';
-    menuBar.setBackwardPitchAnchor(pitchAnchor);
   });
   drawerEl.querySelector<HTMLInputElement>('[data-role="omit-root"]')?.addEventListener('change', (e) => {
     omitFinalRoot = (e.target as HTMLInputElement).checked;
@@ -2364,7 +2365,6 @@ export async function openLibraryBrowser(opts: { tab?: string; query?: string } 
     activeTab = requested === 'mod' ? 'community' : (requested as BrowserTab);
   }
   if (opts.query != null) searchQuery = opts.query;
-  pitchAnchor = menuBar.getBackwardPitchAnchor() === 'base' ? 'base' : 'resolve';
 
   if (!backdropEl) {
     backdropEl = document.createElement('div');
@@ -2545,6 +2545,29 @@ function clearDragHighlights(): void {
   document.querySelectorAll('.rmt-drop-cat-chip.active').forEach((n) => n.classList.remove('active'));
 }
 
+function getLibraryShowCents(): boolean {
+  try {
+    const v = settingsStore.get('library.showCents');
+    if (typeof v === 'boolean') return v;
+  } catch {}
+  return true;
+}
+
+function getLibraryDragTileSizePx(): number {
+  try {
+    const v = settingsStore.get('library.iconSizePx');
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      return Math.max(36, Math.min(72, Math.round(v)));
+    }
+  } catch {}
+  return 52;
+}
+
+function formatPinCentsLabel(cents: number): string {
+  const cs = Math.round(cents * 10) / 10;
+  return (Number.isInteger(cs) ? cs.toFixed(0) : cs.toFixed(1)) + '¢';
+}
+
 function createCategoryDropDock(): HTMLDivElement | null {
   const cats = menuBar.listCategories();
   if (cats.length === 0) return null;
@@ -2595,24 +2618,29 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
       void getScore();
     }
 
+    let dragTileSize = 52;
     const startDragVisuals = (x: number, y: number) => {
       dragging = true;
       void getScore();
       el.classList.add('dragging');
       try { el.setPointerCapture(pointerId); } catch {}
       const meta = cfg.getMeta();
-      const tileSize = 42;
+      dragTileSize = getLibraryDragTileSizePx();
+      const showCents = getLibraryShowCents();
       floatGhost = document.createElement('div');
       floatGhost.className = 'rmt-drag-tile-ghost';
       const tileWrap = document.createElement('div');
       tileWrap.className = 'rmt-drag-tile-box';
-      renderModuleIcon(tileWrap, meta, tileSize, { showCents: false, name: cfg.label });
+      tileWrap.style.width = `${dragTileSize}px`;
+      tileWrap.style.height = `${dragTileSize}px`;
+      tileWrap.style.borderRadius = `${Math.round(dragTileSize * 0.14)}px`;
+      renderModuleIcon(tileWrap, meta, dragTileSize, { showCents, name: cfg.label });
       floatHint = document.createElement('span');
       floatHint.className = 'rmt-drag-pill-hint';
       floatGhost.appendChild(tileWrap);
       floatGhost.appendChild(floatHint);
-      floatGhost.style.left = `${x - tileSize / 2}px`;
-      floatGhost.style.top = `${y - tileSize / 2}px`;
+      floatGhost.style.left = `${x - dragTileSize / 2}px`;
+      floatGhost.style.top = `${y - dragTileSize / 2}px`;
       document.body.appendChild(floatGhost);
       if (cfg.showCategoryDockOnDrag) {
         catDock = createCategoryDropDock();
@@ -2683,8 +2711,8 @@ function attachModuleTilePointerDrag(el: HTMLElement, cfg: DraggableTileConfig):
       }
       mv.preventDefault();
       if (floatGhost) {
-        floatGhost.style.left = `${mv.clientX - 21}px`;
-        floatGhost.style.top = `${mv.clientY - 21}px`;
+        floatGhost.style.left = `${mv.clientX - dragTileSize / 2}px`;
+        floatGhost.style.top = `${mv.clientY - dragTileSize / 2}px`;
       }
       clearDragHighlights();
 
@@ -2994,14 +3022,22 @@ export function initLibraryBrowserAndPins(): void {
       wrapper.insertBefore(strip, container);
     }
     const pins = loadPinnedTiles();
+    const showCents = getLibraryShowCents();
     strip.innerHTML = `<span class="rmt-pin-label" title="Drag onto a workspace note or into any category below; drag sideways onto another pin to reorder; click to insert onto selected note">Pinned</span>`
-      + pins.map((p, idx) => `
-          <div class="rmt-pin-pill" data-pin-idx="${idx}" style="--pin-accent:${escapeHtml(safeCssAccent(p.accent))}" title="${escapeHtml(p.label)} (${escapeHtml(p.badge || '')}) — Drag onto a note or category, reorder pins, or click to insert">
+      + pins.map((p, idx) => {
+          const meta = buildMetaForPin(p);
+          const centsText = showCents && typeof meta.cents === 'number' && Number.isFinite(meta.cents)
+            ? formatPinCentsLabel(meta.cents)
+            : '';
+          return `
+          <div class="rmt-pin-pill" data-pin-idx="${idx}" style="--pin-accent:${escapeHtml(safeCssAccent(p.accent))}" title="${escapeHtml(p.label)} (${escapeHtml([p.badge, centsText].filter(Boolean).join(' · '))}) — Drag onto a note or category, reorder pins, or click to insert">
             <span class="rmt-pin-name">${escapeHtml(p.label)}</span>
             ${p.badge ? `<span class="rmt-pin-badge">${escapeHtml(p.badge)}</span>` : ''}
+            ${centsText ? `<span class="rmt-pin-cents">${escapeHtml(centsText)}</span>` : ''}
             <button type="button" class="rmt-pin-unpin" data-unpin-id="${escapeHtml(p.id)}" aria-label="Unpin ${escapeHtml(`${p.label} ${p.badge || ''}`.trim())}">×</button>
           </div>
-        `).join('')
+        `;
+        }).join('')
       + `<button type="button" class="rmt-pin-browse" title="Browse 249 intervals, 60 chords, 118 progressions & uploads">+ Library</button>`;
 
     strip.querySelector('.rmt-pin-browse')?.addEventListener('click', () => void openLibraryBrowser());
@@ -3039,6 +3075,9 @@ export function initLibraryBrowserAndPins(): void {
 
   eventBus.on('toolbar:built', mountStrip);
   eventBus.on('library:pinsChanged', mountStrip);
+  eventBus.on('settings:changed', ({ path }) => {
+    if (!path || path === '' || path.startsWith('library')) mountStrip();
+  });
   eventBus.on('library:dropModeChanged', () => { if (isOpen) renderShell(); });
   // In case toolbar was already created before subscription.
   setTimeout(mountStrip, 120);

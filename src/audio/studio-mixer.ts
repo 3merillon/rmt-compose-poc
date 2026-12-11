@@ -61,6 +61,15 @@ const STUDIO_DSP_INSTRUMENT_SET: ReadonlySet<string> = new Set(
   BUILTIN_STUDIO_INSTRUMENTS.map(([name]) => name.toLowerCase()),
 );
 
+const BUILTIN_ACOUSTIC_INSTRUMENTS: ReadonlyArray<readonly [string, string, string]> = [
+  ['piano', 'Upright Piano (Sampled)', '14 VSCO-2 CC0 zones · damper physics'],
+  ['violin', 'Solo Violin (Sampled)', '15 looped CC0 zones · legato bow slurs'],
+  ['vibraphone', 'Vibraphone', 'Inharmonic bar overtones · pitch-scaled ring'],
+  ['fm-epiano', 'FM Electric Piano', 'Dyno tine bell + warm bark'],
+  ['harmonium', 'Reed Harmonium', 'Rich odd/even free-reed chorus'],
+  ['sine-wave', 'Pure Sine Reference', 'Zero-overtone tuning & beating reference'],
+];
+
 export function isStudioDspInstrument(name: string): boolean {
   return typeof name === 'string' && STUDIO_DSP_INSTRUMENT_SET.has(name.trim().toLowerCase());
 }
@@ -71,8 +80,8 @@ function createDefaultChannelState(): ChannelMixState {
     mute: false,
     solo: false,
     pan: 0,
-    reverbSend: 0.26,
-    delaySend: 0,
+    reverbSend: 0.45,
+    delaySend: 0.45,
     purityMode: 'pure',
     vibratoDepthCents: 6,
     humanizeCents: 0,
@@ -136,6 +145,10 @@ let unbindModalStack: (() => void) | null = null;
 let loadedCustomInstruments: Array<{ name: string; zones: number }> = [];
 const packStatusMap = new Map<string, string>();
 let unsubMeter: (() => void) | null = null;
+let meterPollTimer: ReturnType<typeof setInterval> | null = null;
+let lastDspPeak = 0;
+let lastDspRms = 0;
+let suppressDefaultInstBaseClear = false;
 let initialized = false;
 
 export function getScoreMixState(): ScoreMixState {
@@ -180,8 +193,8 @@ export function getChannelMixSnapshot(name: string): ChannelMixState {
     ...ch,
     gain: finiteClamp(ch.gain, 0, maxGain, 1),
     pan: finiteClamp(ch.pan, -1, 1, 0),
-    reverbSend: finiteClamp(ch.reverbSend, 0, 1, 0.26),
-    delaySend: finiteClamp(ch.delaySend, 0, 1, 0),
+    reverbSend: finiteClamp(ch.reverbSend, 0, 1, 0.45),
+    delaySend: finiteClamp(ch.delaySend, 0, 1, 0.45),
   };
 }
 
@@ -248,16 +261,19 @@ async function previewInstrumentTriad(name: string): Promise<void> {
   if (audioContext.state === 'suspended') await audioContext.resume();
   const inst = instrumentManager.getInstrument(name);
   if (!inst) return;
-  if (typeof inst.prepare === 'function') await inst.prepare([261.625, 327.03, 392.44]);
-  else {
-    const node = await ensureDspWorklet(audioContext, generalVolumeGainNode);
-    if (node) pushMixToWorklet(mixState, sympatheticAmount);
-  }
   const mod = getPlayerBridge()?.getModule();
   const baseHz = Number(mod?.baseNote?.getVariable('frequency')?.valueOf());
   const root = Number.isFinite(baseHz) && baseHz >= 55 && baseHz <= 1046 ? baseHz : 263;
-  const now = audioContext.currentTime + 0.02;
   const ratios = [1, 5 / 4, 3 / 2];
+  const freqs = ratios.map((r) => root * r);
+  if (isStudioDspInstrument(name)) {
+    const node = await ensureDspWorklet(audioContext, generalVolumeGainNode);
+    if (node) pushMixToWorklet(mixState, sympatheticAmount);
+  } else if (typeof inst.prepare === 'function') {
+    await inst.prepare(freqs);
+  }
+  const targetBus = isStudioDspInstrument(name) ? generalVolumeGainNode : audioEngine.graph.getBus(name);
+  const now = audioContext.currentTime + 0.02;
   ratios.forEach((r, idx) => {
     const t0 = now + idx * 0.09;
     const dur = 0.75;
@@ -267,7 +283,7 @@ async function previewInstrumentTriad(name: string): Promise<void> {
     inst.applyEnvelope(gain, t0, dur, 0.18, null, root * r);
     const len = typeof inst.voiceLength === 'function' ? inst.voiceLength(dur, null, root * r) : dur + 0.3;
     voice.connect(gain);
-    gain.connect(generalVolumeGainNode);
+    gain.connect(targetBus);
     voice.start(t0);
     voice.stop(t0 + len);
     setTimeout(() => {
@@ -277,14 +293,27 @@ async function previewInstrumentTriad(name: string): Promise<void> {
   });
 }
 
-function applyInstrumentToPiece(name: string): void {
+function warmSampleInstrumentZones(name: string): void {
+  try {
+    const inst = audioEngine.nodes().instrumentManager.getInstrument(name) as { preloadCoreZones?: () => Promise<void> } | null;
+    if (inst && typeof inst.preloadCoreZones === 'function') void inst.preloadCoreZones();
+  } catch {}
+}
+
+function applyInstrumentToPiece(name: string, forceAllNotes = false): void {
   const bridge = getPlayerBridge();
   if (bridge?.getSandboxState?.()) {
     bridge.notify(SANDBOX_MIX_READONLY_MSG, 'info', 2600);
     return;
   }
+  warmSampleInstrumentZones(name);
   const mod = bridge?.getModule();
-  settingsStore.set('audio.defaultInstrument', name);
+  suppressDefaultInstBaseClear = true;
+  try {
+    settingsStore.set('audio.defaultInstrument', name);
+  } finally {
+    suppressDefaultInstBaseClear = false;
+  }
   let preservedMultiVoice = false;
   if (mod) {
     const pinnedNotes: Array<{ id: number; inst: string }> = [];
@@ -296,11 +325,12 @@ function applyInstrumentToPiece(name: string): void {
     }
     const distinctPinned = new Set(pinnedNotes.map((p) => p.inst));
     const changedIds: number[] = [];
-    if (mod.baseNote?.properties.instrument != null || distinctPinned.size <= 1) {
-      mod.baseNote.setVariable('instrument', name);
+    // Clear any BaseNote instrument override so the score cleanly tracks Settings → Audio → Default instrument.
+    if (mod.baseNote?.properties.instrument != null) {
+      mod.baseNote.properties.instrument = null;
       changedIds.push(0);
     }
-    if (distinctPinned.size === 1) {
+    if (forceAllNotes || distinctPinned.size <= 1) {
       for (const p of pinnedNotes) {
         mod.notes[p.id].properties.instrument = null;
         changedIds.push(p.id);
@@ -310,14 +340,16 @@ function applyInstrumentToPiece(name: string): void {
     }
     if (changedIds.length > 0) {
       bridge?.commitScoreChange(`Use instrument ${name}`, changedIds);
+    } else {
+      eventBus.emit('score:mutated', { reason: 'instrument' });
     }
   }
   bridge?.notify(
     preservedMultiVoice
-      ? `Default instrument set to "${name}" (kept multi-voice assignments; edit parts in Voices & Layers).`
-      : `Active studio instrument set to "${name}"`,
+      ? `Default instrument set to "${name}" (kept multi-voice parts — click "All Voices" on ${name} to override every part).`
+      : `Active instrument set to "${name}"`,
     'success',
-    preservedMultiVoice ? 4000 : 2500,
+    preservedMultiVoice ? 4200 : 2500,
   );
   renderMixerModal();
 }
@@ -354,6 +386,7 @@ export function adoptMixFromActiveModule(reason?: string): void {
     mixState = clampSandboxPreviewMix(mergeSanitizedMix(savedMix));
     sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
     pushMixToWorklet(mixState, sympatheticAmount);
+    audioEngine.applyStudioMix(mixState, isChannelAudible);
     if (modalEl) renderMixerModal();
     return;
   }
@@ -366,6 +399,7 @@ export function adoptMixFromActiveModule(reason?: string): void {
       savedPreSandboxMix = null;
       sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
       pushMixToWorklet(mixState, sympatheticAmount);
+      audioEngine.applyStudioMix(mixState, isChannelAudible);
       if (modalEl) renderMixerModal();
       return;
     }
@@ -376,6 +410,7 @@ export function adoptMixFromActiveModule(reason?: string): void {
   mixState = mergeSanitizedMix(savedMix);
   sympatheticAmount = finiteClamp(mixState.sympatheticAmount, 0, 0.14, 0.045);
   pushMixToWorklet(mixState, sympatheticAmount);
+  audioEngine.applyStudioMix(mixState, isChannelAudible);
   if (modalEl) renderMixerModal();
 }
 
@@ -410,6 +445,7 @@ function syncMixToScoreAndDsp(commitNow = false): void {
     }
   }
   pushMixToWorklet(mixState, sympatheticAmount);
+  audioEngine.applyStudioMix(mixState, isChannelAudible);
 }
 
 function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void {
@@ -437,8 +473,24 @@ function activeScoreInstruments(): string[] {
       set.add(!inst || isForbiddenObjectKey(inst) ? 'sine-wave' : inst);
     }
   }
-  if (set.size === 0) set.add('studio-grand');
+  if (set.size === 0) {
+    const fallback = (mod?.baseNote?.properties.instrument || String(settingsStore.get('audio.defaultInstrument') || 'piano')).trim().toLowerCase();
+    set.add(!fallback || isForbiddenObjectKey(fallback) ? 'piano' : fallback);
+  }
   return [...set].sort();
+}
+
+function hasMultiVoiceOverrides(): boolean {
+  const mod = getPlayerBridge()?.getModule();
+  if (!mod) return false;
+  const distinct = new Set<string>();
+  for (const key of Object.keys(mod.notes)) {
+    const id = Number(key);
+    if (id === 0) continue;
+    const inst = mod.notes[id]?.properties.instrument;
+    if (typeof inst === 'string' && inst) distinct.add(inst.trim().toLowerCase());
+  }
+  return distinct.size > 1;
 }
 
 function renderMixerModal(): void {
@@ -446,6 +498,7 @@ function renderMixerModal(): void {
   const inSandbox = isInSandbox();
   const disAttr = inSandbox ? 'disabled' : '';
   const channels = activeScoreInstruments();
+  const multiVoice = hasMultiVoiceOverrides();
   const hasNonDsp = channels.some((c) => !isStudioDspInstrument(c));
   const cdnBaseUrl = getSamplesCdnBaseUrl();
   const reverbWet = finiteClamp(mixState.reverbWet, 0, 1, 0.25);
@@ -459,18 +512,19 @@ function renderMixerModal(): void {
   const statusLabel = status === 'ready'
     ? formatActiveWorkletLabel()
     : status === 'fallback'
-      ? 'Web Audio fallback (offline bounce still uses Rust WASM)'
-      : 'Rust DSP ready (activates on playback / Test DSP)';
+      ? 'Sampled & WebAudio Engine active (offline bounce uses Rust WASM)'
+      : 'Live Sampled + WebAudio Mix active (Rust DSP ready)';
   const bounceSubtitle = hasNonDsp
     ? 'Bit-deterministic faster-than-real-time stereo render or multi-track ZIP stems. Non-DSP instruments bounce using their closest built-in Studio DSP voice.'
     : 'Bit-deterministic faster-than-real-time stereo render or multi-track ZIP stems.';
+  const activePieceInst = channels.length === 1 ? channels[0] : String(settingsStore.get('audio.defaultInstrument') ?? '').toLowerCase();
 
   modalEl.innerHTML = `
     <section class="rmt-modal-card xl" role="dialog" aria-modal="true" aria-label="Studio Mixer and Offline Bounce">
       <div class="rmt-modal-head">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
           <h3>Studio Mixer &amp; Audio Engine</h3>
-          <span class="rmt-drift-pill ${status === 'ready' ? 'ok' : 'warn'}">${escapeHtml(statusLabel)}</span>
+          <span class="rmt-drift-pill ok">${escapeHtml(statusLabel)}</span>
         </div>
         <button type="button" class="rmt-close-x" data-close>×</button>
       </div>
@@ -486,18 +540,18 @@ function renderMixerModal(): void {
               <option value="cinematic-wide" ${mixState.preset === 'cinematic-wide' ? 'selected' : ''}>Cinematic Wide</option>
             </select>
           </label>
-          <label class="rmt-field"><span>Acoustic Space (FDN / IR)</span>
+          <label class="rmt-field"><span>Acoustic Space (IR / FDN)</span>
             <select data-m="irPreset" ${disAttr}>
               ${['chamber', 'studio', 'recital', 'hall', 'cathedral', 'plate'].map((p) => `<option value="${p}" ${(mixState.irPreset ?? 'hall') === p ? 'selected' : ''}>${p}</option>`).join('')}
             </select>
           </label>
-          <label class="rmt-field"><span>Reverb Wet (${Math.round(reverbWet * 100)}%)</span>
+          <label class="rmt-field"><span data-readout="reverbWet">Reverb Wet (${Math.round(reverbWet * 100)}%)</span>
             <input type="range" min="0" max="0.85" step="0.01" value="${reverbWet}" data-m="reverbWet" ${disAttr}>
           </label>
-          <label class="rmt-field"><span>Stereo Delay (${Math.round(delayWet * 100)}%)</span>
+          <label class="rmt-field"><span data-readout="delayWet">Stereo Delay (${Math.round(delayWet * 100)}%)</span>
             <input type="range" min="0" max="0.65" step="0.01" value="${delayWet}" data-m="delayWet" ${disAttr}>
           </label>
-          <label class="rmt-field"><span>Sympathetic Strings (${Math.round(safeSymp * 1000) / 10}%)</span>
+          <label class="rmt-field"><span data-readout="symp">Sympathetic DSP (${Math.round(safeSymp * 1000) / 10}%)</span>
             <input type="range" min="0" max="0.14" step="0.005" value="${safeSymp}" data-m="symp" ${disAttr}>
           </label>
         </div>
@@ -508,8 +562,8 @@ function renderMixerModal(): void {
             const isDsp = isStudioDspInstrument(name);
             const chGain = finiteClamp(ch.gain, 0, inSandbox ? SANDBOX_MAX_CHANNEL_GAIN : 2, 1);
             const chPan = finiteClamp(ch.pan, -1, 1, 0);
-            const chRevSend = finiteClamp(ch.reverbSend, 0, 1, 0.26);
-            const chDlySend = finiteClamp(ch.delaySend, 0, 1, 0);
+            const chRevSend = finiteClamp(ch.reverbSend, 0, 1, 0.45);
+            const chDlySend = finiteClamp(ch.delaySend, 0, 1, 0.45);
             return `
               <div class="rmt-strip" data-ch="${escapeHtml(name)}">
                 <div class="rmt-strip-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
@@ -518,28 +572,27 @@ function renderMixerModal(): void {
                   <button type="button" class="rmt-ms-btn solo ${ch.solo ? 'active' : ''}" data-cact="solo" ${disAttr}>S</button>
                   ${isDsp ? `<button type="button" class="rmt-ms-btn" data-cact="purity" title="Toggle locked pure intonation vs expressive vibrato" ${disAttr}>${ch.purityMode === 'expressive' ? 'Expr' : 'Pure'}</button>` : ''}
                 </div>
-                <label class="rmt-strip-row"><span>Gain</span><span>${Math.round(chGain * 100)}%</span></label>
+                <label class="rmt-strip-row"><span>Gain</span><span data-creadout="gain">${Math.round(chGain * 100)}%</span></label>
                 <input type="range" min="0" max="1.6" step="0.02" value="${chGain}" data-cfield="gain" ${disAttr}>
-                <label class="rmt-strip-row"><span>Pan</span><span>${chPan.toFixed(2)}</span></label>
+                <label class="rmt-strip-row"><span>Pan</span><span data-creadout="pan">${chPan.toFixed(2)}</span></label>
                 <input type="range" min="-1" max="1" step="0.02" value="${chPan}" data-cfield="pan" ${disAttr}>
-                ${isDsp ? `
-                  <label class="rmt-strip-row"><span>Reverb</span><span>${Math.round(chRevSend * 100)}%</span></label>
-                  <input type="range" min="0" max="1" step="0.02" value="${chRevSend}" data-cfield="reverbSend" ${disAttr}>
-                  <label class="rmt-strip-row"><span>Delay</span><span>${Math.round(chDlySend * 100)}%</span></label>
-                  <input type="range" min="0" max="1" step="0.02" value="${chDlySend}" data-cfield="delaySend" ${disAttr}>
-                ` : `<div class="rmt-lib-foot-muted" style="font-size:10px;margin-top:4px">Web Audio / Sampler</div>`}
+                <label class="rmt-strip-row"><span>Reverb</span><span data-creadout="reverbSend">${Math.round(chRevSend * 100)}%</span></label>
+                <input type="range" min="0" max="1" step="0.02" value="${chRevSend}" data-cfield="reverbSend" ${disAttr}>
+                <label class="rmt-strip-row"><span>Delay</span><span data-creadout="delaySend">${Math.round(chDlySend * 100)}%</span></label>
+                <input type="range" min="0" max="1" step="0.02" value="${chDlySend}" data-cfield="delaySend" ${disAttr}>
+                <div class="rmt-lib-foot-muted" style="font-size:9.5px;margin-top:2px">${isDsp ? 'Rust DSP Worklet' : (name === 'piano' || name === 'violin' ? 'Multisampled CC0' : 'WebAudio Live Bus')}</div>
               </div>
             `;
           }).join('')}
           <div class="rmt-strip master">
             <div class="rmt-strip-name">Master Bus</div>
-            <label class="rmt-strip-row"><span>Tilt EQ</span><span>${masterTiltDb.toFixed(1)} dB</span></label>
+            <label class="rmt-strip-row"><span>Tilt EQ</span><span data-readout="masterTiltDb">${masterTiltDb.toFixed(1)} dB</span></label>
             <input type="range" min="-6" max="6" step="0.2" value="${masterTiltDb}" data-m="masterTiltDb" ${disAttr}>
-            <label class="rmt-strip-row"><span>Ceiling</span><span>${masterCeilingDb.toFixed(1)} dBTP</span></label>
+            <label class="rmt-strip-row"><span>Ceiling</span><span data-readout="masterCeilingDb">${masterCeilingDb.toFixed(1)} dBTP</span></label>
             <input type="range" min="-12" max="-0.1" step="0.1" value="${masterCeilingDb}" data-m="masterCeilingDb" ${disAttr}>
             <div class="rmt-strip-row"><span>Output</span><span data-role="lufs-readout">−∞ dB RMS</span></div>
             <div class="rmt-meter-bar"><div class="rmt-meter-fill" data-role="meter-fill"></div></div>
-            <button type="button" class="rmt-btn-sec" data-act="init-dsp" style="margin-top:4px">Activate Rust DSP</button>
+            <button type="button" class="rmt-btn-sec" data-act="init-dsp" style="margin-top:4px">${status === 'ready' ? 'Rust DSP Active' : 'Activate Rust DSP'}</button>
           </div>
         </div>
 
@@ -566,11 +619,11 @@ function renderMixerModal(): void {
           </div>
         </div>
 
-        <div class="rmt-preflight-box" style="display:flex;flex-direction:column;gap:8px">
+        <div class="rmt-preflight-box" style="display:flex;flex-direction:column;gap:10px">
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
             <div>
-              <strong>Built-in Studio DSP Instruments (Ready Offline) &amp; Local SFZ / SF2 Sampler</strong>
-              <div class="rmt-lib-foot-muted">No CDN download needed — preview with <strong>▶</strong>, click <strong>Use</strong> to set as the piece &amp; default instrument, or pick them inside Settings → Audio, Note Variables, and Voices &amp; Layers.</div>
+              <strong>Sampled Acoustic Instruments, Core Voices &amp; Local SF2 / SFZ Sampler (Ready Offline)</strong>
+              <div class="rmt-lib-foot-muted">Bundled VSCO-2 CC0 acoustic multisamples (<code>piano</code>, <code>violin</code>) decode locally with zero deployment or CDN needed. Preview with <strong>▶</strong> or click <strong>Use</strong> to switch your piece.</div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button type="button" class="rmt-btn-sec" data-act="load-sf2">Load Local .sf2…</button>
@@ -579,24 +632,25 @@ function renderMixerModal(): void {
               <input type="file" webkitdirectory multiple data-role="sfz-input" style="display:none">
             </div>
           </div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px">
-            ${BUILTIN_STUDIO_INSTRUMENTS.map(([id, , , , , label]) => {
-              const isCur = String(settingsStore.get('audio.defaultInstrument') ?? '') === id;
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(225px,1fr));gap:6px">
+            ${BUILTIN_ACOUSTIC_INSTRUMENTS.map(([id, label, sub]) => {
+              const isCur = activePieceInst === id;
               return `
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:8px;background:var(--v3-surface-3);border:1px solid ${isCur ? 'var(--v3-accent)' : 'var(--v3-border)'}">
                   <div style="min-width:0">
                     <div style="font-size:11.5px;font-weight:700;color:var(--v3-text)">${escapeHtml(label)}</div>
-                    <code style="font-size:10px;color:var(--v3-muted)">${escapeHtml(id)}</code>
+                    <div style="font-size:10px;color:var(--v3-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(sub)}"><code>${escapeHtml(id)}</code> · ${escapeHtml(sub)}</div>
                   </div>
                   <div style="display:flex;gap:4px;flex-shrink:0">
-                    <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(id)}" title="Preview pure major triad on ${escapeHtml(id)}">▶</button>
-                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(id)}" title="Set ${escapeHtml(id)} as active instrument for this piece" ${disAttr}>${isCur ? 'Active' : 'Use'}</button>
+                    <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(id)}" title="Preview pure 4:5:6 major triad on ${escapeHtml(id)}">▶</button>
+                    <button type="button" class="${isCur && !multiVoice ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(id)}" title="Set ${escapeHtml(id)} as active default instrument" ${disAttr}>${isCur && !multiVoice ? 'Active' : 'Use'}</button>
+                    ${multiVoice ? `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-use-all-inst="${escapeHtml(id)}" title="Override all voice parts in this score with ${escapeHtml(id)}" ${disAttr}>All</button>` : ''}
                   </div>
                 </div>
               `;
             }).join('')}
             ${loadedCustomInstruments.map((c) => {
-              const isCur = String(settingsStore.get('audio.defaultInstrument') ?? '') === c.name;
+              const isCur = activePieceInst === c.name;
               return `
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:8px;background:var(--v3-surface-3);border:1px solid ${isCur ? 'var(--v3-accent)' : 'var(--v3-border)'}">
                   <div style="min-width:0">
@@ -605,11 +659,35 @@ function renderMixerModal(): void {
                   </div>
                   <div style="display:flex;gap:4px;flex-shrink:0">
                     <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(c.name)}">▶</button>
-                    <button type="button" class="${isCur ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(c.name)}" ${disAttr}>${isCur ? 'Active' : 'Use'}</button>
+                    <button type="button" class="${isCur && !multiVoice ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(c.name)}" ${disAttr}>${isCur && !multiVoice ? 'Active' : 'Use'}</button>
+                    ${multiVoice ? `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-use-all-inst="${escapeHtml(c.name)}" title="Override all voice parts with ${escapeHtml(c.name)}" ${disAttr}>All</button>` : ''}
                   </div>
                 </div>
               `;
             }).join('')}
+          </div>
+
+          <div style="border-top:1px solid var(--v3-border);padding-top:8px">
+            <div style="font-size:11px;font-weight:700;color:var(--v3-muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:0.04em">Pure-Ratio Studio Synth Engines (Rust <code>rmt_dsp.wasm</code> AudioWorklet)</div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(225px,1fr));gap:6px">
+              ${BUILTIN_STUDIO_INSTRUMENTS.map(([id, , , , , label]) => {
+                const isCur = activePieceInst === id;
+                const synthLabel = id === 'studio-grand' ? 'Modal Grand (DSP Synth)' : `${label} (DSP)`;
+                return `
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:8px;background:var(--v3-surface-2);border:1px solid ${isCur ? 'var(--v3-accent)' : 'var(--v3-border)'}">
+                    <div style="min-width:0">
+                      <div style="font-size:11.5px;font-weight:700;color:var(--v3-text)">${escapeHtml(synthLabel)}</div>
+                      <code style="font-size:10px;color:var(--v3-muted)">${escapeHtml(id)}</code>
+                    </div>
+                    <div style="display:flex;gap:4px;flex-shrink:0">
+                      <button type="button" class="rmt-btn-sec rmt-btn-xs" data-preview-inst="${escapeHtml(id)}" title="Preview pure major triad on ${escapeHtml(id)}">▶</button>
+                      <button type="button" class="${isCur && !multiVoice ? 'rmt-btn-accent' : 'rmt-btn-sec'} rmt-btn-xs" data-use-inst="${escapeHtml(id)}" title="Set ${escapeHtml(id)} as active instrument for this piece" ${disAttr}>${isCur && !multiVoice ? 'Active' : 'Use'}</button>
+                      ${multiVoice ? `<button type="button" class="rmt-btn-sec rmt-btn-xs" data-use-all-inst="${escapeHtml(id)}" title="Override all voice parts with ${escapeHtml(id)}" ${disAttr}>All</button>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
           </div>
         </div>
 
@@ -674,6 +752,8 @@ function renderMixerModal(): void {
       const rawVal = (el as HTMLInputElement).value;
       if (key === 'symp') {
         sympatheticAmount = finiteClamp(rawVal, 0, 0.14, 0.045);
+        const ro = modalEl?.querySelector<HTMLElement>('[data-readout="symp"]');
+        if (ro) ro.textContent = `Sympathetic DSP (${Math.round(sympatheticAmount * 1000) / 10}%)`;
       } else if (key === 'irPreset') {
         const presetVal = (el as HTMLSelectElement).value;
         if (ALLOWED_IR_PRESETS.has(presetVal)) {
@@ -681,12 +761,24 @@ function renderMixerModal(): void {
         }
       } else if (key === 'reverbWet') {
         mixState.reverbWet = finiteClamp(rawVal, 0, 1, 0.25);
+        const ro = modalEl?.querySelector<HTMLElement>('[data-readout="reverbWet"]');
+        if (ro) ro.textContent = `Reverb Wet (${Math.round(mixState.reverbWet * 100)}%)`;
       } else if (key === 'delayWet') {
         mixState.delayWet = finiteClamp(rawVal, 0, 1, 0);
+        const ro = modalEl?.querySelector<HTMLElement>('[data-readout="delayWet"]');
+        if (ro) ro.textContent = `Stereo Delay (${Math.round(mixState.delayWet * 100)}%)`;
+        if (mixState.delayWet > 0 && !mixState.delayTimeSec) {
+          mixState.delayTimeSec = 0.32;
+          mixState.delayFeedback = 0.30;
+        }
       } else if (key === 'masterTiltDb') {
         mixState.masterTiltDb = finiteClamp(rawVal, -6, 6, 0);
+        const ro = modalEl?.querySelector<HTMLElement>('[data-readout="masterTiltDb"]');
+        if (ro) ro.textContent = `${mixState.masterTiltDb.toFixed(1)} dB`;
       } else if (key === 'masterCeilingDb') {
         mixState.masterCeilingDb = finiteClamp(rawVal, -12, -0.1, -1.0);
+        const ro = modalEl?.querySelector<HTMLElement>('[data-readout="masterCeilingDb"]');
+        if (ro) ro.textContent = `${mixState.masterCeilingDb.toFixed(1)} dBTP`;
       }
       syncMixToScoreAndDsp(isSelect);
     });
@@ -706,10 +798,23 @@ function renderMixerModal(): void {
         }
         const ch = getOrCreateChannel(name);
         const field = inp.dataset.cfield;
-        if (field === 'gain') ch.gain = finiteClamp(inp.value, 0, 2, 1);
-        else if (field === 'pan') ch.pan = finiteClamp(inp.value, -1, 1, 0);
-        else if (field === 'reverbSend') ch.reverbSend = finiteClamp(inp.value, 0, 1, 0.26);
-        else if (field === 'delaySend') ch.delaySend = finiteClamp(inp.value, 0, 1, 0);
+        if (field === 'gain') {
+          ch.gain = finiteClamp(inp.value, 0, 2, 1);
+          const ro = strip.querySelector<HTMLElement>('[data-creadout="gain"]');
+          if (ro) ro.textContent = `${Math.round(ch.gain * 100)}%`;
+        } else if (field === 'pan') {
+          ch.pan = finiteClamp(inp.value, -1, 1, 0);
+          const ro = strip.querySelector<HTMLElement>('[data-creadout="pan"]');
+          if (ro) ro.textContent = ch.pan.toFixed(2);
+        } else if (field === 'reverbSend') {
+          ch.reverbSend = finiteClamp(inp.value, 0, 1, 0.45);
+          const ro = strip.querySelector<HTMLElement>('[data-creadout="reverbSend"]');
+          if (ro) ro.textContent = `${Math.round(ch.reverbSend * 100)}%`;
+        } else if (field === 'delaySend') {
+          ch.delaySend = finiteClamp(inp.value, 0, 1, 0.45);
+          const ro = strip.querySelector<HTMLElement>('[data-creadout="delaySend"]');
+          if (ro) ro.textContent = `${Math.round(ch.delaySend * 100)}%`;
+        }
         syncMixToScoreAndDsp(false);
       });
       inp.addEventListener('change', () => flushPendingMixSnapshot());
@@ -816,7 +921,12 @@ function renderMixerModal(): void {
   });
   modalEl.querySelectorAll<HTMLButtonElement>('[data-use-inst]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      applyInstrumentToPiece(btn.dataset.useInst!);
+      applyInstrumentToPiece(btn.dataset.useInst!, false);
+    });
+  });
+  modalEl.querySelectorAll<HTMLButtonElement>('[data-use-all-inst]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyInstrumentToPiece(btn.dataset.useAllInst!, true);
     });
   });
   modalEl.querySelector('[data-act="save-samples-cdn"]')?.addEventListener('click', () => {
@@ -881,6 +991,10 @@ export function toggleStudioMixer(force?: boolean): void {
     unbindModalStack = null;
     unsubMeter?.();
     unsubMeter = null;
+    if (meterPollTimer !== null) {
+      clearInterval(meterPollTimer);
+      meterPollTimer = null;
+    }
     modalEl?.remove();
     modalEl = null;
     return;
@@ -904,16 +1018,29 @@ export function toggleStudioMixer(force?: boolean): void {
     unbindModalStack?.();
     unbindModalStack = bindModalStack(modalEl, () => toggleStudioMixer(false));
   }
-  unsubMeter?.();
-  unsubMeter = onDspMeter(({ peak, rms }) => {
+  const paintMeter = (peak: number, rms: number) => {
     const fill = modalEl?.querySelector<HTMLElement>('[data-role="meter-fill"]');
     const txt = modalEl?.querySelector<HTMLElement>('[data-role="lufs-readout"]');
     if (fill) fill.style.width = `${Math.min(100, Math.round(peak * 105))}%`;
     if (txt) {
-      const rmsDb = rms > 1e-6 ? (20 * Math.log10(rms)).toFixed(1) : '−∞';
+      const rmsDb = rms > 1e-5 ? (20 * Math.log10(rms)).toFixed(1) : '−∞';
       txt.textContent = `${rmsDb} dB RMS`;
     }
+  };
+  unsubMeter?.();
+  unsubMeter = onDspMeter(({ peak, rms }) => {
+    lastDspPeak = peak;
+    lastDspRms = rms;
   });
+  if (meterPollTimer !== null) clearInterval(meterPollTimer);
+  meterPollTimer = setInterval(() => {
+    const graphLevel = audioEngine.readMasterLevel();
+    const peak = Math.max(graphLevel.peak, lastDspPeak);
+    const rms = Math.max(graphLevel.rms, lastDspRms);
+    lastDspPeak *= 0.72;
+    lastDspRms *= 0.72;
+    paintMeter(peak, rms);
+  }, 75);
 }
 
 export function initStudioAudioAndMixer(): void {
@@ -940,8 +1067,10 @@ export function initStudioAudioAndMixer(): void {
       };
     });
     eventBus.emit('instruments:changed');
-    // Warm up the Rust AudioWorklet gently after the first user gesture unlocks audio.
+    // Warm up sampled piano/violin core zones and the Rust AudioWorklet after the first user gesture unlocks audio.
     const warm = () => {
+      warmSampleInstrumentZones('piano');
+      warmSampleInstrumentZones('violin');
       void ensureDspWorklet(audioContext, generalVolumeGainNode).then((n) => {
         if (n) pushMixToWorklet(mixState, sympatheticAmount);
       });
@@ -954,6 +1083,22 @@ export function initStudioAudioAndMixer(): void {
   setBeforeHistoryAction(flushPendingMixSnapshot);
   adoptMixFromActiveModule();
   onPlayerBridgeReady(() => adoptMixFromActiveModule());
+  settingsStore.subscribe(({ path }) => {
+    if (!path || path === '' || path === 'audio.defaultInstrument') {
+      const cur = String(settingsStore.get('audio.defaultInstrument') || 'piano');
+      warmSampleInstrumentZones(cur);
+      if (path === 'audio.defaultInstrument' && !suppressDefaultInstBaseClear && !isInSandbox()) {
+        const bridge = getPlayerBridge();
+        const mod = bridge?.getModule();
+        if (mod && mod.baseNote?.properties.instrument != null) {
+          mod.baseNote.properties.instrument = null;
+          bridge?.commitScoreChange(`Default instrument ${cur}`, [0]);
+        }
+      }
+      audioEngine.applyStudioMix(mixState, isChannelAudible);
+      if (modalEl) renderMixerModal();
+    }
+  });
   eventBus.on('score:mutated', ({ reason }) => {
     if (reason !== 'mix:panel' && reason !== 'mix') adoptMixFromActiveModule(reason);
   });

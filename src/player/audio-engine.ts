@@ -15,7 +15,7 @@ export type ChannelMixProvider = (instrument: string) => {
 };
 
 import type Fraction from 'fraction.js';
-import type { EvaluationRecord } from '../model-types.ts';
+import type { EvaluationRecord, ScoreMixState } from '../model-types.ts';
 import type { ExactValue } from '../value/exact.ts';
 import type { InstrumentClasses, Voice } from '../instruments/instrument-manager.ts';
 
@@ -233,6 +233,16 @@ export class AudioEngine {
 
   setChannelMixProvider(fn: ChannelMixProvider | null): void {
     this._channelMixProvider = fn;
+  }
+
+  applyStudioMix(mix: ScoreMixState, isChannelAudible?: (instrument: string) => boolean): void {
+    if (!this.graph) return;
+    this.graph.applyStudioMix(mix, isChannelAudible);
+  }
+
+  readMasterLevel(): { peak: number; rms: number } {
+    if (!this.graph) return { peak: 0, rms: 0 };
+    return this.graph.readMasterLevel();
   }
 
   // Return nodes so legacy code can alias them without deep coupling.
@@ -891,7 +901,9 @@ export class AudioEngine {
     const chMix = noteData.instrument && this._channelMixProvider
       ? this._channelMixProvider(noteData.instrument)
       : null;
-    if (chMix && !chMix.audible) return;
+    // StudioDspInstrument routes straight to the AudioWorklet; WebAudio/Sampled instruments
+    // route through AudioGraph's per-instrument channel strip so Mute/Solo/Gain/Pan/Sends react instantaneously on held notes.
+    if (chMix && chMix.isStudioDsp && !chMix.audible) return;
 
     const ctx = this.audioContext;
     const start = passStartTime + noteData.startTime;
@@ -915,11 +927,8 @@ export class AudioEngine {
 
     // The note's amplitude scales the envelope peak. `?? 1` keeps callers that
     // build noteData without it (and every module that never sets amplitude)
-    // at exactly the old peak: x * 1 === x.
-    const chGain = chMix && !chMix.isStudioDsp && Number.isFinite(chMix.gain)
-      ? Math.max(0, Math.min(2, chMix.gain))
-      : 1;
-    const peak = initialVolume * (noteData.amplitude ?? 1) * chGain;
+    // at exactly the old peak: x * 1 === x. Channel strip gain lives on AudioGraph's instrument bus.
+    const peak = initialVolume * (noteData.amplitude ?? 1);
 
     // A line (src/players.js): a bowed note that starts exactly where the previous
     // note of its line ends is slurred from it, unless it repeats its pitch (a new
@@ -959,19 +968,14 @@ export class AudioEngine {
       }
     }
 
-    // Pitch-driven stereo pan (and/or mixer channel pan for non-DSP instruments).
-    const chPan = chMix && !chMix.isStudioDsp && Number.isFinite(chMix.pan)
-      ? Math.max(-1, Math.min(1, chMix.pan))
-      : 0;
+    // Pitch-driven stereo pan (channel strip pan lives on AudioGraph's instrument bus for live adjustment).
     let panner = null;
     const usePitchPan = this.graph.stereoEnabled && noteData.panPos != null;
-    if ((usePitchPan || chPan !== 0) && typeof ctx.createStereoPanner === 'function') {
+    if (usePitchPan && typeof ctx.createStereoPanner === 'function') {
       try {
         panner = ctx.createStereoPanner();
-        const pos = usePitchPan
-          ? (k === 1 ? noteData.panPos! : this.graph.panPosition(noteData.frequency * k, this._baseF || 440))
-          : 0;
-        const p = (usePitchPan ? pos * this.graph.stereoWidth : 0) + chPan;
+        const pos = k === 1 ? noteData.panPos! : this.graph.panPosition(noteData.frequency * k, this._baseF || 440);
+        const p = pos * this.graph.stereoWidth;
         panner.pan.value = p < -1 ? -1 : p > 1 ? 1 : p;
       } catch { panner = null; }
     }

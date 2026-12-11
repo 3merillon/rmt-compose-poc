@@ -711,10 +711,14 @@ function buildInstrumentControl(value: InspectorRow, note: Note, externalFunctio
     }
   });
 
-  if (!value?.isInherited && note?.id !== 0) {
+  if (!value?.isInherited && (note?.id !== 0 || note?.properties.instrument != null)) {
+    const isBase = note?.id === 0;
     const resetButton = document.createElement('button');
     resetButton.className = 'raw-value-save';
-    resetButton.textContent = 'Use Inherited';
+    resetButton.textContent = isBase ? 'Follow Default Instrument' : 'Use Inherited';
+    resetButton.title = isBase
+      ? 'Clear BaseNote instrument override so the piece follows Settings → Audio → Default instrument'
+      : 'Inherit instrument from parent note';
     resetButton.style.backgroundColor = '#555';
     resetButton.style.marginTop = '5px';
     resetButton.addEventListener('click', () => {

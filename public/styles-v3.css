@@ -27,6 +27,103 @@ html.rmt-resizing *::after {
   contain: layout style;
 }
 
+/* ---- Unified RMT custom scrollbar styling for all v3 windows, drawers, tabs & panels ----
+   Use ::-webkit-scrollbar directly on Blink/WebKit (so Chrome 121+ keeps buttonless,
+   transparent-track rounded amber thumbs instead of Windows arrow buttons) and wrap
+   standard scrollbar-width/scrollbar-color in @supports for Firefox. */
+@supports not selector(::-webkit-scrollbar) {
+  .rmt-lib-drawer,
+  .rmt-lib-drawer *,
+  .rmt-modal-card,
+  .rmt-modal-card *,
+  .rmt-lanes-drawer,
+  .rmt-lanes-drawer *,
+  .rmt-drop-cats-dock,
+  .rmt-pinned-strip,
+  .rmt-overflow-popover,
+  .rmt-set-panel,
+  .rmt-set-panel * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.6) transparent;
+  }
+}
+.rmt-lib-drawer::-webkit-scrollbar,
+.rmt-lib-drawer ::-webkit-scrollbar,
+.rmt-modal-card::-webkit-scrollbar,
+.rmt-modal-card ::-webkit-scrollbar,
+.rmt-lanes-drawer::-webkit-scrollbar,
+.rmt-lanes-drawer ::-webkit-scrollbar,
+.rmt-drop-cats-dock::-webkit-scrollbar,
+.rmt-pinned-strip::-webkit-scrollbar,
+.rmt-overflow-popover::-webkit-scrollbar,
+.rmt-set-panel::-webkit-scrollbar,
+.rmt-set-panel ::-webkit-scrollbar {
+  width: 8px;
+  height: 7px;
+  background-color: transparent;
+}
+.rmt-lib-drawer::-webkit-scrollbar-track,
+.rmt-lib-drawer ::-webkit-scrollbar-track,
+.rmt-modal-card::-webkit-scrollbar-track,
+.rmt-modal-card ::-webkit-scrollbar-track,
+.rmt-lanes-drawer::-webkit-scrollbar-track,
+.rmt-lanes-drawer ::-webkit-scrollbar-track,
+.rmt-drop-cats-dock::-webkit-scrollbar-track,
+.rmt-pinned-strip::-webkit-scrollbar-track,
+.rmt-overflow-popover::-webkit-scrollbar-track,
+.rmt-set-panel::-webkit-scrollbar-track,
+.rmt-set-panel ::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 4px;
+}
+.rmt-lib-drawer::-webkit-scrollbar-thumb,
+.rmt-lib-drawer ::-webkit-scrollbar-thumb,
+.rmt-modal-card::-webkit-scrollbar-thumb,
+.rmt-modal-card ::-webkit-scrollbar-thumb,
+.rmt-lanes-drawer::-webkit-scrollbar-thumb,
+.rmt-lanes-drawer ::-webkit-scrollbar-thumb,
+.rmt-drop-cats-dock::-webkit-scrollbar-thumb,
+.rmt-pinned-strip::-webkit-scrollbar-thumb,
+.rmt-overflow-popover::-webkit-scrollbar-thumb,
+.rmt-set-panel::-webkit-scrollbar-thumb,
+.rmt-set-panel ::-webkit-scrollbar-thumb {
+  background-color: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.6);
+  border-radius: 4px;
+}
+.rmt-lib-drawer::-webkit-scrollbar-thumb:hover,
+.rmt-lib-drawer ::-webkit-scrollbar-thumb:hover,
+.rmt-modal-card::-webkit-scrollbar-thumb:hover,
+.rmt-modal-card ::-webkit-scrollbar-thumb:hover,
+.rmt-lanes-drawer::-webkit-scrollbar-thumb:hover,
+.rmt-lanes-drawer ::-webkit-scrollbar-thumb:hover,
+.rmt-drop-cats-dock::-webkit-scrollbar-thumb:hover,
+.rmt-pinned-strip::-webkit-scrollbar-thumb:hover,
+.rmt-overflow-popover::-webkit-scrollbar-thumb:hover,
+.rmt-set-panel::-webkit-scrollbar-thumb:hover,
+.rmt-set-panel ::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.85);
+}
+.rmt-lib-drawer::-webkit-scrollbar-button,
+.rmt-lib-drawer ::-webkit-scrollbar-button,
+.rmt-modal-card::-webkit-scrollbar-button,
+.rmt-modal-card ::-webkit-scrollbar-button,
+.rmt-lanes-drawer::-webkit-scrollbar-button,
+.rmt-lanes-drawer ::-webkit-scrollbar-button,
+.rmt-drop-cats-dock::-webkit-scrollbar-button,
+.rmt-pinned-strip::-webkit-scrollbar-button,
+.rmt-overflow-popover::-webkit-scrollbar-button,
+.rmt-set-panel::-webkit-scrollbar-button,
+.rmt-set-panel ::-webkit-scrollbar-button,
+.rmt-lib-drawer::-webkit-scrollbar-corner,
+.rmt-lib-drawer ::-webkit-scrollbar-corner,
+.rmt-modal-card::-webkit-scrollbar-corner,
+.rmt-modal-card ::-webkit-scrollbar-corner {
+  display: none;
+  width: 0;
+  height: 0;
+  background: transparent;
+}
+
 /* ---- Pinned quick strip (scrolls away cleanly under the floating toolbar) ---- */
 .rmt-pinned-strip {
   display: flex;
@@ -384,6 +481,13 @@ html.rmt-resizing *::after {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   color: var(--v3-muted);
 }
+.rmt-pin-cents {
+  font-size: 9.5px;
+  font-weight: 600;
+  font-family: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--v3-accent);
+  opacity: 0.9;
+}
 .rmt-pin-unpin {
   position: relative;
   display: inline-flex;
@@ -683,10 +787,36 @@ html.rmt-resizing *::after {
 }
 .rmt-lib-tabs {
   display: flex;
+  align-items: center;
   gap: 4px;
   padding: 6px 12px;
   overflow-x: auto;
   border-bottom: 1px solid var(--v3-border);
+  flex-shrink: 0;
+}
+.rmt-lib-tab-group-lbl {
+  font-size: 9.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: var(--v3-accent);
+  background: rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.12);
+  border: 1px solid rgba(var(--rmt-accent-rgb, 255, 168, 0), 0.28);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.rmt-lib-tab-group-lbl.user {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.34);
+}
+.rmt-lib-tab-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 5px;
+  background: rgba(255, 255, 255, 0.22);
   flex-shrink: 0;
 }
 .rmt-lib-tab {
@@ -699,9 +829,45 @@ html.rmt-resizing *::after {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .rmt-lib-tab:hover { color: var(--v3-text); background: var(--v3-surface-2); }
 .rmt-lib-tab.active { color: var(--v3-accent-ink); background: var(--v3-accent); }
+.rmt-lib-tab-user {
+  border-color: rgba(56, 189, 248, 0.24);
+  background: rgba(56, 189, 248, 0.06);
+  color: #bae6fd;
+}
+.rmt-lib-tab-user:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.14);
+  color: #f0f9ff;
+}
+.rmt-lib-tab-user.active {
+  background: #38bdf8;
+  border-color: #38bdf8;
+  color: #0b121c;
+}
+.rmt-user-source-tag {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #5eead4;
+  background: rgba(45, 212, 191, 0.11);
+  border: 1px solid rgba(45, 212, 191, 0.32);
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.rmt-user-content-notice {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.3);
+  flex-shrink: 0;
+}
 .rmt-lib-params, .rmt-lib-facets {
   display: flex;
   flex-wrap: wrap;

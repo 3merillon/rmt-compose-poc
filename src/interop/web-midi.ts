@@ -71,7 +71,7 @@ function handleMessage(inputId: string, ev: MIDIMessageEvent): void {
 
   const heldKey = `${inputId}:${ch}:${key}`;
   if (hi === 0x90 && vel > 0) {
-    const { audioContext, instrumentManager, generalVolumeGainNode } = audioEngine.nodes();
+    const { audioContext, instrumentManager } = audioEngine.nodes();
     if (audioContext.state === 'suspended') void audioContext.resume();
     stopKey(heldKey);
     const inst = settingsStore.get('audio')?.defaultInstrument || 'piano';
@@ -83,7 +83,7 @@ function handleMessage(inputId: string, ev: MIDIMessageEvent): void {
     gain.gain.setValueAtTime(0.0001, now);
     gain.gain.linearRampToValueAtTime(peak, now + 0.008);
     voice.connect(gain);
-    gain.connect(generalVolumeGainNode);
+    gain.connect(audioEngine.graph.getBus(inst));
     voice.start(now);
     held.set(heldKey, { inputId, ch, key, voice, gain });
   } else if (hi === 0x80 || (hi === 0x90 && vel === 0)) {
@@ -120,6 +120,13 @@ function releaseInputVoices(inputId: string): void {
 function bindInput(input: MIDIInput): void {
   const inputId = input.id || input.name || 'default';
   input.onmidimessage = (ev) => handleMessage(inputId, ev);
+  try {
+    const { instrumentManager } = audioEngine.nodes();
+    for (const name of ['piano', 'violin']) {
+      const inst = instrumentManager.getInstrument(name) as { preloadCoreZones?: () => Promise<void> } | null;
+      if (inst && typeof inst.preloadCoreZones === 'function') void inst.preloadCoreZones();
+    }
+  } catch {}
 }
 
 export async function connectWebMidi(): Promise<{ inputNames: string[] }> {

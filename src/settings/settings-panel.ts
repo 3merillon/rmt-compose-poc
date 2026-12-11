@@ -608,15 +608,6 @@ function buildLibraryTab(container: HTMLElement) {
     'Choose how backward drops ("Before" / "Land on") handle overflow before base.t.',
   ));
   container.appendChild(row(
-    'Backward pitch anchor',
-    select('library.backwardPitchAnchor', [
-      ['resolve', 'Resolve onto target note'],
-      ['target-start', 'Start from target note'],
-      ['base', 'Anchor to BaseNote'],
-    ]),
-    'How phrases lock their pitch when dropped before an existing note.',
-  ));
-  container.appendChild(row(
     'Omit final root on Land On',
     toggle('library.omitLandOnFinalRoot'),
     'Skip duplicating the final chord root when landing directly on an existing target note.',

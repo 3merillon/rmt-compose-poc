@@ -100,8 +100,10 @@ export class MultisampleInstrument implements Instrument {
   declare gain: number;
   declare envelope: Record<string, unknown>;
   declare manifestLoaded: boolean;
+  declare manifestFailed: boolean;
   declare articulation: string;
   declare manifestPromise: Promise<void>;
+  declare _corePreloadPromise: Promise<void> | null;
   declare displayName?: string;
   declare license?: unknown;
   /**
@@ -121,7 +123,9 @@ export class MultisampleInstrument implements Instrument {
     this.gain = 1;
     this.envelope = { attack: 0.005, release: 0.12 };
     this.manifestLoaded = false;
+    this.manifestFailed = false;
     this.articulation = 'sustained';   // subclasses: 'struck' (piano), 'bowed' (violin)
+    this._corePreloadPromise = null;
     this.manifestPromise = this._loadManifest();
   }
 
@@ -154,10 +158,12 @@ export class MultisampleInstrument implements Instrument {
           decoding: null,
         }))
         .sort((a, b) => a.rootHz - b.rootHz);
+      this.manifestFailed = this.zones.length === 0;
       this.manifestLoaded = true;
     } catch (e) {
-      console.warn(`[multisample] ${this.name}: manifest load failed (${this.manifestUrl}) — oscillator fallback`, e);
+      console.warn(`[multisample] ${this.name}: manifest load failed (${this.manifestUrl}) — will retry on next playback`, e);
       this.zones = [];
+      this.manifestFailed = true;
       this.manifestLoaded = true; // resolve so playback proceeds with fallback
     }
   }
@@ -165,6 +171,16 @@ export class MultisampleInstrument implements Instrument {
   /** Resolves once the manifest is parsed (not the zone audio). */
   waitForLoad() {
     return this.manifestPromise || Promise.resolve();
+  }
+
+  async _ensureManifestReady() {
+    await this.waitForLoad();
+    if (!this.zones.length && this.manifestFailed) {
+      this.manifestFailed = false;
+      this.manifestLoaded = false;
+      this.manifestPromise = this._loadManifest();
+      await this.manifestPromise;
+    }
   }
 
   // Pick the zone whose [lowHz, highHz] contains freq; else the nearest root.
@@ -209,7 +225,7 @@ export class MultisampleInstrument implements Instrument {
    * @param {number[]} frequencies
    */
   async prepare(frequencies: number[]) {
-    await this.waitForLoad();
+    await this._ensureManifestReady();
     if (!this.zones.length) return; // fallback mode
     const needed = new Set<SampleZone>();
     for (const f of frequencies || []) {
@@ -219,19 +235,60 @@ export class MultisampleInstrument implements Instrument {
     await Promise.all(Array.from(needed).map((z) => this._decodeZone(z)));
   }
 
-  _fallbackOscillator(frequency: number) {
+  /**
+   * Pre-decode the core middle register (A2..C6, ~110–1100 Hz) in the background
+   * after the first user audio gesture so live instrument switches, note auditions,
+   * and WebMIDI hits play real multisamples immediately with zero cold-start fallback.
+   */
+  preloadCoreZones(): Promise<void> {
+    if (this._corePreloadPromise) return this._corePreloadPromise;
+    this._corePreloadPromise = (async () => {
+      try {
+        await this._ensureManifestReady();
+        if (!this.zones.length) {
+          this._corePreloadPromise = null;
+          return;
+        }
+        const core = this.zones.filter((z) => z.rootHz >= 100 && z.rootHz <= 1150 && !z.buffer);
+        await Promise.all(core.map((z) => this._decodeZone(z)));
+      } catch {
+        this._corePreloadPromise = null;
+      }
+    })();
+    return this._corePreloadPromise;
+  }
+
+  _fallbackOscillator(frequency: number): Voice {
     const osc = this.audioContext.createOscillator();
-    osc.type = 'sine';
+    osc.type = this.articulation === 'bowed' ? 'sawtooth' : 'triangle';
     osc.frequency.value = frequency;
+    if (typeof this.audioContext.createBiquadFilter === 'function') {
+      try {
+        const filter = this.audioContext.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = Math.min(2800, Math.max(320, frequency * (this.articulation === 'bowed' ? 3.2 : 3.8)));
+        filter.Q.value = 0.6;
+        osc.connect(filter);
+        return {
+          frequency: osc.frequency,
+          start: (when?: number) => { try { osc.start(when); } catch {} },
+          stop: (when?: number) => { try { osc.stop(when); } catch {} },
+          connect: (dest: AudioNode) => { try { filter.connect(dest); } catch {} return dest; },
+          disconnect: () => { try { filter.disconnect(); } catch {} try { osc.disconnect(); } catch {} },
+          get onended() { return osc.onended; },
+          set onended(fn) { try { osc.onended = fn; } catch {} },
+        };
+      } catch {}
+    }
     return osc;
   }
 
   createOscillator(frequency: number): Voice {
     const zone = this._zoneFor(frequency);
     if (!zone || !zone.buffer) {
-      // Not decoded yet / no zones — kick off a decode for next time, use a
-      // sine oscillator now so the note still sounds (network-fail safe).
-      if (zone && !zone.decoding) this._decodeZone(zone);
+      // Not decoded yet / no zones — kick off manifest retry or zone decode for next time.
+      if (!this.zones.length && this.manifestFailed) void this._ensureManifestReady();
+      else if (zone && !zone.decoding) void this._decodeZone(zone);
       return this._fallbackOscillator(frequency);
     }
 
