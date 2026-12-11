@@ -571,68 +571,50 @@ function classifyTuningAndSignature(
 
 /**
  * Detect 2D glyph banners, dot-matrix pixel drawings, and checkerboard/bitmap lattices
- * on the piano roll while guaranteeing zero false positives on real musical scores.
+ * on the piano roll (at any zoom/duration scale and even when diluted with drone notes)
+ * while guaranteeing zero false positives on real musical scores and chord progressions.
  */
 export function detectPianoRollRaster(
   sounding: ReadonlyArray<PublicEvaluatedNote>,
 ): { raster: true; reason: string } | { raster: false } {
   if (sounding.length < 24) return { raster: false };
 
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  for (const n of sounding) {
+    if (n.startSec < minStart) minStart = n.startSec;
+    const endSec = n.startSec + n.durSec;
+    if (endSec > maxEnd) maxEnd = endSec;
+  }
+  const totalSpan = Math.max(0.01, maxEnd - minStart);
+  const maxPixelDur = Math.max(0.22 + EPS, Math.min(4.0, totalSpan / 5 + EPS));
+
+  // Build candidate uniform-duration subsets:
+  //   1. Sub-220ms staccato subset (dilution-proof: evaluated regardless of long pedal/drone notes)
+  //   2. Dominant log-duration clusters (catches zoomed-out >= 0.23s pixel banners across 15s-180s)
+  const candidates: PublicEvaluatedNote[][] = [];
   const shortNotes = sounding.filter((n) => n.durSec <= 0.22 + EPS);
-  if (shortNotes.length < 24 || shortNotes.length / sounding.length < 0.7) {
-    return { raster: false };
+  if (shortNotes.length >= 24) {
+    candidates.push(shortNotes);
   }
 
-  // Duration uniformity across short notes: CV < 0.15 OR >= 78% identical quantized duration (5ms bin).
-  let sumDur = 0;
-  const durBins = new Map<number, number>();
-  let maxBinCount = 0;
-  for (const n of shortNotes) {
-    sumDur += n.durSec;
-    const bin = Math.round(n.durSec * 200);
-    const next = (durBins.get(bin) ?? 0) + 1;
-    durBins.set(bin, next);
-    if (next > maxBinCount) maxBinCount = next;
-  }
-  const meanDur = sumDur / shortNotes.length;
-  let varSum = 0;
-  for (const n of shortNotes) {
-    const diff = n.durSec - meanDur;
-    varSum += diff * diff;
-  }
-  const cv = meanDur > 0 ? Math.sqrt(varSum / shortNotes.length) / meanDur : 0;
-  const modeShare = maxBinCount / shortNotes.length;
-  if (cv >= 0.15 && modeShare < 0.78) {
-    return { raster: false };
-  }
-
-  // Cluster pitch rows (within 18 cents) and time columns (within max(12ms, 0.25 * medianShortDur)).
-  const sortedShortDurs = shortNotes.map((n) => n.durSec).sort((a, b) => a - b);
-  const medianShortDur = sortedShortDurs[sortedShortDurs.length >> 1];
-  const colTolSec = Math.max(0.012, 0.25 * medianShortDur);
-
-  const pitchCentsSorted = shortNotes
-    .map((n) => 1200 * Math.log2(n.freqHz))
-    .sort((a, b) => a - b);
-  const rowCenters: number[] = [];
-  for (const c of pitchCentsSorted) {
-    if (rowCenters.length === 0 || c - rowCenters[rowCenters.length - 1] > 18) {
-      rowCenters.push(c);
+  const logBins = new Map<number, PublicEvaluatedNote[]>();
+  for (const n of sounding) {
+    if (n.durSec > maxPixelDur) continue;
+    const b = Math.round(Math.log2(Math.max(1e-4, n.durSec)) * 12);
+    let arr = logBins.get(b);
+    if (!arr) {
+      arr = [];
+      logBins.set(b, arr);
     }
+    arr.push(n);
   }
-
-  const onsetsSorted = shortNotes.map((n) => n.startSec).sort((a, b) => a - b);
-  const colCenters: number[] = [];
-  for (const t of onsetsSorted) {
-    if (colCenters.length === 0 || t - colCenters[colCenters.length - 1] > colTolSec) {
-      colCenters.push(t);
+  for (const [b, arr] of logBins.entries()) {
+    // Merge adjacent bin (b + 1) to avoid boundary splits around ~4% duration jitter
+    const merged = [...arr, ...(logBins.get(b + 1) ?? [])];
+    if (merged.length >= 24) {
+      candidates.push(merged);
     }
-  }
-
-  const numRows = rowCenters.length;
-  const numCols = colCenters.length;
-  if (numRows < 5 || numCols < 6) {
-    return { raster: false };
   }
 
   const findNearestIdx = (centers: ReadonlyArray<number>, val: number): number => {
@@ -649,36 +631,108 @@ export function detectPianoRollRaster(
     return lo;
   };
 
-  const colRows = Array.from({ length: numCols }, () => new Set<number>());
-  for (const n of shortNotes) {
-    const rIdx = findNearestIdx(rowCenters, 1200 * Math.log2(n.freqHz));
-    const cIdx = findNearestIdx(colCenters, n.startSec);
-    colRows[cIdx].add(rIdx);
-  }
+  for (const subset of candidates) {
+    if (subset.length < 24) continue;
 
-  let occupiedCells = 0;
-  let colsWith3Plus = 0;
-  let parity0 = 0;
-  let parity1 = 0;
-  for (let c = 0; c < numCols; c++) {
-    const rows = colRows[c];
-    occupiedCells += rows.size;
-    if (rows.size >= 3) colsWith3Plus++;
-    for (const r of rows) {
-      if (((c + r) & 1) === 0) parity0++;
-      else parity1++;
+    let sumDur = 0;
+    for (const n of subset) sumDur += n.durSec;
+    const meanDur = sumDur / subset.length;
+    const quantStep = Math.max(0.005, meanDur * 0.04);
+    const durBins = new Map<number, number>();
+    let maxBinCount = 0;
+    let varSum = 0;
+    for (const n of subset) {
+      const bin = Math.round(n.durSec / quantStep);
+      const next = (durBins.get(bin) ?? 0) + 1;
+      durBins.set(bin, next);
+      if (next > maxBinCount) maxBinCount = next;
+      const diff = n.durSec - meanDur;
+      varSum += diff * diff;
     }
-  }
+    const cv = meanDur > 0 ? Math.sqrt(varSum / subset.length) / meanDur : 0;
+    const modeShare = maxBinCount / subset.length;
+    if (cv >= 0.15 && modeShare < 0.78) continue;
 
-  const meanColDensity = occupiedCells / numCols;
-  const maxParityShare = occupiedCells > 0 ? Math.max(parity0, parity1) / occupiedCells : 0;
-  const isCheckerboard = occupiedCells >= 24 && maxParityShare >= 0.88 && meanColDensity >= 1.5;
+    const sortedDurs = subset.map((n) => n.durSec).sort((a, b) => a - b);
+    const medianDur = sortedDurs[sortedDurs.length >> 1];
+    const colTolSec = Math.max(0.012, 0.25 * medianDur);
 
-  if (meanColDensity >= 2.0 || colsWith3Plus >= 5 || isCheckerboard) {
-    return {
-      raster: true,
-      reason: 'Rejected non-musical 2D dot-matrix / bitmap pattern on the piano roll.',
-    };
+    const pitchCentsSorted = subset
+      .map((n) => 1200 * Math.log2(n.freqHz))
+      .sort((a, b) => a - b);
+    const rowCenters: number[] = [];
+    for (const c of pitchCentsSorted) {
+      if (rowCenters.length === 0 || c - rowCenters[rowCenters.length - 1] > 18) {
+        rowCenters.push(c);
+      }
+    }
+
+    const onsetsSorted = subset.map((n) => n.startSec).sort((a, b) => a - b);
+    const colCenters: number[] = [];
+    for (const t of onsetsSorted) {
+      if (colCenters.length === 0 || t - colCenters[colCenters.length - 1] > colTolSec) {
+        colCenters.push(t);
+      }
+    }
+
+    const numRows = rowCenters.length;
+    const numCols = colCenters.length;
+    if (numRows < 5 || numCols < 6) continue;
+
+    const colRows = Array.from({ length: numCols }, () => new Set<number>());
+    for (const n of subset) {
+      const rIdx = findNearestIdx(rowCenters, 1200 * Math.log2(n.freqHz));
+      const cIdx = findNearestIdx(colCenters, n.startSec);
+      colRows[cIdx].add(rIdx);
+    }
+
+    let occupiedCells = 0;
+    let colsWith3Plus = 0;
+    let colsWith5Plus = 0;
+    let maxRowsInCol = 0;
+    let parity0 = 0;
+    let parity1 = 0;
+    for (let c = 0; c < numCols; c++) {
+      const rows = colRows[c];
+      occupiedCells += rows.size;
+      if (rows.size >= 3) colsWith3Plus++;
+      if (rows.size >= 5) colsWith5Plus++;
+      if (rows.size > maxRowsInCol) maxRowsInCol = rows.size;
+      for (const r of rows) {
+        if (((c + r) & 1) === 0) parity0++;
+        else parity1++;
+      }
+    }
+
+    const colGaps: number[] = [];
+    for (let c = 1; c < numCols; c++) {
+      colGaps.push(colCenters[c] - colCenters[c - 1]);
+    }
+    colGaps.sort((a, b) => a - b);
+    const medianColStep = colGaps.length > 0 ? colGaps[colGaps.length >> 1] : medianDur;
+    const dutyCycle = medianColStep > EPS ? medianDur / medianColStep : 1;
+
+    const meanColDensity = occupiedCells / numCols;
+    const maxParityShare = occupiedCells > 0 ? Math.max(parity0, parity1) / occupiedCells : 0;
+    const isCheckerboard = occupiedCells >= 24 && maxParityShare >= 0.88 && meanColDensity >= 1.5;
+
+    // Micro-staccato grids (<= 220ms) or zoomed-out detached pixel dots (dutyCycle <= 0.68):
+    const isDetachedPixelGrid =
+      (medianDur <= 0.22 + EPS || dutyCycle <= 0.68) &&
+      (meanColDensity >= 2.0 || colsWith3Plus >= 5 || isCheckerboard);
+
+    // Zoomed-out touching-column glyph/bitmap matrices (distinguished from normal 3/4-voice legato block chords
+    // by tall 5+ pixel vertical character stems across >= 7 pitch rows & >= 8 columns, or checkerboard parity):
+    const isDenseBitmapBanner =
+      isCheckerboard ||
+      (numRows >= 7 && numCols >= 8 && occupiedCells >= 30 && (colsWith5Plus >= 3 || (maxRowsInCol >= 6 && colsWith3Plus >= 6)));
+
+    if (isDetachedPixelGrid || isDenseBitmapBanner) {
+      return {
+        raster: true,
+        reason: 'Rejected non-musical 2D dot-matrix / bitmap pattern on the piano roll.',
+      };
+    }
   }
 
   return { raster: false };

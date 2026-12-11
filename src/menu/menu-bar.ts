@@ -14,7 +14,7 @@ import { isInputScore, isRecord, type InputScore } from '../model-types.ts';
 import type { AppEvents } from '../utils/event-bus.ts';
 
 import { normalizeDropMode, type DropMode, type BackwardPitchAnchor, isBackwardDropMode } from '../module-placement.ts';
-import { isForbiddenObjectKey, isSafeRelativeAssetPath } from '../audio/mix-sanitize.ts';
+import { isForbiddenObjectKey, isSafeRelativeAssetPath, sanitizeMixState } from '../audio/mix-sanitize.ts';
 import { inspectJsonSafety } from '../library/remote-client.ts';
 type ModuleData = InputScore & { filename?: string };
 type ModuleMeta = Partial<LibraryItem>;
@@ -2096,6 +2096,11 @@ const menuAPI = (function() {
                         const originalFilename = file.name.replace(/\.json$/i, '');
                         if (!isInputScore(moduleData)) return;
                         const uploaded: ModuleData = moduleData;
+                        if ('mix' in uploaded && uploaded.mix !== undefined) {
+                            const cleanMix = sanitizeMixState(uploaded.mix);
+                            if (cleanMix) uploaded.mix = cleanMix;
+                            else delete uploaded.mix;
+                        }
                         uploaded.filename = originalFilename;
                         const icon = createModuleIcon(category, originalFilename, uploaded);
                         icon.setAttribute('data-uploaded', 'true');
@@ -3160,7 +3165,14 @@ const menuAPI = (function() {
                 const data = m.moduleData || m.data;
                 if (!data || typeof data !== 'object') continue;
                 const validation = validateModuleData(data);
-                if (validation.valid) continue;
+                if (validation.valid) {
+                    if (isRecord(data) && 'mix' in data && data.mix !== undefined) {
+                        const cleanMix = sanitizeMixState(data.mix);
+                        if (cleanMix) data.mix = cleanMix;
+                        else delete data.mix;
+                    }
+                    continue;
+                }
                 console.warn(`[Security] Skipping invalid module "${m.name}" from UI state:`, validation.errors);
                 m.moduleData = null;
                 m.data = null;

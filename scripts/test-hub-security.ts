@@ -22,6 +22,7 @@ import {
 import { Module } from '../src/module.ts';
 import workerApp, {
   buildSessionCookie,
+  constantTimeEqual,
   getAllowedOrigins,
   getExpectedTurnstileHostnames,
   runScheduledGc,
@@ -2281,4 +2282,187 @@ function createWorkerSqliteHarness(envOverrides: Partial<WorkerEnv> = {}) {
   console.log('  ✓ 27. grief-proof 4-reporter/4-IP auto-quarantine, HUB_MODE fail-closed gates, hub-admin CLI & cron GC verified');
 }
 
-console.log('\nAll 27 community hub adversarial security & full-stack parity suites passed.');
+// 28. Post-Launch Audit Hardening: Scale/Dilution-Invariant Raster Detector, BigInt Squaring DoS Cap, Admin Brute-Force Limit, Blob GC Grace Window & Erasure Star Sync
+{
+  // A. Scale-invariant & dilution-proof raster detection
+  // 1) Diluted <= 0.22s pixel grid (< 70% short notes because of 16 long pedal notes)
+  const dilutedRasterNotes: Array<Record<string, unknown>> = [];
+  let nid = 1;
+  for (let col = 0; col < 8; col++) {
+    for (let row = 0; row < 5; row++) {
+      if ((col + row) % 2 === 0 || row === 0) {
+        dilutedRasterNotes.push({
+          id: nid++,
+          startTime: `${(col * 0.25).toFixed(2)}`,
+          duration: '0.10',
+          frequency: `base.f * 2^(${row * 2}/12)`,
+        });
+      }
+    }
+  }
+  for (let p = 0; p < 16; p++) {
+    dilutedRasterNotes.push({
+      id: nid++,
+      startTime: `${(p * 1.2).toFixed(2)}`,
+      duration: '1.10',
+      frequency: `base.f * (1/2) * 2^(${p % 3}/12)`,
+    });
+  }
+  const dilutedScore = { baseNote: { startTime: '0', duration: '1', frequency: '220' }, notes: dilutedRasterNotes };
+  const dilutedEdge = validateAndCanonicalizeScore(JSON.stringify(dilutedScore));
+  assert.equal(dilutedEdge.ok, false, 'Diluted <=220ms pixel grid must still be rejected');
+  assert.match(dilutedEdge.error, /dot-matrix|bitmap/i);
+
+  // 2) Zoomed-out >= 0.23s staccato pixel grid (0.32s pixel notes spaced every 0.60s)
+  const zoomedStaccatoNotes: Array<Record<string, unknown>> = [];
+  nid = 1;
+  for (let col = 0; col < 8; col++) {
+    for (let row = 0; row < 5; row++) {
+      if ((col + row) % 2 === 0 || row === 0) {
+        zoomedStaccatoNotes.push({
+          id: nid++,
+          startTime: `${(col * 0.60).toFixed(2)}`,
+          duration: '0.32',
+          frequency: `base.f * 2^(${row}/12)`,
+        });
+      }
+    }
+  }
+  const zoomedStaccatoScore = { baseNote: { startTime: '0', duration: '1', frequency: '220' }, notes: zoomedStaccatoNotes };
+  const zoomedStaccatoEdge = validateAndCanonicalizeScore(JSON.stringify(zoomedStaccatoScore));
+  assert.equal(zoomedStaccatoEdge.ok, false, 'Zoomed-out 0.32s staccato pixel grid must be rejected');
+
+  // 3) Zoomed-out touching-column 5x7 bitmap banner (0.40s notes spaced every 0.40s with 5+ row vertical stems)
+  const bitmapBannerNotes: Array<Record<string, unknown>> = [];
+  nid = 1;
+  for (let col = 0; col < 9; col++) {
+    const activeRows = col % 3 === 0 ? [0, 1, 2, 3, 4, 5, 6] : [0, 3, 6];
+    for (const row of activeRows) {
+      bitmapBannerNotes.push({
+        id: nid++,
+        startTime: `${(col * 0.40).toFixed(2)}`,
+        duration: '0.40',
+        frequency: `base.f * 2^(${row}/12)`,
+      });
+    }
+  }
+  const bitmapBannerScore = { baseNote: { startTime: '0', duration: '1', frequency: '220' }, notes: bitmapBannerNotes };
+  assert.equal(validateAndCanonicalizeScore(JSON.stringify(bitmapBannerScore)).ok, false, 'Touching-column 5x7 bitmap banner must be rejected');
+
+  // 4) Legitimate 10-chord 4-voice connected 1.0s chord progression MUST pass without false positive!
+  const chordProgNotes: Array<Record<string, unknown>> = [];
+  const progRoots = ['1', '9/8', '5/4', '4/3', '3/2', '5/3', '9/8', '3/2', '4/3', '1'];
+  nid = 1;
+  for (let c = 0; c < progRoots.length; c++) {
+    for (const ratio of ['1', '5/4', '3/2', '2']) {
+      chordProgNotes.push({
+        id: nid++,
+        startTime: `${c}`,
+        duration: '1',
+        frequency: `base.f * (${progRoots[c]}) * (${ratio})`,
+      });
+    }
+  }
+  const chordProgScore = { baseNote: { startTime: '0', duration: '1', frequency: '220' }, notes: chordProgNotes };
+  assert.equal(validateAndCanonicalizeScore(JSON.stringify(chordProgScore)).ok, true, 'Legitimate 4-voice connected chord progression must pass');
+
+  // B. BinaryEvaluator BigInt squaring-chain DoS immunity
+  const sqNotes: Array<Record<string, unknown>> = [
+    { id: 1, startTime: '0', duration: '1', frequency: 'base.f * (3/2)' },
+  ];
+  for (let i = 2; i <= 40; i++) {
+    sqNotes.push({
+      id: i,
+      startTime: '0',
+      duration: '1',
+      frequency: `[${i - 1}].f * [${i - 1}].f`,
+    });
+  }
+  const t0 = performance.now();
+  const sqMod = await Module.loadFromJSON({
+    baseNote: { startTime: '0', duration: '1', frequency: '220' },
+    notes: sqNotes,
+  } as Parameters<typeof Module.loadFromJSON>[0]);
+  const sqEval = sqMod.evaluateModule();
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `40-step BigInt squaring chain took ${elapsedMs.toFixed(1)}ms (expected < 500ms)`);
+  assert.equal(sqEval.size >= 40, true);
+
+  // C. Fixed-cap constantTimeEqual, admin failed-auth rate limit, 15m blob GC grace window & erasure stars_count sync
+  assert.equal(constantTimeEqual('a'.repeat(40), 'a'.repeat(40)), true);
+  assert.equal(constantTimeEqual('a'.repeat(40), 'b'.repeat(40)), false);
+  assert.equal(constantTimeEqual('a'.repeat(600), 'a'.repeat(600)), false, 'Oversized >512B tokens must fail closed');
+
+  const h = createWorkerSqliteHarness();
+  let lastAdminFailStatus = 0;
+  for (let i = 0; i < 14; i++) {
+    const r = await h.call(new Request('https://hub.rmt.world/api/v1/admin/stats', {
+      headers: { Authorization: 'Bearer wrong-token-attempt-' + i, 'CF-Connecting-IP': '203.0.113.200' },
+    }));
+    lastAdminFailStatus = r.status;
+  }
+  assert.equal(lastAdminFailStatus, 429, 'Repeated failed admin bearer tokens must be rate-limited with 429');
+
+  // Fresh unreferenced blob (< 15m old) survives runScheduledGc; stale (> 15m old) unreferenced blob is swept
+  h.sqlite.prepare("INSERT INTO module_blobs (sha256, canonical_json, byte_len, created_at) VALUES ('fresh_sha', '{}', 2, datetime('now'))").run();
+  h.sqlite.prepare("INSERT INTO module_blobs (sha256, canonical_json, byte_len, created_at) VALUES ('stale_sha', '{}', 2, datetime('now', '-20 minutes'))").run();
+  await runScheduledGc(h.env);
+  assert.ok(h.sqlite.prepare("SELECT 1 FROM module_blobs WHERE sha256 = 'fresh_sha'").get(), 'In-flight <15m blob must survive cron GC');
+  assert.equal(h.sqlite.prepare("SELECT 1 FROM module_blobs WHERE sha256 = 'stale_sha'").get(), undefined, 'Stale >15m orphan blob must be swept');
+
+  // Erasure stars_count sync
+  h.setOAuthProfile({ githubId: 91001 });
+  const u1 = (await h.signInOAuth('github', '198.51.100.91')).session!;
+  h.setOAuthProfile({ githubId: 91002 });
+  const u2 = (await h.signInOAuth('github', '198.51.100.92')).session!;
+  const pubResp = await h.call(new Request('https://hub.rmt.world/api/v1/modules', {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: u1.cookie,
+      'X-CSRF-Token': u1.csrfToken,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '198.51.100.91',
+    },
+    body: JSON.stringify({
+      kind: 'chord',
+      tags: ['5-limit'],
+      license: PUBLIC_HUB_LICENSE,
+      consentVersion: PUBLIC_HUB_CONSENT_VERSION,
+      attestedCc0: true,
+      turnstileToken: 'tok-ok',
+      score: makeDistinctPublicScore(52),
+    }),
+  }));
+  assert.equal(pubResp.status, 201);
+  const pubMod = ((await pubResp.json()) as { module: { slug: string } }).module;
+
+  const starResp = await h.call(new Request(`https://hub.rmt.world/api/v1/modules/${pubMod.slug}/star`, {
+    method: 'POST',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: u2.cookie,
+      'X-CSRF-Token': u2.csrfToken,
+      'CF-Connecting-IP': '198.51.100.92',
+    },
+  }));
+  assert.equal(starResp.status, 200);
+  assert.equal(h.sqlite.prepare('SELECT stars_count FROM modules WHERE slug = ?').get(pubMod.slug)!.stars_count, 1);
+
+  const eraseU2 = await h.call(new Request('https://hub.rmt.world/api/v1/auth/me', {
+    method: 'DELETE',
+    headers: {
+      Origin: 'https://rmt.world',
+      Cookie: u2.cookie,
+      'X-CSRF-Token': u2.csrfToken,
+      'CF-Connecting-IP': '198.51.100.92',
+    },
+  }));
+  assert.equal(eraseU2.status, 200);
+  assert.equal(h.sqlite.prepare('SELECT stars_count FROM modules WHERE slug = ?').get(pubMod.slug)!.stars_count, 0, 'Erasing account must decrement stars_count on starred modules');
+
+  h.sqlite.close();
+  console.log('  ✓ 28. post-launch audit hardening (scale/dilution-invariant raster guard, BigInt squaring cap, admin brute-force 429, 15m blob GC grace & erasure star sync) verified');
+}
+
+console.log('\nAll 28 community hub adversarial security & full-stack parity suites passed.');

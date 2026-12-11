@@ -112,6 +112,7 @@ const MAX_REPORTS_PER_HOUR_SUB = 5;
 const MAX_REPORTS_PER_DAY_SUB = 15;
 const MAX_REPORTS_PER_HOUR_IP = 8;
 const MAX_PER_AUTHOR_PAGE = 2;
+const MAX_ADMIN_AUTH_FAILS_PER_HOUR = 12;
 
 const OAUTH_STATE_TTL_SEC = 600;
 const SESSION_TTL_SEC = 14 * 24 * 60 * 60;
@@ -531,15 +532,22 @@ async function gcOrphanedBlobs(env: Env, shas: Iterable<string>): Promise<void> 
            SELECT 1 FROM module_versions mv
            JOIN modules m ON m.id = mv.module_id
            WHERE mv.sha256 = module_blobs.sha256 AND m.status != 'removed'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM modules m2
+           WHERE m2.latest_sha256 = module_blobs.sha256 AND m2.status != 'removed'
          )`,
     ).bind(sha).run();
     if (env.BUCKET?.delete) {
       const stillUsed = await env.DB.prepare(
-        `SELECT 1 FROM module_versions mv
-         JOIN modules m ON m.id = mv.module_id
-         WHERE mv.sha256 = ? AND m.status != 'removed'
+        `SELECT 1 FROM modules m
+         WHERE m.status != 'removed'
+           AND (
+             m.latest_sha256 = ?
+             OR EXISTS (SELECT 1 FROM module_versions mv WHERE mv.module_id = m.id AND mv.sha256 = ?)
+           )
          LIMIT 1`,
-      ).bind(sha).first();
+      ).bind(sha, sha).first();
       if (!stillUsed) {
         await env.BUCKET.delete(`modules/sha256/${sha}.json`).catch(() => {});
       }
@@ -615,13 +623,16 @@ export async function hashIp(env: Pick<Env, 'IP_HASH_SECRET'>, ip: string | null
 }
 
 export function constantTimeEqual(a: string, b: string): boolean {
+  const FIXED_MAX = 512;
   const enc = new TextEncoder();
   const ab = enc.encode(a);
   const bb = enc.encode(b);
-  const len = Math.max(ab.length, bb.length);
+  if (ab.length > FIXED_MAX || bb.length > FIXED_MAX) return false;
   let diff = ab.length ^ bb.length;
-  for (let i = 0; i < len; i++) {
-    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  for (let i = 0; i < FIXED_MAX; i++) {
+    const ai = i < ab.length ? ab[i] : 0;
+    const bi = i < bb.length ? bb[i] : 0;
+    diff |= ai ^ bi;
   }
   return diff === 0;
 }
@@ -740,14 +751,19 @@ export async function runScheduledGc(env: Env): Promise<void> {
   ];
   await gcOrphanedBlobs(env, shas);
 
-  // Sweep any remaining unreferenced D1 module_blobs rows
+  // Sweep unreferenced D1 module_blobs rows older than 15 minutes (grace window protects in-flight uploads)
   await env.DB.prepare(
     `DELETE FROM module_blobs
-     WHERE NOT EXISTS (
-       SELECT 1 FROM module_versions mv
-       JOIN modules m ON m.id = mv.module_id
-       WHERE mv.sha256 = module_blobs.sha256 AND m.status != 'removed'
-     )`,
+     WHERE created_at < datetime('now', '-15 minutes')
+       AND NOT EXISTS (
+         SELECT 1 FROM module_versions mv
+         JOIN modules m ON m.id = mv.module_id
+         WHERE mv.sha256 = module_blobs.sha256 AND m.status != 'removed'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM modules m2
+         WHERE m2.latest_sha256 = module_blobs.sha256 AND m2.status != 'removed'
+       )`,
   ).run();
 }
 
@@ -1089,6 +1105,19 @@ function authenticateAdminRequest(
 async function handleAdminRoutes(request: Request, env: Env, path: string, url: URL): Promise<Response> {
   const auth = authenticateAdminRequest(env, request);
   if (!auth.ok) {
+    if (auth.status === 401 || auth.status === 403) {
+      const ipHash = await hashIp(env, request.headers.get('CF-Connecting-IP'));
+      const failRl = await checkRateLimitWindow(env, `admin_fail:ip:${ipHash}`, MAX_ADMIN_AUTH_FAILS_PER_HOUR, 3600);
+      if (!failRl.allowed) {
+        return jsonResp(
+          env,
+          request,
+          429,
+          { error: 'Too many failed admin authentication attempts.', code: 'RATE_LIMITED', retryAfterSec: failRl.retryAfterSec },
+          { 'Retry-After': String(failRl.retryAfterSec), 'Cache-Control': 'no-store' },
+        );
+      }
+    }
     return jsonResp(
       env,
       request,
@@ -1831,6 +1860,7 @@ export async function handleRequest(
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code, redirect_uri: callback }),
+        signal: AbortSignal.timeout(10_000),
       });
       if (!tokResp.ok) {
         return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
@@ -1846,6 +1876,7 @@ export async function handleRequest(
           Accept: 'application/vnd.github+json',
           'User-Agent': 'rmt-compose-hub',
         },
+        signal: AbortSignal.timeout(10_000),
       });
       if (!uResp.ok) {
         return jsonResp(env, request, 401, { error: 'Could not read GitHub profile.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
@@ -1854,7 +1885,7 @@ export async function handleRequest(
       if (gh.id === undefined || gh.id === null || String(gh.id).trim() === '') {
         return jsonResp(env, request, 401, { error: 'Could not read GitHub profile.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
       }
-      if (gh.type && gh.type !== 'User') {
+      if (gh.type !== 'User') {
         return jsonResp(
           env,
           request,
@@ -1882,6 +1913,7 @@ export async function handleRequest(
           Accept: 'application/vnd.github+json',
           'User-Agent': 'rmt-compose-hub',
         },
+        signal: AbortSignal.timeout(10_000),
       });
       if (!emailsResp.ok) {
         return jsonResp(
@@ -1917,6 +1949,7 @@ export async function handleRequest(
           redirect_uri: callback,
           grant_type: 'authorization_code',
         }),
+        signal: AbortSignal.timeout(10_000),
       });
       if (!tokResp.ok) {
         return jsonResp(env, request, 401, { error: 'OAuth token exchange failed.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
@@ -1927,6 +1960,7 @@ export async function handleRequest(
       }
       const uResp = await httpFetch('https://www.googleapis.com/oauth2/v3/userinfo', {
         headers: { Authorization: `Bearer ${tok.access_token}` },
+        signal: AbortSignal.timeout(10_000),
       });
       if (!uResp.ok) {
         return jsonResp(env, request, 401, { error: 'Could not read Google profile.' }, { 'Set-Cookie': clearStateCookie, 'Cache-Control': 'no-store' });
@@ -2133,6 +2167,9 @@ export async function handleRequest(
       );
     }
     stmts.push(
+      env.DB.prepare(
+        'UPDATE modules SET stars_count = MAX(0, stars_count - 1) WHERE id IN (SELECT module_id FROM stars WHERE user_id = ?)',
+      ).bind(user.id),
       env.DB.prepare('UPDATE blocked_hashes SET blocked_by = NULL WHERE blocked_by = ?').bind(user.id),
       env.DB.prepare('UPDATE audit_log SET actor_id = NULL WHERE actor_id = ?').bind(user.id),
       env.DB.prepare('UPDATE publish_consents SET user_id = NULL WHERE user_id = ?').bind(user.id),
@@ -2314,12 +2351,13 @@ export async function handleRequest(
     const authorPageCounts = new Map<string, number>();
     let lastInspectedIdx = -1;
 
+    const enforceAuthorPageCap = !cursor && !q;
     for (let i = 0; i < scanRows.length; i++) {
       if (selected.length >= limit) break;
       lastInspectedIdx = i;
       const authorId = String(scanRows[i].author_id ?? '');
       const seenCount = authorPageCounts.get(authorId) ?? 0;
-      if (seenCount < MAX_PER_AUTHOR_PAGE) {
+      if (!enforceAuthorPageCap || seenCount < MAX_PER_AUTHOR_PAGE) {
         authorPageCounts.set(authorId, seenCount + 1);
         selected.push(scanRows[i]);
       }
@@ -2799,7 +2837,13 @@ export async function handleRequest(
         env.DB.prepare('INSERT OR IGNORE INTO module_tags (module_id, tag) VALUES (?, ?)').bind(modId, tag),
       );
     }
-    await execBatch(env.DB, postInsertStmts);
+    try {
+      await execBatch(env.DB, postInsertStmts);
+    } catch (postErr) {
+      await env.DB.prepare('DELETE FROM modules WHERE id = ?').bind(modId).run().catch(() => {});
+      await gcOrphanedBlobs(env, [digest]).catch(() => {});
+      throw postErr;
+    }
 
     logEvent('upload_accepted', {
       modId,

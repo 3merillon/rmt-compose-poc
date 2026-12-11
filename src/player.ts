@@ -4486,9 +4486,17 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
                     console.error('[RMT Security] Module file failed structure validation');
                     return;
                 }
+                if (isRecord(moduleData) && 'mix' in moduleData && moduleData.mix !== undefined) {
+                    const cleanMix = sanitizeMixState(moduleData.mix);
+                    if (cleanMix) moduleData.mix = cleanMix;
+                    else delete moduleData.mix;
+                }
 
                 Module.loadFromJSON(moduleData).then(newModule => {
                     if (sandboxState) return;
+                    if (isRecord(moduleData) && moduleData.mix !== undefined) {
+                        (newModule as unknown as { mix?: unknown }).mix = moduleData.mix;
+                    }
                     if (isPlaying || isPaused) {
                         stop(true);
                     }
@@ -5847,6 +5855,7 @@ async function loadScoreObjectInternal(
   try { dismissDropOverflowPopover(); } catch {}
   try { eventBus.emit('player:requestPause'); } catch {}
   const wasInSandbox = sandboxState !== null;
+  const preSandboxWorkspaceJson = sandboxState?.savedWorkspaceJson ?? null;
   let nextSandboxState: SandboxState | null = null;
   let nextSandboxSourceJson: string | null = null;
   if (sandbox) {
@@ -5901,6 +5910,9 @@ async function loadScoreObjectInternal(
   updateVisualNotes(evaluatedNotes);
   createMeasureBars();
   if (!sandbox && !skipSnapshot) {
+    if (wasInSandbox && preSandboxWorkspaceJson) {
+      try { eventBus.emit('history:seedIfEmpty', { label: 'Initial', snapshotStr: preSandboxWorkspaceJson }); } catch {}
+    }
     try { captureSnapshot(label); } catch {}
   }
   const mutatedReason = sandbox

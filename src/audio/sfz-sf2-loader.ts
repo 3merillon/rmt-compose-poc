@@ -16,6 +16,9 @@ const MAX_SFZ_BYTES = 2 * 1024 * 1024;
 const MAX_SFZ_REGIONS = 256;
 const MAX_SF2_SHDR = 4096;
 const MAX_SF2_TOTAL_FRAMES = 32_000_000;
+export const MAX_LOCAL_SF2_BYTES = 128 * 1024 * 1024;
+const MAX_LOCAL_SFZ_SAMPLE_BYTES = 32 * 1024 * 1024;
+const MAX_LOCAL_SFZ_TOTAL_FRAMES = 48_000_000;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_ASSET_BYTES = 16 * 1024 * 1024;
 
@@ -334,6 +337,9 @@ function readTag(bytes: Uint8Array, off: number): string {
 
 /** Parse a SoundFont 2 (.sf2) RIFF binary and decode up to 48 key-mapped mono zones. */
 export function parseSf2Zones(ctx: BaseAudioContext, arrayBuffer: ArrayBuffer, maxZones = 48): DecodedZone[] {
+  if (arrayBuffer.byteLength > MAX_LOCAL_SF2_BYTES) {
+    throw new Error(`SF2 file exceeds the ${Math.round(MAX_LOCAL_SF2_BYTES / (1024 * 1024))} MiB size limit.`);
+  }
   const bytes = new Uint8Array(arrayBuffer);
   const view = new DataView(arrayBuffer);
   if (bytes.byteLength < 64 || readTag(bytes, 0) !== 'RIFF' || readTag(bytes, 8) !== 'sfbk') {
@@ -440,12 +446,16 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
     byRel.set(f.name.toLowerCase(), f);
   }
   const decodedCache = new Map<File, AudioBuffer>();
+  let cumulativeFrames = 0;
   const zones: DecodedZone[] = [];
   for (const r of regions.slice(0, 96)) {
     const want = r.sample.toLowerCase();
     const base = want.split('/').pop() ?? want;
     const match = [...byRel.entries()].find(([k]) => k.endsWith('/' + want) || k === want)?.[1] ?? byRel.get(base);
     if (!match) continue;
+    if (match.size > MAX_LOCAL_SFZ_SAMPLE_BYTES) {
+      throw new Error(`SFZ sample "${match.name}" exceeds the ${Math.round(MAX_LOCAL_SFZ_SAMPLE_BYTES / (1024 * 1024))} MiB per-file limit.`);
+    }
     let buf = decodedCache.get(match);
     if (!buf) {
       try {
@@ -454,6 +464,11 @@ export async function loadLocalSfzFiles(ctx: BaseAudioContext, files: FileList |
         console.warn(`[sfz-loader] Skipping undecodable sample "${match.name}":`, err);
         continue;
       }
+      const nextFrames = buf.length * Math.max(1, buf.numberOfChannels);
+      if (cumulativeFrames + nextFrames > MAX_LOCAL_SFZ_TOTAL_FRAMES) {
+        throw new Error('SFZ instrument exceeds the maximum decoded PCM memory budget.');
+      }
+      cumulativeFrames += nextFrames;
       decodedCache.set(match, buf);
     }
     const loopStart = finiteClamp(r.loopStart, 0, buf.length, 0);

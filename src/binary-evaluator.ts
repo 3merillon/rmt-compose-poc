@@ -34,6 +34,18 @@ import {
 } from './variable-deps.ts';
 import * as X from './value/exact.ts';
 
+// Operands within 4096 bits each guarantee exact sum/product/quotient |n| + |d| <= 16384 bits (MAX_POW_RESULT_BITS).
+// Above 4096 bits, operations delegate to X.add/sub/mul/div so exponential squaring chains fall back safely to X.Approx.
+const FAST_SAFE_RATIONAL_LIM = 1n << 4096n;
+function fastSafeRationalPair(a: Fraction, b: Fraction): boolean {
+  return (
+    a.n <= FAST_SAFE_RATIONAL_LIM &&
+    a.d <= FAST_SAFE_RATIONAL_LIM &&
+    b.n <= FAST_SAFE_RATIONAL_LIM &&
+    b.d <= FAST_SAFE_RATIONAL_LIM
+  );
+}
+
 // Order in which a note's variables are visited when nothing forces another
 // one. Dependencies are pulled in ahead on demand, so this only breaks ties.
 const VAR_ORDER = [
@@ -559,7 +571,7 @@ export class BinaryEvaluator {
         case OP.ADD: {
           const b = this.pop();
           const a = this.pop();
-          if (a.kind === undefined && b.kind === undefined) {
+          if (a.kind === undefined && b.kind === undefined && fastSafeRationalPair(a, b)) {
             this.push(this.pool.allocFrom(a.add(b)));
           } else {
             this.pushResult(X.add(own(a), own(b)), a, b);
@@ -570,7 +582,7 @@ export class BinaryEvaluator {
         case OP.SUB: {
           const b = this.pop();
           const a = this.pop();
-          if (a.kind === undefined && b.kind === undefined) {
+          if (a.kind === undefined && b.kind === undefined && fastSafeRationalPair(a, b)) {
             this.push(this.pool.allocFrom(a.sub(b)));
           } else {
             this.pushResult(X.sub(own(a), own(b)), a, b);
@@ -581,7 +593,7 @@ export class BinaryEvaluator {
         case OP.MUL: {
           const b = this.pop();
           const a = this.pop();
-          if (a.kind === undefined && b.kind === undefined) {
+          if (a.kind === undefined && b.kind === undefined && fastSafeRationalPair(a, b)) {
             this.push(this.pool.allocFrom(a.mul(b)));
           } else {
             this.pushResult(X.mul(own(a), own(b)), a, b);
@@ -598,7 +610,7 @@ export class BinaryEvaluator {
             // approximate, and flags the note like an irrational power does.
             this._lastEvalWasCorrupted = true;
             this.push(new X.Approx(new Fraction(1)));
-          } else if (a.kind === undefined && b.kind === undefined) {
+          } else if (a.kind === undefined && b.kind === undefined && fastSafeRationalPair(a, b)) {
             this.push(this.pool.allocFrom(a.div(b)));
           } else {
             this.pushResult(X.div(own(a), own(b)), a, b);

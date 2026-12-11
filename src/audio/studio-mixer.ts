@@ -30,6 +30,7 @@ import {
 } from './mix-sanitize.ts';
 import {
   LoadedZoneInstrument,
+  MAX_LOCAL_SF2_BYTES,
   STUDIO_PACK_CATALOG,
   getSamplesCdnBaseUrl,
   loadLocalSfzFiles,
@@ -842,6 +843,10 @@ function renderMixerModal(): void {
     const file = sf2Input.files?.[0];
     sf2Input.value = '';
     if (!file) return;
+    if (file.size > MAX_LOCAL_SF2_BYTES) {
+      getPlayerBridge()?.notify(`SF2 file exceeds the ${Math.round(MAX_LOCAL_SF2_BYTES / (1024 * 1024))} MiB size limit.`, 'error');
+      return;
+    }
     try {
       const { audioContext, instrumentManager } = audioEngine.nodes();
       const zones = parseSf2Zones(audioContext, await file.arrayBuffer());
