@@ -925,6 +925,18 @@
             "the first matinee",
             "trio"
           ]
+        },
+        {
+          "file": "custom/a-grain.json",
+          "name": "a grain",
+          "family": "melody",
+          "tags": [
+            "a grain",
+            "160 bpm",
+            "studio dsp",
+            "just intonation",
+            "minor"
+          ]
         }
       ]
     }

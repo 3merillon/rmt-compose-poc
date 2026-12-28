@@ -155,7 +155,7 @@ console.log('\nThe library\n');
   walk(modulesDir);
   // Modules composed under the start-time rule. The rule before would give some of
   // their notes other instruments by design, so F2 checks them instead of F1.
-  const composedForTheRule = new Set(['custom/nocturne.json']);
+  const composedForTheRule = new Set(['custom/nocturne.json', 'custom/a-grain.json']);
   let notes = 0, changed = 0, mods = 0, pinned = 0;
   for (const file of files) {
     if (/voices-(20000|100000)/.test(file)) continue;   // generated stress files: the 5000 one stands for them
@@ -163,9 +163,10 @@ console.log('\nThe library\n');
     if (composedForTheRule.has(relative(modulesDir, file).replace(/\\/g, '/'))) {
       const under = (instrument: string) => load({ ...json, baseNote: { ...json.baseNote, instrument } });
       const a = await under('organ'), b = await under('piano');
+      const memoA = new Map<number, string>(), memoB = new Map<number, string>();
       const own = json.instrumentRule === INSTRUMENT_RULE && sounding(a).every((n) => {
-        const x = a.findInstrument(n);
-        return x !== 'organ' && x === b.findInstrument(required(b.getNoteById(n.id)));
+        const x = a.findInstrument(n, memoA);
+        return x !== 'organ' && x === b.findInstrument(required(b.getNoteById(n.id)), memoB);
       });
       if (own) pinned++; else console.error(`    ${relative(modulesDir, file)}: a note plays the BaseNote's instrument`);
       continue;

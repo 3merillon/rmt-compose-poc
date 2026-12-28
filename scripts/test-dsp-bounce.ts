@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Module } from '../src/module.ts';
-import { renderScoreWav, renderScoreStemsZip } from '../src/audio/dsp-worklet-host.ts';
+import { collectBounceEvents, renderScoreWav, renderScoreStemsZip } from '../src/audio/dsp-worklet-host.ts';
 import { parseSfzText } from '../src/audio/sfz-sf2-loader.ts';
 import { encodeStereoWav, measureStereoStats, normalizeStereo, wrapLoopTail } from '../src/audio/wav-encoder.ts';
 
@@ -74,5 +74,17 @@ assert.equal(regions[0].sample, 'samples/C4_p_rr1.wav');
 assert.equal(regions[0].seqLength, 2);
 assert.equal(regions[1].loopMode, 'loop_continuous');
 console.log('  ✓ SFZ v2 parser handles inheritance, round-robin, loops & rejects path traversal');
+
+// 5. Memoized instrument resolution keeps dense chained custom scores fast in offline bounce
+const grainJson = JSON.parse(readFileSync(join(root, 'public/modules/custom/a-grain.json'), 'utf8'));
+const grainMod = await Module.loadFromJSON(grainJson);
+grainMod.evaluateModule();
+const tBounce0 = performance.now();
+const grainBounce = collectBounceEvents(grainMod);
+const bounceCollectMs = performance.now() - tBounce0;
+assert.equal(grainBounce.events.length, 1521, 'Expected all 1,521 sounding notes from custom/a-grain.json');
+assert.equal(grainBounce.instruments.length, 8, 'Expected all 8 instruments from custom/a-grain.json');
+assert.ok(bounceCollectMs < 500, `collectBounceEvents on chained 1,521-note score took ${bounceCollectMs.toFixed(1)} ms`);
+console.log(`  ✓ chained 1,521-note score collected for bounce in ${bounceCollectMs.toFixed(1)} ms (${grainBounce.instruments.length} instruments)`);
 
 console.log('\nAll DSP audio & bounce checks passed.');

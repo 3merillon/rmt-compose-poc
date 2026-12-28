@@ -70,7 +70,7 @@ console.log('Amplitude: a module that never sets it is untouched\n');
   assert(isLibraryManifest(lib));
   // Shipped modules written with dynamics. A1 and A2 cover every other one, so a
   // module that starts setting amplitude has to be added here deliberately.
-  const dynamics = new Set(['custom/nocturne.json']);
+  const dynamics = new Set(['custom/nocturne.json', 'custom/a-grain.json']);
   const files = ['defaultModule.json', ...lib.sections.flatMap((s) => (s.items || []).map((i) => i.file))];
   let leaked = 0, notUnity = 0, notes = 0, kept = 0;
   for (const file of files) {
