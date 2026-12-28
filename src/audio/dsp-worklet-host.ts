@@ -277,12 +277,13 @@ export class StudioDspInstrument implements Instrument {
     let voiceAttack = env.attack ?? 0.005;
     let voiceRelease = env.release ?? 0.22;
     let voiceOffOffset: number | null = null;
-    this.lastVoiceEnvelopeSetter = ({ peak, attack, release, off }) => {
+    const setEnvelopeParams = ({ peak, attack, release, off }: { peak: number; attack: number; release: number; off: number }) => {
       voiceGainScale = finiteClamp(peak / 0.2, 0, 3, 1);
       voiceAttack = finiteClamp(attack, 0.002, 10, env.attack ?? 0.005);
       voiceRelease = finiteClamp(release, 0.012, 20, env.release ?? 0.22);
       voiceOffOffset = Number.isFinite(off) && off >= 0 ? off : null;
     };
+    this.lastVoiceEnvelopeSetter = setEnvelopeParams;
     const emitEnded = () => {
       if (endedFired) return;
       endedFired = true;
@@ -292,6 +293,11 @@ export class StudioDspInstrument implements Instrument {
     };
     return {
       frequency: { value: frequency },
+      directWorklet: true,
+      applyDirectEnvelope(duration: number, peak: number, shape: NoteShape | null) {
+        const resolved = envelopeTimes(env, duration, shape);
+        setEnvelopeParams({ peak, attack: resolved.attack, release: resolved.release, off: resolved.off });
+      },
       start(when: number) {
         if (stopped || sentOn) return;
         const safeWhen = Number.isFinite(when) ? Math.max(0, when) : ctx.currentTime;
@@ -418,6 +424,7 @@ export function collectBounceEvents(mod: Module): { events: OfflineBounceEvent[]
   const baseRelRaw = mod.baseNote?.hasExpression?.('release') ? X.toNumber(mod.baseNote.getExactVariable('release'), 0) : 0;
   const baseAtkShare = Number.isFinite(baseAtkRaw) && baseAtkRaw > 0 ? baseAtkRaw : 0;
   const baseRelShare = Number.isFinite(baseRelRaw) && baseRelRaw > 0 ? baseRelRaw : 0;
+  const instrumentMemo = new Map<number, string>();
 
   for (const key of Object.keys(mod.notes)) {
     if (isForbiddenObjectKey(key)) continue;
@@ -437,7 +444,7 @@ export function collectBounceEvents(mod: Module): { events: OfflineBounceEvent[]
     if (events.length >= MAX_BOUNCE_EVENTS) {
       throw new Error(`Score exceeds the offline bounce limit of ${MAX_BOUNCE_EVENTS.toLocaleString()} sounding notes.`);
     }
-    const inst = (mod.findInstrument(n) || 'studio-grand').toLowerCase();
+    const inst = (mod.findInstrument(n, instrumentMemo) || 'studio-grand').toLowerCase();
     instSet.add(inst);
     const meta = (n as unknown as { v3Meta?: Partial<ScoreFields> }).v3Meta;
     const rawAtk = n.hasExpression('attack') ? X.toNumber(n.getExactVariable('attack'), baseAtkShare) : baseAtkShare;

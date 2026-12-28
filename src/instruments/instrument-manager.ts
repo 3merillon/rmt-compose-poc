@@ -34,6 +34,8 @@ export interface NoteShape {
 export interface Voice {
     frequency: { value: number };
     bowOffset?: number;
+    directWorklet?: boolean;
+    applyDirectEnvelope?(duration: number, peak: number, shape: NoteShape | null): void;
     start(when: number, offset?: number): void;
     stop(when: number): void;
     connect(destination: AudioNode): AudioNode;

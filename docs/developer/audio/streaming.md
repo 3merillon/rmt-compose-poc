@@ -57,7 +57,7 @@ note's clock length through the map and its score position.
 
 Each pump checks upcoming density, including repeats inside a two-second horizon. The dense test looks 128 entries beyond the next score entry or projects at least 128 entries from upcoming repeats. In dense passages it schedules up to 400 ms ahead at normal tempo,
 shortening that to a minimum of 180 ms at faster tempos. It checks its time
-budget every 32 score entries. After about 5 ms of work it yields, then resumes
+budget every 8 score entries. After about 5 ms of work it yields, then resumes
 at the same score entry. Notes in a simultaneous chord keep their shared time
 even when they are submitted in different batches. The normal timer wakes after at most 100 ms or one quarter of the window, whichever comes first. At startup the engine counts audible entries in the first 100 ms at the current rate and allows the larger of 100 ms and 0.5 ms per opening voice before the first attack.
 
@@ -88,7 +88,7 @@ and quits (and for a module shorter than the lookahead, it quits immediately).
 | `BATCH_INTERVAL` | **100 ms** | local inside `play()` — not `SCHEDULE_INTERVAL` |
 | `DENSE_WINDOW_NOTES` | **128** | Density threshold inside the sparse lookahead |
 | `DENSE_LOOKAHEAD` | **0.4 s** | Maximum dense lookahead at normal speed |
-| `PUMP_BUDGET_MS` | **5 ms** | Work budget per turn, checked every 32 entries |
+| `PUMP_BUDGET_MS` | **5 ms** | Work budget per turn, checked every 8 entries |
 | `FALLBACK_TAIL` | **0.15 s** | module-level; the voice's tail past the note only if its envelope cannot be computed |
 | `MIN_LOOP_PERIOD` | **0.05 s** | module-level |
 | `MAX_CYCLES_PER_BATCH` | **64** | module-level |

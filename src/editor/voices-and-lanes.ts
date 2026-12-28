@@ -30,12 +30,13 @@ function toggleVoicesModal(force?: boolean, isRefresh = false): void {
   if (!bridge || !mod) return;
 
   const groups = new Map<string, number[]>();
+  const instrumentMemo = new Map<number, string>();
   for (const key of Object.keys(mod.notes)) {
     const id = Number(key);
     if (id === 0) continue;
     const n = mod.notes[id];
     if (isMeasureNote(n) || !n.hasExpression('frequency')) continue;
-    const inst = (mod.findInstrument(n) || 'sine-wave').toLowerCase();
+    const inst = (mod.findInstrument(n, instrumentMemo) || 'sine-wave').toLowerCase();
     const arr = groups.get(inst) ?? [];
     arr.push(id);
     groups.set(inst, arr);

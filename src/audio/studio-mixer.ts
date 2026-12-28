@@ -151,6 +151,19 @@ let lastDspPeak = 0;
 let lastDspRms = 0;
 let suppressDefaultInstBaseClear = false;
 let initialized = false;
+let activeInstrumentsEpoch = 0;
+let activeInstrumentsCache: {
+  mod: object | null;
+  evalRev: number;
+  defaultInst: string;
+  epoch: number;
+  list: string[];
+} | null = null;
+
+function invalidateActiveInstrumentsCache(): void {
+  activeInstrumentsEpoch++;
+  activeInstrumentsCache = null;
+}
 
 export function getScoreMixState(): ScoreMixState {
   return mixState;
@@ -227,12 +240,23 @@ export function toggleChannelSolo(name: string): boolean {
   return Boolean(ch.solo);
 }
 
+function hasAnySoloConfigured(): boolean {
+  const channels = mixState.channels;
+  if (!channels) return false;
+  for (const key of Object.keys(channels)) {
+    if (channels[key]?.solo) return true;
+  }
+  return false;
+}
+
 function isChannelAudible(name: string): boolean {
   const ch = getChannelMixSnapshot(name);
   if (ch.mute) return false;
+  if (!hasAnySoloConfigured()) return true;
+  if (ch.solo) return true;
   const active = activeScoreInstruments();
   const anySolo = active.some((inst) => Boolean(getChannelMixSnapshot(inst).solo));
-  return !anySolo || Boolean(ch.solo);
+  return !anySolo;
 }
 
 function formatActiveWorkletLabel(): string {
@@ -371,6 +395,7 @@ function flushPendingMixSnapshot(): void {
 }
 
 export function adoptMixFromActiveModule(reason?: string): void {
+  invalidateActiveInstrumentsCache();
   if (mixCommitTimer !== null) {
     clearTimeout(mixCommitTimer);
     mixCommitTimer = null;
@@ -462,23 +487,37 @@ function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void 
 }
 
 function activeScoreInstruments(): string[] {
-  const mod = getPlayerBridge()?.getModule();
+  const mod = getPlayerBridge()?.getModule() ?? null;
+  const defaultInst = String(settingsStore.get('audio.defaultInstrument') || 'piano').trim().toLowerCase();
+  const evalRev = mod ? (mod as unknown as { _evaluationRevision?: number })._evaluationRevision ?? -1 : -1;
+  if (
+    activeInstrumentsCache &&
+    activeInstrumentsCache.mod === mod &&
+    activeInstrumentsCache.evalRev === evalRev &&
+    activeInstrumentsCache.defaultInst === defaultInst &&
+    activeInstrumentsCache.epoch === activeInstrumentsEpoch
+  ) {
+    return activeInstrumentsCache.list;
+  }
   const set = new Set<string>();
   if (mod) {
+    const memo = new Map<number, string>();
     for (const key of Object.keys(mod.notes)) {
       const id = Number(key);
       if (id === 0) continue;
       const n = mod.notes[id];
       if (isMeasureNote(n) || !n.hasExpression('frequency')) continue;
-      const inst = (mod.findInstrument(n) || 'sine-wave').trim().toLowerCase();
+      const inst = (mod.findInstrument(n, memo) || 'sine-wave').trim().toLowerCase();
       set.add(!inst || isForbiddenObjectKey(inst) ? 'sine-wave' : inst);
     }
   }
   if (set.size === 0) {
-    const fallback = (mod?.baseNote?.properties.instrument || String(settingsStore.get('audio.defaultInstrument') || 'piano')).trim().toLowerCase();
+    const fallback = (mod?.baseNote?.properties.instrument || defaultInst || 'piano').trim().toLowerCase();
     set.add(!fallback || isForbiddenObjectKey(fallback) ? 'piano' : fallback);
   }
-  return [...set].sort();
+  const list = [...set].sort();
+  activeInstrumentsCache = { mod, evalRev, defaultInst, epoch: activeInstrumentsEpoch, list };
+  return list;
 }
 
 function hasMultiVoiceOverrides(): boolean {
@@ -1090,6 +1129,7 @@ export function initStudioAudioAndMixer(): void {
   onPlayerBridgeReady(() => adoptMixFromActiveModule());
   settingsStore.subscribe(({ path }) => {
     if (!path || path === '' || path === 'audio.defaultInstrument') {
+      invalidateActiveInstrumentsCache();
       const cur = String(settingsStore.get('audio.defaultInstrument') || 'piano');
       warmSampleInstrumentZones(cur);
       if (path === 'audio.defaultInstrument' && !suppressDefaultInstBaseClear && !isInSandbox()) {
@@ -1105,9 +1145,14 @@ export function initStudioAudioAndMixer(): void {
     }
   });
   eventBus.on('score:mutated', ({ reason }) => {
+    invalidateActiveInstrumentsCache();
     if (reason !== 'mix:panel' && reason !== 'mix') adoptMixFromActiveModule(reason);
   });
-  eventBus.on('history:restored', () => adoptMixFromActiveModule());
+  eventBus.on('history:restored', () => {
+    invalidateActiveInstrumentsCache();
+    adoptMixFromActiveModule();
+  });
+  eventBus.on('instruments:changed', () => invalidateActiveInstrumentsCache());
   eventBus.on('mixer:toggle', (opts) => toggleStudioMixer(opts?.open));
   document.addEventListener('keydown', (e) => {
     const tag = (e.target as HTMLElement | null)?.tagName;

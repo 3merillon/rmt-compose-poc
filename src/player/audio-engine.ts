@@ -69,7 +69,7 @@ interface PlaybackOptions {
 type Times = ReturnType<InstrumentManager['envelopeTimesFor']>;
 interface ScheduledVoice {
   voice: Voice;
-  gainNode: GainNode;
+  gainNode: GainNode | null;
   panner: StereoPannerNode | null;
   startTime: number;
   scoreStart: number | null | undefined;
@@ -607,7 +607,7 @@ export class AudioEngine {
           if (at > targetTime) { horizonReached = true; break; }
           // Give the UI a turn between bursts. Resume promptly, keeping the
           // same ordered cursor even when a chord spans more than one batch.
-          if (examined && examined % 32 === 0 && performance.now() >= deadline) {
+          if (examined && (examined & 7) === 0 && performance.now() >= deadline) {
             yielded = horizonReached = true;
             break;
           }
@@ -829,7 +829,7 @@ export class AudioEngine {
       this._restoreFaded(entry);
       try { entry.voice.stop(entry.startTime); } catch {}
       try { entry.voice.disconnect(); } catch {}
-      try { entry.gainNode.disconnect(); } catch {}
+      try { entry.gainNode && entry.gainNode.disconnect(); } catch {}
       try { entry.panner && entry.panner.disconnect(); } catch {}
     }
 
@@ -880,7 +880,7 @@ export class AudioEngine {
       this._restoreFaded(entry);
       try { entry.voice.stop(entry.startTime); } catch {}
       try { entry.voice.disconnect(); } catch {}
-      try { entry.gainNode.disconnect(); } catch {}
+      try { entry.gainNode && entry.gainNode.disconnect(); } catch {}
       try { entry.panner && entry.panner.disconnect(); } catch {}
     }
   }
@@ -923,12 +923,6 @@ export class AudioEngine {
     if (!Number.isFinite(frequency) || frequency < 16 || frequency > 20000) return;
     if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(start)) return;
 
-    // Create the voice (may be a bare OscillatorNode or a wrapper) + envelope.
-    const voice = this.instrumentManager.createOscillator(noteData.instrument, frequency);
-    const gainNode = ctx.createGain();
-    // Remain silent until the envelope starts on the audio clock.
-    gainNode.gain.value = 0;
-
     // The note's amplitude scales the envelope peak. `?? 1` keeps callers that
     // build noteData without it (and every module that never sets amplitude)
     // at exactly the old peak: x * 1 === x. Channel strip gain lives on AudioGraph's instrument bus.
@@ -936,6 +930,13 @@ export class AudioEngine {
     const safeAmp = Number.isFinite(rawAmp) ? Math.max(0, Math.min(4, rawAmp)) : 1;
     if (safeAmp <= 0) return;
     const peak = initialVolume * safeAmp;
+
+    // Create the voice (may be a bare OscillatorNode, wrapper, or direct AudioWorklet voice) + envelope.
+    const voice = this.instrumentManager.createOscillator(noteData.instrument, frequency);
+    const directWorklet = !!voice.directWorklet;
+    const gainNode = directWorklet ? null : ctx.createGain();
+    // Remain silent until the envelope starts on the audio clock.
+    if (gainNode) gainNode.gain.value = 0;
 
     // A line (src/players.js): a bowed note that starts exactly where the previous
     // note of its line ends is slurred from it, unless it repeats its pitch (a new
@@ -956,7 +957,11 @@ export class AudioEngine {
     let length = duration + FALLBACK_TAIL;
     let times = null;
     try {
-      this.instrumentManager.applyEnvelope(noteData.instrument, gainNode, start, duration, peak, shape, frequency);
+      if (directWorklet && typeof voice.applyDirectEnvelope === 'function') {
+        voice.applyDirectEnvelope(duration, peak, shape);
+      } else if (gainNode) {
+        this.instrumentManager.applyEnvelope(noteData.instrument, gainNode, start, duration, peak, shape, frequency);
+      }
       length = this.instrumentManager.voiceLength(noteData.instrument, duration, shape, frequency);
       times = this.instrumentManager.envelopeTimesFor(noteData.instrument, duration, shape, frequency);
     } catch (e) {
@@ -976,27 +981,30 @@ export class AudioEngine {
     }
 
     // Pitch-driven stereo pan (channel strip pan lives on AudioGraph's instrument bus for live adjustment).
+    // Direct AudioWorklet voices synthesize and pan inside the worklet, so skip dead Web Audio nodes.
     let panner = null;
-    const usePitchPan = this.graph.stereoEnabled && noteData.panPos != null;
-    if (usePitchPan && typeof ctx.createStereoPanner === 'function') {
-      try {
-        panner = ctx.createStereoPanner();
-        const pos = k === 1 ? noteData.panPos! : this.graph.panPosition(noteData.frequency * k, this._baseF || 440);
-        const p = pos * this.graph.stereoWidth;
-        panner.pan.value = p < -1 ? -1 : p > 1 ? 1 : p;
-      } catch { panner = null; }
-    }
-
-    const bus = this._transportBus(noteData.instrument);
-    try {
-      voice.connect(gainNode);
-      if (panner) {
-        gainNode.connect(panner);
-        panner.connect(bus);
-      } else {
-        gainNode.connect(bus);
+    if (!directWorklet && gainNode) {
+      const usePitchPan = this.graph.stereoEnabled && noteData.panPos != null;
+      if (usePitchPan && typeof ctx.createStereoPanner === 'function') {
+        try {
+          panner = ctx.createStereoPanner();
+          const pos = k === 1 ? noteData.panPos! : this.graph.panPosition(noteData.frequency * k, this._baseF || 440);
+          const p = pos * this.graph.stereoWidth;
+          panner.pan.value = p < -1 ? -1 : p > 1 ? 1 : p;
+        } catch { panner = null; }
       }
-    } catch {}
+
+      const bus = this._transportBus(noteData.instrument);
+      try {
+        voice.connect(gainNode);
+        if (panner) {
+          gainNode.connect(panner);
+          panner.connect(bus);
+        } else {
+          gainNode.connect(bus);
+        }
+      } catch {}
+    }
 
     // Stop once the release has reached zero (no click).
     try {
@@ -1027,7 +1035,7 @@ export class AudioEngine {
     const cleanup = () => {
       if (!voices.delete(entry)) return;
       try { voice.disconnect(); } catch {}
-      try { gainNode.disconnect(); } catch {}
+      try { gainNode && gainNode.disconnect(); } catch {}
       try { panner && panner.disconnect(); } catch {}
       if (!voices.size && transportBuses !== this._transportBuses) {
         for (const { node } of transportBuses.values()) node.disconnect();
@@ -1079,10 +1087,12 @@ export class AudioEngine {
       victim.stolen = true;
       victim.fade = victim.fade || { at, origEnd: victim.endTime };
       try {
-        const g = victim.gainNode.gain;
-        g.cancelScheduledValues(at);
-        g.exponentialRampToValueAtTime(victim.levelAt!(at), at);
-        g.linearRampToValueAtTime(0, at + STEAL_FADE);
+        if (victim.gainNode) {
+          const g = victim.gainNode.gain;
+          g.cancelScheduledValues(at);
+          g.exponentialRampToValueAtTime(victim.levelAt!(at), at);
+          g.linearRampToValueAtTime(0, at + STEAL_FADE);
+        }
         victim.voice.stop(at + STEAL_FADE + 0.005);
         victim.endTime = at + STEAL_FADE + 0.005;
       } catch {}
@@ -1111,16 +1121,18 @@ export class AudioEngine {
   _fadeVoice(e: ScheduledVoice | null, at: number, dur: number, equalPower: boolean) {
     if (!e || e.fade || !e.levelAt) return null;
     try {
-      const g = e.gainNode.gain;
-      const L = Math.max(EPS_GAIN, e.levelAt(at));
-      g.cancelScheduledValues(at);
-      g.exponentialRampToValueAtTime(L, at);
-      if (equalPower) {
-        const N = 16, curve = new Float32Array(N);
-        for (let i = 0; i < N; i++) curve[i] = L * Math.cos((Math.PI / 2) * (i / (N - 1)));
-        g.setValueCurveAtTime(curve, at + 1e-4, dur);
-      } else {
-        g.linearRampToValueAtTime(0, at + dur);
+      if (e.gainNode) {
+        const g = e.gainNode.gain;
+        const L = Math.max(EPS_GAIN, e.levelAt(at));
+        g.cancelScheduledValues(at);
+        g.exponentialRampToValueAtTime(L, at);
+        if (equalPower) {
+          const N = 16, curve = new Float32Array(N);
+          for (let i = 0; i < N; i++) curve[i] = L * Math.cos((Math.PI / 2) * (i / (N - 1)));
+          g.setValueCurveAtTime(curve, at + 1e-4, dur);
+        } else {
+          g.linearRampToValueAtTime(0, at + dur);
+        }
       }
       e.voice.stop(at + dur + 0.01);
       e.fade = { at, origEnd: e.endTime };
@@ -1140,11 +1152,13 @@ export class AudioEngine {
       const at = e.fade.at;
       if (at < e.offTime - 1e-9) continue;   // faded in its body: left faded (rare)
       try {
-        const g = e.gainNode.gain;
-        g.cancelScheduledValues(at);
-        g.exponentialRampToValueAtTime(Math.max(EPS_GAIN, e.levelAt(at)), at);
-        g.exponentialRampToValueAtTime(EPS_GAIN, e.startTime + e.times.end);
-        g.linearRampToValueAtTime(0, e.startTime + e.times.end + 0.004);
+        if (e.gainNode) {
+          const g = e.gainNode.gain;
+          g.cancelScheduledValues(at);
+          g.exponentialRampToValueAtTime(Math.max(EPS_GAIN, e.levelAt(at)), at);
+          g.exponentialRampToValueAtTime(EPS_GAIN, e.startTime + e.times.end);
+          g.linearRampToValueAtTime(0, e.startTime + e.times.end + 0.004);
+        }
         e.voice.stop(e.fade.origEnd);
         e.endTime = e.fade.origEnd;
         e.fade = null;

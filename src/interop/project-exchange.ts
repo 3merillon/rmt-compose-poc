@@ -60,6 +60,7 @@ function extractEvents(mod: Module): { bpm: number; baseHz: number; events: Expo
   const bpm = 60 / baseDur;
   const events: ExportEvent[] = [];
   const byInst = new Map<string, ExportEvent[]>();
+  const instrumentMemo = new Map<number, string>();
 
   for (const key of Object.keys(mod.notes)) {
     const id = Number(key);
@@ -74,7 +75,7 @@ function extractEvents(mod: Module): { bpm: number; baseHz: number; events: Expo
     const midiFloat = 69 + 12 * Math.log2(f / 440);
     const rounded = Math.max(0, Math.min(127, Math.round(midiFloat)));
     const amp = Math.min(4, Math.max(0, X.toNumber(mod.findAmplitude(n), 1)));
-    const inst = (mod.findInstrument(n) || 'piano').toLowerCase();
+    const inst = (mod.findInstrument(n, instrumentMemo) || 'piano').toLowerCase();
     const rel = baseExactF && !X.isZero(baseExactF) ? X.div(evF, baseExactF) : null;
     const ratioText = rel && X.isRational(rel) ? (rel.d === 1n ? String(rel.n) : `${rel.n}/${rel.d}`) : `${Math.round((midiFloat - rounded) * 100)}c`;
     const ev: ExportEvent = {
