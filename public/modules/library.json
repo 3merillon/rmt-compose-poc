@@ -937,6 +937,19 @@
             "just intonation",
             "minor"
           ]
+        },
+        {
+          "file": "custom/glass-rain-kyoto.json",
+          "name": "glass rain kyoto",
+          "family": "melody",
+          "tags": [
+            "glass rain kyoto",
+            "kyoto",
+            "108 bpm",
+            "5-limit",
+            "just intonation",
+            "minor"
+          ]
         }
       ]
     }

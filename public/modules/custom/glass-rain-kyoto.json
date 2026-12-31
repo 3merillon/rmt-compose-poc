@@ -1,0 +1,4056 @@
+{
+  "baseNote": {
+    "frequency": "(550/3)",
+    "startTime": "0",
+    "duration": "(5/9)"
+  },
+  "notes": [
+    {
+      "id": 1,
+      "startTime": "base.t",
+      "duration": "base.d * 4",
+      "measure": true,
+      "timeSignature": "4/4"
+    },
+    {
+      "id": 2,
+      "startTime": "[1].t + [1].d",
+      "duration": "[1].d",
+      "measure": true
+    },
+    {
+      "id": 3,
+      "startTime": "[2].t + [2].d",
+      "duration": "[2].d",
+      "measure": true
+    },
+    {
+      "id": 4,
+      "startTime": "[3].t + [3].d",
+      "duration": "[3].d",
+      "measure": true
+    },
+    {
+      "id": 5,
+      "startTime": "[4].t + [4].d",
+      "duration": "[4].d",
+      "measure": true
+    },
+    {
+      "id": 6,
+      "startTime": "[5].t + [5].d",
+      "duration": "[5].d",
+      "measure": true
+    },
+    {
+      "id": 7,
+      "startTime": "[6].t + [6].d",
+      "duration": "[6].d",
+      "measure": true
+    },
+    {
+      "id": 8,
+      "startTime": "[7].t + [7].d",
+      "duration": "[7].d",
+      "measure": true
+    },
+    {
+      "id": 9,
+      "startTime": "[8].t + [8].d",
+      "duration": "[8].d",
+      "measure": true
+    },
+    {
+      "id": 10,
+      "startTime": "[9].t + [9].d",
+      "duration": "[9].d",
+      "measure": true
+    },
+    {
+      "id": 11,
+      "startTime": "[10].t + [10].d",
+      "duration": "[10].d",
+      "measure": true
+    },
+    {
+      "id": 12,
+      "startTime": "[11].t + [11].d",
+      "duration": "[11].d",
+      "measure": true
+    },
+    {
+      "id": 13,
+      "startTime": "[12].t + [12].d",
+      "duration": "[12].d",
+      "measure": true
+    },
+    {
+      "id": 14,
+      "startTime": "[13].t + [13].d",
+      "duration": "[13].d",
+      "measure": true
+    },
+    {
+      "id": 15,
+      "startTime": "[14].t + [14].d",
+      "duration": "[14].d",
+      "measure": true
+    },
+    {
+      "id": 16,
+      "startTime": "[15].t + [15].d",
+      "duration": "[15].d",
+      "measure": true
+    },
+    {
+      "id": 17,
+      "startTime": "[16].t + [16].d",
+      "duration": "[16].d",
+      "measure": true
+    },
+    {
+      "id": 18,
+      "startTime": "[17].t + [17].d",
+      "duration": "[17].d",
+      "measure": true
+    },
+    {
+      "id": 19,
+      "startTime": "[1].t",
+      "duration": "base.d * (3/2)",
+      "frequency": "(1/2) * base.f",
+      "amplitude": "(4/5)",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)",
+      "instrument": "piano"
+    },
+    {
+      "id": 20,
+      "startTime": "[1].t",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [19].f",
+      "amplitude": "(3/5)",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)",
+      "instrument": "piano"
+    },
+    {
+      "id": 21,
+      "startTime": "[1].t",
+      "duration": "base.d * 4",
+      "frequency": "(3/2) * [20].f",
+      "amplitude": "(1/4)",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)",
+      "instrument": "vibraphone"
+    },
+    {
+      "id": 22,
+      "startTime": "[20].t + [20].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(9/4) * [20].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 23,
+      "startTime": "[1].t + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[21].f",
+      "amplitude": "(1/4)",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)",
+      "instrument": "fm-epiano"
+    },
+    {
+      "id": 24,
+      "startTime": "[22].t + [22].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(6/5) * [20].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 25,
+      "startTime": "[19].t + [19].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [21].f",
+      "amplitude": "(3/5) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 26,
+      "startTime": "[24].t + [24].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[21].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 27,
+      "startTime": "[23].t + [23].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[22].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 28,
+      "startTime": "[1].t + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [21].f",
+      "amplitude": "(1/6)",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)",
+      "instrument": "sine-wave"
+    },
+    {
+      "id": 29,
+      "startTime": "[26].t + [26].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[20].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 30,
+      "startTime": "[1].t + base.d * 2",
+      "duration": "base.d * (3/2)",
+      "frequency": "2 * [21].f",
+      "amplitude": "(11/20)",
+      "color": "hsla(36, 92%, 60%, 0.92)",
+      "instrument": "violin"
+    },
+    {
+      "id": 31,
+      "startTime": "[25].t + [25].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[20].f",
+      "amplitude": "(7/10) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 32,
+      "startTime": "[29].t + [29].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[22].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 33,
+      "startTime": "[27].t + [27].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [24].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 34,
+      "startTime": "[32].t + [32].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[24].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 35,
+      "startTime": "[34].t + [34].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[21].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 36,
+      "startTime": "[33].t + [33].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[21].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 37,
+      "startTime": "[28].t + [28].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[28].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 38,
+      "startTime": "[30].t + [30].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(16/5) * [20].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 39,
+      "startTime": "[31].t + [31].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(4/5) * [19].f",
+      "amplitude": "[19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 40,
+      "startTime": "[35].t + [35].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [39].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 41,
+      "startTime": "[21].t + [21].d",
+      "duration": "base.d * 4",
+      "frequency": "(5/4) * [40].f",
+      "amplitude": "[21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 42,
+      "startTime": "[38].t + [38].d",
+      "duration": "base.d",
+      "frequency": "(15/8) * [40].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 43,
+      "startTime": "[40].t + [40].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(3/4) * [40].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 44,
+      "startTime": "[36].t + [36].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(9/8) * [40].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 45,
+      "startTime": "[43].t + [43].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [41].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 46,
+      "startTime": "[42].t + [42].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(5/3) * [40].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 47,
+      "startTime": "[39].t + [39].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [43].f",
+      "amplitude": "(3/5) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 48,
+      "startTime": "[45].t + [45].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[44].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 49,
+      "startTime": "[44].t + [44].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [42].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 50,
+      "startTime": "[37].t + [37].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [44].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 51,
+      "startTime": "[46].t + [46].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [43].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 52,
+      "startTime": "[48].t + [48].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[43].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 53,
+      "startTime": "[51].t + [51].d",
+      "duration": "base.d * 2",
+      "frequency": "(15/16) * [51].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 54,
+      "startTime": "[47].t + [47].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "2 * [39].f",
+      "amplitude": "(7/10) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 55,
+      "startTime": "[52].t + [52].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[49].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 56,
+      "startTime": "[49].t + [49].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[43].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 57,
+      "startTime": "[55].t + [55].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[45].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 58,
+      "startTime": "[57].t + [57].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[43].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 59,
+      "startTime": "[56].t + [56].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[41].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 60,
+      "startTime": "[50].t + [50].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [41].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 61,
+      "startTime": "[54].t + [54].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(5/3) * [39].f",
+      "amplitude": "[19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 62,
+      "startTime": "[58].t + [58].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [61].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 63,
+      "startTime": "[41].t + [41].d",
+      "duration": "base.d * 4",
+      "frequency": "(6/5) * [62].f",
+      "amplitude": "[21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 64,
+      "startTime": "[53].t + [53].d",
+      "duration": "base.d",
+      "frequency": "(3/2) * [62].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 65,
+      "startTime": "[62].t + [62].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[64].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 66,
+      "startTime": "[59].t + [59].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[64].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 67,
+      "startTime": "[65].t + [65].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[63].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 68,
+      "startTime": "[64].t + [64].d",
+      "duration": "base.d",
+      "frequency": "(9/5) * [62].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 69,
+      "startTime": "[61].t + [61].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [64].f",
+      "amplitude": "(3/5) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 70,
+      "startTime": "[67].t + [67].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[64].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 71,
+      "startTime": "[66].t + [66].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[63].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 72,
+      "startTime": "[60].t + [60].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [64].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 73,
+      "startTime": "[70].t + [70].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[62].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 74,
+      "startTime": "[68].t + [68].d",
+      "duration": "base.d * 2",
+      "frequency": "(15/16) * [68].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 75,
+      "startTime": "[69].t + [69].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[61].f",
+      "amplitude": "(7/10) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 76,
+      "startTime": "[73].t + [73].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[63].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 77,
+      "startTime": "[71].t + [71].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[62].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 78,
+      "startTime": "[76].t + [76].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[69].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 79,
+      "startTime": "[78].t + [78].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [62].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 80,
+      "startTime": "[77].t + [77].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[64].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 81,
+      "startTime": "[72].t + [72].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [79].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 82,
+      "startTime": "[75].t + [75].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(9/8) * [61].f",
+      "amplitude": "[19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 83,
+      "startTime": "[79].t + [79].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [82].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 84,
+      "startTime": "[63].t + [63].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/2) * [83].f",
+      "amplitude": "[21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 85,
+      "startTime": "[74].t + [74].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[74].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 86,
+      "startTime": "[83].t + [83].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[84].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 87,
+      "startTime": "[80].t + [80].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[84].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 88,
+      "startTime": "[85].t + [85].d",
+      "duration": "base.d * (5/2)",
+      "frequency": "[83].f",
+      "amplitude": "[30].a",
+      "release": "(1/2)",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 89,
+      "startTime": "[86].t + [86].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(4/3) * [82].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 90,
+      "startTime": "[82].t + [82].d",
+      "duration": "base.d",
+      "frequency": "(1/4) * [84].f",
+      "amplitude": "(3/5) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 91,
+      "startTime": "[89].t + [89].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[84].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 92,
+      "startTime": "[87].t + [87].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [89].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 93,
+      "startTime": "[81].t + [81].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [84].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 94,
+      "startTime": "[91].t + [91].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[83].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 95,
+      "startTime": "[90].t + [90].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[82].f",
+      "amplitude": "(7/10) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 96,
+      "startTime": "[94].t + [94].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[92].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 97,
+      "startTime": "[92].t + [92].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[83].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 98,
+      "startTime": "[96].t + [96].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [84].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 99,
+      "startTime": "[98].t + [98].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[83].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 100,
+      "startTime": "[97].t + [97].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[84].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 101,
+      "startTime": "[93].t + [93].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [83].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 102,
+      "startTime": "[95].t + [95].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[19].f",
+      "amplitude": "(9/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 103,
+      "startTime": "[5].t",
+      "duration": "base.d * 4",
+      "frequency": "[102].f",
+      "amplitude": "(1/4)",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)",
+      "instrument": "sine-wave"
+    },
+    {
+      "id": 104,
+      "startTime": "[99].t + [99].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [102].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 105,
+      "startTime": "[84].t + [84].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/2) * [104].f",
+      "amplitude": "(9/8) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 106,
+      "startTime": "[88].t + [88].d + base.d",
+      "duration": "base.d * (5/4)",
+      "frequency": "2 * [104].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 107,
+      "startTime": "[104].t + [104].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(9/8) * [106].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 108,
+      "startTime": "[100].t + [100].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[105].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 109,
+      "startTime": "[107].t + [107].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(6/5) * [104].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 110,
+      "startTime": "[106].t + [106].d",
+      "duration": "base.d * (3/4)",
+      "frequency": "2 * [109].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 111,
+      "startTime": "[102].t + [102].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [105].f",
+      "amplitude": "(27/40) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 112,
+      "startTime": "[109].t + [109].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[105].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 113,
+      "startTime": "[108].t + [108].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[107].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 114,
+      "startTime": "[101].t + [101].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [105].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 115,
+      "startTime": "[112].t + [112].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[104].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 116,
+      "startTime": "[110].t + [110].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "2 * [105].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 117,
+      "startTime": "[111].t + [111].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[104].f",
+      "amplitude": "(63/80) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 118,
+      "startTime": "[115].t + [115].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[107].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 119,
+      "startTime": "[113].t + [113].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[110].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 120,
+      "startTime": "[118].t + [118].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[109].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 121,
+      "startTime": "[120].t + [120].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[105].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 122,
+      "startTime": "[119].t + [119].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[105].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 123,
+      "startTime": "[114].t + [114].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[114].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 124,
+      "startTime": "[116].t + [116].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(8/5) * [106].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 125,
+      "startTime": "[117].t + [117].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(16/15) * [102].f",
+      "amplitude": "(9/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 126,
+      "startTime": "[103].t + [103].d",
+      "duration": "base.d * 4",
+      "frequency": "[125].f",
+      "amplitude": "(9/8) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 127,
+      "startTime": "[121].t + [121].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [125].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 128,
+      "startTime": "[105].t + [105].d",
+      "duration": "base.d * 4",
+      "frequency": "(5/4) * [127].f",
+      "amplitude": "(9/8) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 129,
+      "startTime": "[124].t + [124].d",
+      "duration": "base.d * (9/4)",
+      "frequency": "4 * [127].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 130,
+      "startTime": "[127].t + [127].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(3/2) * [127].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 131,
+      "startTime": "[122].t + [122].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(15/8) * [127].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 132,
+      "startTime": "[130].t + [130].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[128].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 133,
+      "startTime": "[125].t + [125].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [130].f",
+      "amplitude": "(27/40) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 134,
+      "startTime": "[132].t + [132].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[131].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 135,
+      "startTime": "[131].t + [131].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[130].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 136,
+      "startTime": "[123].t + [123].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [130].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 137,
+      "startTime": "[134].t + [134].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[130].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 138,
+      "startTime": "[129].t + [129].d",
+      "duration": "base.d * (3/4)",
+      "frequency": "(3/2) * [131].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 139,
+      "startTime": "[133].t + [133].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[127].f",
+      "amplitude": "(63/80) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 140,
+      "startTime": "[137].t + [137].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [128].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 141,
+      "startTime": "[135].t + [135].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[128].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 142,
+      "startTime": "[140].t + [140].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [131].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 143,
+      "startTime": "[138].t + [138].d",
+      "duration": "base.d",
+      "frequency": "[140].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 144,
+      "startTime": "[142].t + [142].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[130].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 145,
+      "startTime": "[141].t + [141].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [127].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 146,
+      "startTime": "[136].t + [136].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [140].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 147,
+      "startTime": "[139].t + [139].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(5/4) * [125].f",
+      "amplitude": "(9/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 148,
+      "startTime": "[126].t + [126].d",
+      "duration": "base.d * 4",
+      "frequency": "(1/2) * [147].f",
+      "amplitude": "(9/8) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 149,
+      "startTime": "[144].t + [144].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [147].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 150,
+      "startTime": "[128].t + [128].d",
+      "duration": "base.d * 4",
+      "frequency": "(6/5) * [149].f",
+      "amplitude": "(9/8) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 151,
+      "startTime": "[143].t + [143].d",
+      "duration": "base.d * 2",
+      "frequency": "(9/5) * [149].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 152,
+      "startTime": "[149].t + [149].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(3/2) * [149].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 153,
+      "startTime": "[145].t + [145].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[152].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 154,
+      "startTime": "[152].t + [152].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[150].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 155,
+      "startTime": "[147].t + [147].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [152].f",
+      "amplitude": "(27/40) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 156,
+      "startTime": "[154].t + [154].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[152].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 157,
+      "startTime": "[153].t + [153].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[150].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 158,
+      "startTime": "[146].t + [146].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [152].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 159,
+      "startTime": "[156].t + [156].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[149].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 160,
+      "startTime": "[151].t + [151].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "2 * [149].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 161,
+      "startTime": "[155].t + [155].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[147].f",
+      "amplitude": "(63/80) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 162,
+      "startTime": "[159].t + [159].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[150].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 163,
+      "startTime": "[157].t + [157].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[149].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 164,
+      "startTime": "[162].t + [162].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[155].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 165,
+      "startTime": "[164].t + [164].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[160].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 166,
+      "startTime": "[163].t + [163].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[152].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 167,
+      "startTime": "[158].t + [158].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [160].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 168,
+      "startTime": "[160].t + [160].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [150].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 169,
+      "startTime": "[161].t + [161].d",
+      "duration": "base.d * 2",
+      "frequency": "(9/10) * [102].f",
+      "amplitude": "(9/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 170,
+      "startTime": "[148].t + [148].d",
+      "duration": "base.d * 2",
+      "frequency": "[169].f",
+      "amplitude": "(9/8) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 171,
+      "startTime": "[165].t + [165].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [169].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 172,
+      "startTime": "[150].t + [150].d",
+      "duration": "base.d * 2",
+      "frequency": "[150].f",
+      "amplitude": "(9/8) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 173,
+      "startTime": "[168].t + [168].d",
+      "duration": "base.d * 2",
+      "frequency": "2 * [171].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 174,
+      "startTime": "[171].t + [171].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(3/4) * [173].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 175,
+      "startTime": "[166].t + [166].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [174].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 176,
+      "startTime": "[174].t + [174].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(2/3) * [171].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 177,
+      "startTime": "[176].t + [176].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[174].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 178,
+      "startTime": "[175].t + [175].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [176].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 179,
+      "startTime": "[167].t + [167].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [174].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 180,
+      "startTime": "[169].t + [169].d",
+      "duration": "base.d * 2",
+      "frequency": "[169].f",
+      "amplitude": "(5/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 181,
+      "startTime": "[170].t + [170].d",
+      "duration": "base.d * 2",
+      "frequency": "[180].f",
+      "amplitude": "(5/4) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 182,
+      "startTime": "[177].t + [177].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [180].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 183,
+      "startTime": "[172].t + [172].d",
+      "duration": "base.d * 2",
+      "frequency": "[172].f",
+      "amplitude": "(5/4) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 184,
+      "startTime": "[173].t + [173].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[173].f",
+      "amplitude": "(5/4) * [30].a",
+      "release": "(1/2)",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 185,
+      "startTime": "[182].t + [182].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(3/4) * [184].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 186,
+      "startTime": "[178].t + [178].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [185].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 187,
+      "startTime": "[185].t + [185].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(5/8) * [182].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 188,
+      "startTime": "[187].t + [187].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[185].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 189,
+      "startTime": "[186].t + [186].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [187].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 190,
+      "startTime": "[179].t + [179].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [185].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 191,
+      "startTime": "[180].t + [180].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(4/3) * [180].f",
+      "amplitude": "(5/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 192,
+      "startTime": "[181].t + [181].d",
+      "duration": "base.d * 4",
+      "frequency": "[191].f",
+      "amplitude": "(5/4) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 193,
+      "startTime": "[188].t + [188].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[196].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 194,
+      "startTime": "[183].t + [183].d",
+      "duration": "base.d * 4",
+      "frequency": "[198].f",
+      "amplitude": "(5/4) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 195,
+      "startTime": "[9].t",
+      "duration": "base.d * 4",
+      "frequency": "[198].f",
+      "amplitude": "(3/10)",
+      "color": "hsla(342, 76%, 62%, 0.84)",
+      "instrument": "violin"
+    },
+    {
+      "id": 196,
+      "startTime": "[9].t",
+      "duration": "base.d * 4",
+      "frequency": "2 * [191].f",
+      "amplitude": "(1/10)",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)",
+      "instrument": "harmonium-soft"
+    },
+    {
+      "id": 197,
+      "startTime": "[184].t + [184].d + base.d * (1/2)",
+      "duration": "base.d * (3/2)",
+      "frequency": "2 * [199].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 198,
+      "startTime": "[9].t",
+      "duration": "base.d * 4",
+      "frequency": "(6/5) * [196].f",
+      "amplitude": "(1/10)",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)",
+      "instrument": "harmonium-soft"
+    },
+    {
+      "id": 199,
+      "startTime": "[9].t",
+      "duration": "base.d * 4",
+      "frequency": "(3/2) * [196].f",
+      "amplitude": "(1/10)",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)",
+      "instrument": "harmonium-soft"
+    },
+    {
+      "id": 200,
+      "startTime": "[193].t + [193].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(9/4) * [196].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 201,
+      "startTime": "[189].t + [189].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[199].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 202,
+      "startTime": "[200].t + [200].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[198].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 203,
+      "startTime": "[191].t + [191].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [199].f",
+      "amplitude": "(3/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 204,
+      "startTime": "[202].t + [202].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[199].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 205,
+      "startTime": "[201].t + [201].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [200].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 206,
+      "startTime": "[190].t + [190].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [197].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 207,
+      "startTime": "[197].t + [197].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(16/5) * [196].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 208,
+      "startTime": "[204].t + [204].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[196].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 209,
+      "startTime": "[207].t + [207].d",
+      "duration": "base.d * 2",
+      "frequency": "4 * [196].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 210,
+      "startTime": "[203].t + [203].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[191].f",
+      "amplitude": "(7/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 211,
+      "startTime": "[208].t + [208].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[200].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 212,
+      "startTime": "[205].t + [205].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[198].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 213,
+      "startTime": "[211].t + [211].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[198].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 214,
+      "startTime": "[213].t + [213].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[199].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 215,
+      "startTime": "[212].t + [212].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[199].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 216,
+      "startTime": "[206].t + [206].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[206].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 217,
+      "startTime": "[210].t + [210].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(4/5) * [191].f",
+      "amplitude": "(5/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 218,
+      "startTime": "[192].t + [192].d",
+      "duration": "base.d * 4",
+      "frequency": "[217].f",
+      "amplitude": "(5/4) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 219,
+      "startTime": "[214].t + [214].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[222].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 220,
+      "startTime": "[194].t + [194].d",
+      "duration": "base.d * 4",
+      "frequency": "[224].f",
+      "amplitude": "(5/4) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 221,
+      "startTime": "[195].t + [195].d",
+      "duration": "base.d * 2",
+      "frequency": "[195].f",
+      "amplitude": "(3/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 222,
+      "startTime": "[196].t + [196].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [217].f",
+      "amplitude": "(5/4) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 223,
+      "startTime": "[209].t + [209].d",
+      "duration": "base.d",
+      "frequency": "(9/2) * [222].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 224,
+      "startTime": "[198].t + [198].d",
+      "duration": "base.d * 4",
+      "frequency": "(5/4) * [222].f",
+      "amplitude": "(5/4) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 225,
+      "startTime": "[199].t + [199].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/2) * [222].f",
+      "amplitude": "(5/4) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 226,
+      "startTime": "[219].t + [219].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[225].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 227,
+      "startTime": "[215].t + [215].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [223].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 228,
+      "startTime": "[226].t + [226].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[224].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 229,
+      "startTime": "[223].t + [223].d",
+      "duration": "base.d",
+      "frequency": "4 * [222].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 230,
+      "startTime": "[217].t + [217].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [225].f",
+      "amplitude": "(3/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 231,
+      "startTime": "[228].t + [228].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[227].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 232,
+      "startTime": "[227].t + [227].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(15/8) * [222].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 233,
+      "startTime": "[216].t + [216].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[223].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 234,
+      "startTime": "[231].t + [231].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[225].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 235,
+      "startTime": "[221].t + [221].d",
+      "duration": "base.d * 2",
+      "frequency": "[232].f",
+      "amplitude": "(3/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 236,
+      "startTime": "[229].t + [229].d",
+      "duration": "base.d * 2",
+      "frequency": "2 * [232].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 237,
+      "startTime": "[230].t + [230].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[222].f",
+      "amplitude": "(7/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 238,
+      "startTime": "[234].t + [234].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[232].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 239,
+      "startTime": "[232].t + [232].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[225].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 240,
+      "startTime": "[238].t + [238].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[224].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 241,
+      "startTime": "[240].t + [240].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[225].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 242,
+      "startTime": "[239].t + [239].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [224].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 243,
+      "startTime": "[233].t + [233].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [242].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 244,
+      "startTime": "[237].t + [237].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(3/2) * [217].f",
+      "amplitude": "(5/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 245,
+      "startTime": "[218].t + [218].d",
+      "duration": "base.d * 4",
+      "frequency": "(1/2) * [244].f",
+      "amplitude": "(5/4) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 246,
+      "startTime": "[241].t + [241].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[249].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 247,
+      "startTime": "[220].t + [220].d",
+      "duration": "base.d * 4",
+      "frequency": "[251].f",
+      "amplitude": "(5/4) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 248,
+      "startTime": "[235].t + [235].d",
+      "duration": "base.d * 2",
+      "frequency": "[235].f",
+      "amplitude": "(3/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 249,
+      "startTime": "[222].t + [222].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [244].f",
+      "amplitude": "(5/4) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 250,
+      "startTime": "[236].t + [236].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "4 * [252].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 251,
+      "startTime": "[224].t + [224].d",
+      "duration": "base.d * 4",
+      "frequency": "(5/4) * [249].f",
+      "amplitude": "(5/4) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 252,
+      "startTime": "[225].t + [225].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/4) * [249].f",
+      "amplitude": "(5/4) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 253,
+      "startTime": "[246].t + [246].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [252].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 254,
+      "startTime": "[242].t + [242].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(9/8) * [249].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 255,
+      "startTime": "[253].t + [253].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[251].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 256,
+      "startTime": "[244].t + [244].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [252].f",
+      "amplitude": "(3/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 257,
+      "startTime": "[255].t + [255].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[254].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 258,
+      "startTime": "[254].t + [254].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(15/16) * [249].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 259,
+      "startTime": "[243].t + [243].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [254].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 260,
+      "startTime": "[250].t + [250].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "2 * [251].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 261,
+      "startTime": "[257].t + [257].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[252].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 262,
+      "startTime": "[248].t + [248].d",
+      "duration": "base.d * 2",
+      "frequency": "[253].f",
+      "amplitude": "(3/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 263,
+      "startTime": "[256].t + [256].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[244].f",
+      "amplitude": "(7/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 264,
+      "startTime": "[261].t + [261].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [258].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 265,
+      "startTime": "[258].t + [258].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[253].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 266,
+      "startTime": "[264].t + [264].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[251].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 267,
+      "startTime": "[260].t + [260].d",
+      "duration": "base.d",
+      "frequency": "2 * [254].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 268,
+      "startTime": "[266].t + [266].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[253].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 269,
+      "startTime": "[265].t + [265].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[251].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 270,
+      "startTime": "[259].t + [259].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [260].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 271,
+      "startTime": "[263].t + [263].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(5/8) * [244].f",
+      "amplitude": "(9/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 272,
+      "startTime": "[245].t + [245].d",
+      "duration": "base.d * 4",
+      "frequency": "[271].f",
+      "amplitude": "(9/8) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 273,
+      "startTime": "[268].t + [268].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [276].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 274,
+      "startTime": "[247].t + [247].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [278].f",
+      "amplitude": "(9/8) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 275,
+      "startTime": "[262].t + [262].d",
+      "duration": "base.d * 2",
+      "frequency": "[262].f",
+      "amplitude": "(3/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 276,
+      "startTime": "[249].t + [249].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [271].f",
+      "amplitude": "(9/8) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 277,
+      "startTime": "[267].t + [267].d",
+      "duration": "base.d * (7/2)",
+      "frequency": "2 * [273].f",
+      "amplitude": "(9/8) * [30].a",
+      "release": "(1/2)",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 278,
+      "startTime": "[251].t + [251].d",
+      "duration": "base.d * 4",
+      "frequency": "(6/5) * [276].f",
+      "amplitude": "(9/8) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 279,
+      "startTime": "[252].t + [252].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/4) * [273].f",
+      "amplitude": "(9/8) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 280,
+      "startTime": "[273].t + [273].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [279].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 281,
+      "startTime": "[269].t + [269].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[279].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 282,
+      "startTime": "[280].t + [280].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[278].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 283,
+      "startTime": "[271].t + [271].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [279].f",
+      "amplitude": "(27/40) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 284,
+      "startTime": "[282].t + [282].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[280].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 285,
+      "startTime": "[281].t + [281].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[274].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 286,
+      "startTime": "[270].t + [270].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [280].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 287,
+      "startTime": "[284].t + [284].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[273].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 288,
+      "startTime": "[275].t + [275].d",
+      "duration": "base.d * 2",
+      "frequency": "[280].f",
+      "amplitude": "(3/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 289,
+      "startTime": "[283].t + [283].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[276].f",
+      "amplitude": "(63/80) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 290,
+      "startTime": "[287].t + [287].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[274].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 291,
+      "startTime": "[285].t + [285].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[273].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 292,
+      "startTime": "[290].t + [290].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[279].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 293,
+      "startTime": "[292].t + [292].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[273].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 294,
+      "startTime": "[291].t + [291].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[279].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 295,
+      "startTime": "[286].t + [286].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [277].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 296,
+      "startTime": "[289].t + [289].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(4/5) * [191].f",
+      "amplitude": "(3/2) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 297,
+      "startTime": "[272].t + [272].d",
+      "duration": "base.d * 4",
+      "frequency": "[296].f",
+      "amplitude": "(3/2) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 298,
+      "startTime": "[293].t + [293].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[301].f",
+      "amplitude": "(3/2) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 299,
+      "startTime": "[274].t + [274].d",
+      "duration": "base.d * 4",
+      "frequency": "[303].f",
+      "amplitude": "(3/2) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 300,
+      "startTime": "[288].t + [288].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [303].f",
+      "amplitude": "(3/2) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 301,
+      "startTime": "[276].t + [276].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [296].f",
+      "amplitude": "(3/2) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 302,
+      "startTime": "[277].t + [277].d + base.d * (1/2)",
+      "duration": "base.d * 2",
+      "frequency": "4 * [301].f",
+      "amplitude": "(3/2) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 303,
+      "startTime": "[278].t + [278].d",
+      "duration": "base.d * 4",
+      "frequency": "(5/4) * [301].f",
+      "amplitude": "(3/2) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 304,
+      "startTime": "[279].t + [279].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/2) * [301].f",
+      "amplitude": "(3/2) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 305,
+      "startTime": "[298].t + [298].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[304].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 306,
+      "startTime": "[294].t + [294].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(9/16) * [302].f",
+      "amplitude": "(3/2) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 307,
+      "startTime": "[305].t + [305].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[303].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 308,
+      "startTime": "[296].t + [296].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [304].f",
+      "amplitude": "(9/10) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 309,
+      "startTime": "[307].t + [307].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[306].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 310,
+      "startTime": "[306].t + [306].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(15/8) * [301].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 311,
+      "startTime": "[295].t + [295].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [306].f",
+      "amplitude": "(3/2) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 312,
+      "startTime": "[309].t + [309].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[304].f",
+      "amplitude": "(3/2) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 313,
+      "startTime": "[302].t + [302].d",
+      "duration": "base.d",
+      "frequency": "[311].f",
+      "amplitude": "(3/2) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 314,
+      "startTime": "[308].t + [308].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[301].f",
+      "amplitude": "(21/20) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 315,
+      "startTime": "[312].t + [312].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[310].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 316,
+      "startTime": "[310].t + [310].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[304].f",
+      "amplitude": "(3/2) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 317,
+      "startTime": "[315].t + [315].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[303].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 318,
+      "startTime": "[313].t + [313].d",
+      "duration": "base.d",
+      "frequency": "2 * [300].f",
+      "amplitude": "(3/2) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 319,
+      "startTime": "[317].t + [317].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[304].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 320,
+      "startTime": "[316].t + [316].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[300].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 321,
+      "startTime": "[311].t + [311].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[318].f",
+      "amplitude": "(3/2) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 322,
+      "startTime": "[314].t + [314].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(3/2) * [296].f",
+      "amplitude": "(3/2) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 323,
+      "startTime": "[297].t + [297].d",
+      "duration": "base.d * 4",
+      "frequency": "(1/2) * [322].f",
+      "amplitude": "(3/2) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 324,
+      "startTime": "[319].t + [319].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[327].f",
+      "amplitude": "(3/2) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 325,
+      "startTime": "[299].t + [299].d",
+      "duration": "base.d * 4",
+      "frequency": "[329].f",
+      "amplitude": "(3/2) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 326,
+      "startTime": "[300].t + [300].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [327].f",
+      "amplitude": "(3/2) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 327,
+      "startTime": "[301].t + [301].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [322].f",
+      "amplitude": "(3/2) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 328,
+      "startTime": "[318].t + [318].d",
+      "duration": "base.d * (5/2)",
+      "frequency": "4 * [330].f",
+      "amplitude": "(3/2) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 329,
+      "startTime": "[303].t + [303].d",
+      "duration": "base.d * 4",
+      "frequency": "(5/4) * [327].f",
+      "amplitude": "(3/2) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 330,
+      "startTime": "[304].t + [304].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/4) * [327].f",
+      "amplitude": "(3/2) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 331,
+      "startTime": "[324].t + [324].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [330].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 332,
+      "startTime": "[320].t + [320].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(9/8) * [327].f",
+      "amplitude": "(3/2) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 333,
+      "startTime": "[331].t + [331].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[329].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 334,
+      "startTime": "[322].t + [322].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [330].f",
+      "amplitude": "(9/10) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 335,
+      "startTime": "[333].t + [333].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[332].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 336,
+      "startTime": "[332].t + [332].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(15/16) * [327].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 337,
+      "startTime": "[321].t + [321].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "4 * [332].f",
+      "amplitude": "(3/2) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 338,
+      "startTime": "[335].t + [335].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[330].f",
+      "amplitude": "(3/2) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 339,
+      "startTime": "[334].t + [334].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[322].f",
+      "amplitude": "(21/20) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 340,
+      "startTime": "[338].t + [338].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [336].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 341,
+      "startTime": "[336].t + [336].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[331].f",
+      "amplitude": "(3/2) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 342,
+      "startTime": "[328].t + [328].d",
+      "duration": "base.d * (3/4)",
+      "frequency": "(4/3) * [326].f",
+      "amplitude": "(3/2) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 343,
+      "startTime": "[340].t + [340].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[329].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 344,
+      "startTime": "[342].t + [342].d",
+      "duration": "base.d * (3/4)",
+      "frequency": "2 * [329].f",
+      "amplitude": "(3/2) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 345,
+      "startTime": "[343].t + [343].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[331].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 346,
+      "startTime": "[341].t + [341].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[329].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 347,
+      "startTime": "[337].t + [337].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [344].f",
+      "amplitude": "(3/2) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 348,
+      "startTime": "[339].t + [339].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(2/3) * [191].f",
+      "amplitude": "(5/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 349,
+      "startTime": "[323].t + [323].d",
+      "duration": "base.d * 4",
+      "frequency": "[348].f",
+      "amplitude": "(5/4) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 350,
+      "startTime": "[345].t + [345].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [353].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 351,
+      "startTime": "[325].t + [325].d",
+      "duration": "base.d * 4",
+      "frequency": "[355].f",
+      "amplitude": "(5/4) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 352,
+      "startTime": "[326].t + [326].d",
+      "duration": "base.d * 2",
+      "frequency": "2 * [356].f",
+      "amplitude": "(5/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 353,
+      "startTime": "[327].t + [327].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [348].f",
+      "amplitude": "(5/4) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 354,
+      "startTime": "[344].t + [344].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "2 * [350].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 355,
+      "startTime": "[329].t + [329].d",
+      "duration": "base.d * 4",
+      "frequency": "(6/5) * [350].f",
+      "amplitude": "(5/4) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 356,
+      "startTime": "[330].t + [330].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/4) * [350].f",
+      "amplitude": "(5/4) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 357,
+      "startTime": "[350].t + [350].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[352].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 358,
+      "startTime": "[346].t + [346].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[352].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 359,
+      "startTime": "[357].t + [357].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [355].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 360,
+      "startTime": "[348].t + [348].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [356].f",
+      "amplitude": "(3/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 361,
+      "startTime": "[359].t + [359].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[352].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 362,
+      "startTime": "[358].t + [358].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[355].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 363,
+      "startTime": "[347].t + [347].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [352].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 364,
+      "startTime": "[354].t + [354].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(9/10) * [354].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 365,
+      "startTime": "[361].t + [361].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[350].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 366,
+      "startTime": "[352].t + [352].d",
+      "duration": "base.d * 2",
+      "frequency": "[355].f",
+      "amplitude": "(5/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 367,
+      "startTime": "[360].t + [360].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[353].f",
+      "amplitude": "(7/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 368,
+      "startTime": "[365].t + [365].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[355].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 369,
+      "startTime": "[362].t + [362].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[350].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 370,
+      "startTime": "[368].t + [368].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[356].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 371,
+      "startTime": "[364].t + [364].d",
+      "duration": "base.d",
+      "frequency": "[352].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 372,
+      "startTime": "[370].t + [370].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[350].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 373,
+      "startTime": "[369].t + [369].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[352].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 374,
+      "startTime": "[363].t + [363].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [354].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 375,
+      "startTime": "[367].t + [367].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(9/8) * [348].f",
+      "amplitude": "(5/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 376,
+      "startTime": "[349].t + [349].d",
+      "duration": "base.d * 4",
+      "frequency": "[375].f",
+      "amplitude": "(5/4) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 377,
+      "startTime": "[372].t + [372].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [380].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 378,
+      "startTime": "[351].t + [351].d",
+      "duration": "base.d * 4",
+      "frequency": "[383].f",
+      "amplitude": "(5/4) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 379,
+      "startTime": "[366].t + [366].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [382].f",
+      "amplitude": "(5/4) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 380,
+      "startTime": "[353].t + [353].d",
+      "duration": "base.d * 4",
+      "frequency": "2 * [375].f",
+      "amplitude": "(5/4) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 381,
+      "startTime": "[371].t + [371].d",
+      "duration": "base.d * (5/2)",
+      "frequency": "2 * [377].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 382,
+      "startTime": "[355].t + [355].d",
+      "duration": "base.d * 4",
+      "frequency": "(4/3) * [380].f",
+      "amplitude": "(5/4) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 383,
+      "startTime": "[356].t + [356].d",
+      "duration": "base.d * 4",
+      "frequency": "(3/4) * [377].f",
+      "amplitude": "(5/4) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 384,
+      "startTime": "[377].t + [377].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [383].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 385,
+      "startTime": "[373].t + [373].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[383].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 386,
+      "startTime": "[384].t + [384].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[382].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 387,
+      "startTime": "[375].t + [375].d",
+      "duration": "base.d",
+      "frequency": "(1/2) * [383].f",
+      "amplitude": "(3/4) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 388,
+      "startTime": "[386].t + [386].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[384].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 389,
+      "startTime": "[385].t + [385].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[379].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 390,
+      "startTime": "[374].t + [374].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [384].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 391,
+      "startTime": "[388].t + [388].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[377].f",
+      "amplitude": "(5/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 392,
+      "startTime": "[387].t + [387].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "[380].f",
+      "amplitude": "(7/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 393,
+      "startTime": "[391].t + [391].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[379].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 394,
+      "startTime": "[389].t + [389].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[377].f",
+      "amplitude": "(5/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 395,
+      "startTime": "[381].t + [381].d",
+      "duration": "base.d * (3/2)",
+      "frequency": "(8/9) * [381].f",
+      "amplitude": "(5/4) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 396,
+      "startTime": "[393].t + [393].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[383].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 397,
+      "startTime": "[396].t + [396].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[377].f",
+      "amplitude": "(15/16) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 398,
+      "startTime": "[394].t + [394].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[383].f",
+      "amplitude": "(15/16) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 399,
+      "startTime": "[390].t + [390].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [381].f",
+      "amplitude": "(5/4) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 400,
+      "startTime": "[392].t + [392].d",
+      "duration": "base.d * 2",
+      "frequency": "(5/6) * [375].f",
+      "amplitude": "(9/8) * [19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 401,
+      "startTime": "[376].t + [376].d",
+      "duration": "base.d * 2",
+      "frequency": "[400].f",
+      "amplitude": "(9/8) * [103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 402,
+      "startTime": "[397].t + [397].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[405].f",
+      "amplitude": "(9/8) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 403,
+      "startTime": "[378].t + [378].d",
+      "duration": "base.d * 2",
+      "frequency": "(8/9) * [405].f",
+      "amplitude": "(9/8) * [21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 404,
+      "startTime": "[379].t + [379].d",
+      "duration": "base.d * 2",
+      "frequency": "2 * [408].f",
+      "amplitude": "(9/8) * [195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 405,
+      "startTime": "[380].t + [380].d",
+      "duration": "base.d * 2",
+      "frequency": "4 * [400].f",
+      "amplitude": "(9/8) * [196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 406,
+      "startTime": "[395].t + [395].d",
+      "duration": "base.d * 2",
+      "frequency": "2 * [405].f",
+      "amplitude": "(9/8) * [30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 407,
+      "startTime": "[382].t + [382].d",
+      "duration": "base.d * 2",
+      "frequency": "(4/3) * [405].f",
+      "amplitude": "(9/8) * [198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 408,
+      "startTime": "[383].t + [383].d",
+      "duration": "base.d * 2",
+      "frequency": "(3/4) * [405].f",
+      "amplitude": "(9/8) * [199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 409,
+      "startTime": "[402].t + [402].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[404].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 410,
+      "startTime": "[398].t + [398].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[404].f",
+      "amplitude": "(9/8) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 411,
+      "startTime": "[409].t + [409].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "(1/2) * [407].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 412,
+      "startTime": "[411].t + [411].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[404].f",
+      "amplitude": "(27/32) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 413,
+      "startTime": "[410].t + [410].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[407].f",
+      "amplitude": "(27/32) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 414,
+      "startTime": "[399].t + [399].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [404].f",
+      "amplitude": "(9/8) * [28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 415,
+      "startTime": "[400].t + [400].d",
+      "duration": "base.d * 2",
+      "frequency": "[400].f",
+      "amplitude": "[19].a",
+      "release": "(1/2)",
+      "color": "hsla(218, 74%, 56%, 0.88)"
+    },
+    {
+      "id": 416,
+      "startTime": "[401].t + [401].d",
+      "duration": "base.d * 2",
+      "frequency": "[415].f",
+      "amplitude": "[103].a",
+      "attack": "(1/8)",
+      "release": "(1/4)",
+      "color": "hsla(232, 62%, 48%, 0.72)"
+    },
+    {
+      "id": 417,
+      "startTime": "[412].t + [412].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[420].f",
+      "amplitude": "[20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 418,
+      "startTime": "[403].t + [403].d",
+      "duration": "base.d * 2",
+      "frequency": "[403].f",
+      "amplitude": "[21].a",
+      "release": "(1/2)",
+      "color": "hsla(272, 72%, 64%, 0.82)"
+    },
+    {
+      "id": 419,
+      "startTime": "[404].t + [404].d",
+      "duration": "base.d * 2",
+      "frequency": "[422].f",
+      "amplitude": "[195].a",
+      "color": "hsla(342, 76%, 62%, 0.84)"
+    },
+    {
+      "id": 420,
+      "startTime": "[405].t + [405].d",
+      "duration": "base.d * 2",
+      "frequency": "4 * [415].f",
+      "amplitude": "[196].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 421,
+      "startTime": "[406].t + [406].d",
+      "duration": "base.d * 2",
+      "frequency": "2 * [418].f",
+      "amplitude": "[30].a",
+      "color": "hsla(36, 92%, 60%, 0.92)"
+    },
+    {
+      "id": 422,
+      "startTime": "[407].t + [407].d",
+      "duration": "base.d * 2",
+      "frequency": "(5/4) * [420].f",
+      "amplitude": "[198].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 423,
+      "startTime": "[408].t + [408].d",
+      "duration": "base.d * 2",
+      "frequency": "(3/4) * [420].f",
+      "amplitude": "[199].a",
+      "attack": "(1/3)",
+      "release": "(1/2)",
+      "color": "hsla(152, 54%, 52%, 0.56)"
+    },
+    {
+      "id": 424,
+      "startTime": "[417].t + [417].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [423].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 425,
+      "startTime": "[413].t + [413].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[424].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 426,
+      "startTime": "[424].t + [424].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[422].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 427,
+      "startTime": "[426].t + [426].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[424].f",
+      "amplitude": "(3/4) * [20].a",
+      "release": "2",
+      "color": "hsla(190, 70%, 54%, 0.76)"
+    },
+    {
+      "id": 428,
+      "startTime": "[425].t + [425].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "[422].f",
+      "amplitude": "(3/4) * [23].a",
+      "release": "(3/2)",
+      "color": "hsla(172, 76%, 56%, 0.74)"
+    },
+    {
+      "id": 429,
+      "startTime": "[414].t + [414].d + base.d * (3/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "2 * [424].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "3",
+      "color": "hsla(204, 86%, 74%, 0.80)"
+    },
+    {
+      "id": 430,
+      "startTime": "[415].t + [415].d",
+      "duration": "base.d * 4",
+      "frequency": "(4/3) * [415].f",
+      "amplitude": "[19].a",
+      "release": "(3/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 431,
+      "startTime": "[416].t + [416].d",
+      "duration": "base.d * 4",
+      "frequency": "[430].f",
+      "amplitude": "[103].a",
+      "attack": "(1/8)",
+      "release": "1",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 432,
+      "startTime": "[427].t + [427].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[434].f",
+      "amplitude": "[20].a",
+      "release": "(5/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 433,
+      "startTime": "[419].t + [419].d",
+      "duration": "base.d * (5/2)",
+      "frequency": "2 * [434].f",
+      "amplitude": "[195].a",
+      "attack": "(1/4)",
+      "release": "1",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 434,
+      "startTime": "[420].t + [420].d",
+      "duration": "base.d * 2",
+      "frequency": "2 * [430].f",
+      "amplitude": "[196].a",
+      "attack": "(1/3)",
+      "release": "(3/4)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 435,
+      "startTime": "[421].t + [421].d",
+      "duration": "base.d * (5/2)",
+      "frequency": "2 * [436].f",
+      "amplitude": "[30].a",
+      "attack": "(1/4)",
+      "release": "1",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 436,
+      "startTime": "[422].t + [422].d",
+      "duration": "base.d * 2",
+      "frequency": "(5/4) * [434].f",
+      "amplitude": "[198].a",
+      "attack": "(1/3)",
+      "release": "(3/4)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 437,
+      "startTime": "[423].t + [423].d",
+      "duration": "base.d * 2",
+      "frequency": "(3/2) * [434].f",
+      "amplitude": "[199].a",
+      "attack": "(1/3)",
+      "release": "(3/4)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 438,
+      "startTime": "[432].t + [432].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[437].f",
+      "amplitude": "[20].a",
+      "release": "(5/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 439,
+      "startTime": "[428].t + [428].d + base.d * (1/2)",
+      "duration": "base.d * (1/2)",
+      "frequency": "(15/16) * [433].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 440,
+      "startTime": "[418].t + [418].d + base.d * (1/2)",
+      "duration": "base.d * (7/2)",
+      "frequency": "2 * [437].f",
+      "amplitude": "[21].a",
+      "release": "(3/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 441,
+      "startTime": "[438].t + [438].d",
+      "duration": "base.d * (1/2)",
+      "frequency": "[435].f",
+      "amplitude": "[20].a",
+      "release": "(5/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 442,
+      "startTime": "[439].t + [439].d",
+      "duration": "base.d * 3",
+      "frequency": "[440].f",
+      "amplitude": "[23].a",
+      "release": "(3/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 443,
+      "startTime": "[429].t + [429].d + base.d",
+      "duration": "base.d * 3",
+      "frequency": "(9/4) * [433].f",
+      "amplitude": "[28].a",
+      "attack": "(1/16)",
+      "release": "2",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    },
+    {
+      "id": 444,
+      "startTime": "[441].t + [441].d",
+      "duration": "base.d * (5/2)",
+      "frequency": "(1/2) * [443].f",
+      "amplitude": "[20].a",
+      "release": "(5/2)",
+      "color": "hsla(48, 96%, 72%, 0.94)"
+    }
+  ],
+  "instrumentRule": "start-time",
+  "mix": {
+    "preset": "classical-hall",
+    "irPreset": "hall",
+    "reverbWet": 0.34,
+    "delayTimeSec": 0.4167,
+    "delayFeedback": 0.28,
+    "delayWet": 0.14,
+    "sympatheticAmount": 0.05,
+    "masterTiltDb": 0.4,
+    "masterCeilingDb": -1.0,
+    "channels": {
+      "piano": {
+        "gain": 1.05,
+        "pan": -0.18,
+        "reverbSend": 0.5,
+        "delaySend": 0.22,
+        "purityMode": "pure"
+      },
+      "fm-epiano": {
+        "gain": 1.08,
+        "pan": 0.32,
+        "reverbSend": 0.44,
+        "delaySend": 0.48,
+        "purityMode": "pure"
+      },
+      "vibraphone": {
+        "gain": 1.1,
+        "pan": -0.34,
+        "reverbSend": 0.58,
+        "delaySend": 0.36,
+        "purityMode": "pure"
+      },
+      "violin": {
+        "gain": 1.16,
+        "pan": 0.08,
+        "reverbSend": 0.52,
+        "delaySend": 0.24,
+        "purityMode": "expressive",
+        "vibratoDepthCents": 7,
+        "vibratoRateHz": 5.2
+      },
+      "harmonium-soft": {
+        "gain": 0.96,
+        "pan": -0.06,
+        "reverbSend": 0.62,
+        "delaySend": 0.14,
+        "purityMode": "pure"
+      },
+      "sine-wave": {
+        "gain": 1.15,
+        "pan": 0.0,
+        "reverbSend": 0.0,
+        "delaySend": 0.0,
+        "purityMode": "pure"
+      }
+    }
+  },
+  "anchors": {
+    "endTimeNoteId": 18,
+    "landOnNoteId": 430,
+    "endPitchNoteId": 430,
+    "resolvesToBase": true
+  }
+}

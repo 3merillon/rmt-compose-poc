@@ -87,4 +87,15 @@ assert.equal(grainBounce.instruments.length, 8, 'Expected all 8 instruments from
 assert.ok(bounceCollectMs < 500, `collectBounceEvents on chained 1,521-note score took ${bounceCollectMs.toFixed(1)} ms`);
 console.log(`  ✓ chained 1,521-note score collected for bounce in ${bounceCollectMs.toFixed(1)} ms (${grainBounce.instruments.length} instruments)`);
 
+const kyotoJson = JSON.parse(readFileSync(join(root, 'public/modules/custom/glass-rain-kyoto.json'), 'utf8'));
+const kyotoMod = await Module.loadFromJSON(kyotoJson);
+kyotoMod.evaluateModule();
+const tKyoto0 = performance.now();
+const kyotoBounce = collectBounceEvents(kyotoMod);
+const kyotoCollectMs = performance.now() - tKyoto0;
+assert.equal(kyotoBounce.events.length, 426, 'Expected all 426 sounding notes from custom/glass-rain-kyoto.json');
+assert.equal(kyotoBounce.instruments.length, 6, 'Expected all 6 instruments from custom/glass-rain-kyoto.json');
+assert.ok(kyotoCollectMs < 250, `collectBounceEvents on custom/glass-rain-kyoto.json took ${kyotoCollectMs.toFixed(1)} ms`);
+console.log(`  ✓ custom/glass-rain-kyoto.json collected for bounce in ${kyotoCollectMs.toFixed(1)} ms (${kyotoBounce.instruments.length} instruments)`);
+
 console.log('\nAll DSP audio & bounce checks passed.');
