@@ -22,6 +22,8 @@ import { audioEngine } from './player/audio-engine.ts';
 import { setModule, setEvaluatedNotes } from './store/app-state.ts';
 import { moduleSnapshot, setHistoryGuard } from './store/history.ts';
 import { saveModuleText, saveModuleTextNow, loadSavedModuleText, clearSavedModule, keepUnloadable } from './store/autosave.ts';
+import { isLibraryManifest } from './library/manifest.ts';
+import { extractScoreLinkParam, libraryItemFetchPath, resolveLibraryScore } from './library/score-link.ts';
 import { multiplyExpressionByFraction } from './utils/simplify.ts';
 import { Workspace, startParentIdFromRaw, measureChainLinkParentId } from './renderer/webgl2/workspace.ts';
 import { isMeasureNote, EXPRESSION_VARS } from './note.ts';
@@ -101,6 +103,25 @@ function scheduleDeferred(cb: () => void) {
 
 document.addEventListener('DOMContentLoaded', async function() {
     const INITIAL_VOLUME = 0.2, ATTACK_TIME_RATIO = 0.1, DECAY_TIME_RATIO = 0.1, SUSTAIN_LEVEL = 0.7, RELEASE_TIME_RATIO = 0.2, GENERAL_VOLUME_RAMP_TIME = 0.2, OSCILLATOR_POOL_SIZE = 64, DRAG_THRESHOLD = 5;
+    // True while the workspace is displaying an unmodified `?score=<slug>` deep-linked
+    // library score so visiting a shared link and closing the tab never overwrites a
+    // returning user's saved autosave. Cleared on the first real edit or score load.
+    let deepLinkedUnmodified = false;
+    function stripScoreLinkParamsFromUrl(): void {
+      if (typeof window === 'undefined' || typeof history === 'undefined') return;
+      try {
+        const u = new URL(window.location.href);
+        if (!u.searchParams.has('score') && !u.searchParams.has('piece')) return;
+        u.searchParams.delete('score');
+        u.searchParams.delete('piece');
+        history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+      } catch {}
+    }
+    function clearDeepLinkState(): void {
+      if (!deepLinkedUnmodified) return;
+      deepLinkedUnmodified = false;
+      stripScoreLinkParamsFromUrl();
+    }
     
     let currentTime = 0, playheadTime = 0, isPlaying = false, isPaused = false, isFadingOut = false, totalPausedTime = 0, isTrackingEnabled = false, isDragging = false, dragStartX = 0, dragStartY = 0, isLocked = false, lastSelectedNote: Note | null = null, originalNoteOrder = new Map<number, unknown>();
 
@@ -554,8 +575,9 @@ document.addEventListener('DOMContentLoaded', async function() {
             }
             // Persist current module snapshot when tab becomes hidden to ensure reliability
             // (written now, not after a frame: a hidden tab may be discarded).
-            // Never overwrite the user's piece while previewing a community module in the sandbox.
-            if (!sandboxState) {
+            // Never overwrite the user's piece while previewing a community module in the sandbox
+            // or viewing an unmodified `?score=` library deep link.
+            if (!sandboxState && !deepLinkedUnmodified) {
               try {
                 const text = liveModuleText();
                 if (text != null) saveModuleTextNow(text, 'visibilitychange');
@@ -915,6 +937,10 @@ document.addEventListener('DOMContentLoaded', async function() {
     const safeModeRequested = bootSearch?.get('safe') === '1'
       || bootSearch?.get('safe') === 'true'
       || bootSearch?.get('safemode') === '1';
+    const hasCommunityShareParam = bootSearch?.has('m') ?? false;
+    const rawScoreLinkParam = (!safeModeRequested && !hasCommunityShareParam && typeof window !== 'undefined')
+      ? extractScoreLinkParam(window.location.search)
+      : null;
     let previousBootInterrupted = false;
     try {
       if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(BOOT_EVAL_SENTINEL_KEY) === '1') {
@@ -923,52 +949,81 @@ document.addEventListener('DOMContentLoaded', async function() {
       }
     } catch {}
 
+    let deepLinkedScore: { score: unknown; name: string } | null = null;
+    let bootScoreLinkNotice: { message: string; type: 'success' | 'info' | 'error' } | null = null;
+    if (rawScoreLinkParam) {
+      try {
+        const manRes = await fetch('modules/library.json', { cache: 'no-store' });
+        if (manRes.ok) {
+          const manifestJson: unknown = await manRes.json();
+          if (isLibraryManifest(manifestJson)) {
+            const resolved = resolveLibraryScore(rawScoreLinkParam, manifestJson);
+            if (resolved) {
+              const scoreRes = await fetch(libraryItemFetchPath(resolved.item), { cache: 'no-store' });
+              if (scoreRes.ok) {
+                deepLinkedScore = { score: await scoreRes.json(), name: resolved.item.name };
+                bootScoreLinkNotice = { message: `Loaded: ${resolved.item.name}`, type: 'success' };
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[RMT] Failed to resolve ?score= library link:', e);
+      }
+      if (!deepLinkedScore) {
+        stripScoreLinkParamsFromUrl();
+        bootScoreLinkNotice = { message: `Score "${rawScoreLinkParam}" not found in library.`, type: 'info' };
+      }
+    }
+
     let savedSnapshot: unknown = null;
     let saved = null;
     let bootSafeModeNotice: string | null = null;
     try {
-      saved = await loadSavedModuleText();
-      if (safeModeRequested) {
-        savedSnapshot = null;
-        if (saved) {
-          bootSafeModeNotice = 'Safe Mode (?safe=1): skipped restoring last autosaved piece. Your local library is intact.';
-        }
-      } else if (previousBootInterrupted && saved) {
-        await keepUnloadable(saved.text);
-        await clearSavedModule();
-        savedSnapshot = null;
-        saved = null;
-        bootSafeModeNotice = 'Recovered from an interrupted session restore — started default piece while preserving your local library.';
-      } else {
-        savedSnapshot = saved ? JSON.parse(saved.text) : null;
-        // Validate the snapshot has proper expression strings (not legacy function format)
-        if (isRecord(savedSnapshot) && isRecord(savedSnapshot.baseNote)) {
-          const testExpr = savedSnapshot.baseNote.frequency || savedSnapshot.baseNote.duration;
-          // Check if any expression contains legacy function wrapper patterns
-          if (testExpr && (typeof testExpr !== 'string' || testExpr.includes('newFunc') || testExpr.includes('__evalExpr'))) {
-            console.warn('[RMT] Detected legacy localStorage snapshot format, clearing...');
-            await clearSavedModule();
-            savedSnapshot = null;
-            saved = null;
+      if (!deepLinkedScore) {
+        saved = await loadSavedModuleText();
+        if (safeModeRequested) {
+          savedSnapshot = null;
+          if (saved) {
+            bootSafeModeNotice = 'Safe Mode (?safe=1): skipped restoring last autosaved piece. Your local library is intact.';
           }
-        }
-        if (savedSnapshot && isInputScore(savedSnapshot)) {
-          const workerBootCheck = evaluateScoreInWorker(
-            { mode: 'watchdog', score: savedSnapshot },
-            localWatchdogTimeoutMs(savedSnapshot),
-          );
-          if (workerBootCheck) {
-            const verdict = await workerBootCheck;
-            if (!verdict.ok) {
-              if (verdict.failureKind === 'worker_unavailable') {
-                console.warn('[RMT] Boot score verifier worker unavailable; continuing session restore on main thread:', verdict.error);
-              } else {
-                console.warn('[RMT Security] Saved autosave timed out or failed worker preflight:', verdict.error);
-                if (saved) await keepUnloadable(saved.text);
-                await clearSavedModule();
-                savedSnapshot = null;
-                saved = null;
-                bootSafeModeNotice = `Recovered from a stalled autosaved piece (${verdict.error}). Open ?safe=1 any time to bypass session restore; your local library is intact.`;
+        } else if (previousBootInterrupted && saved) {
+          await keepUnloadable(saved.text);
+          await clearSavedModule();
+          savedSnapshot = null;
+          saved = null;
+          bootSafeModeNotice = 'Recovered from an interrupted session restore — started default piece while preserving your local library.';
+        } else {
+          savedSnapshot = saved ? JSON.parse(saved.text) : null;
+          // Validate the snapshot has proper expression strings (not legacy function format)
+          if (isRecord(savedSnapshot) && isRecord(savedSnapshot.baseNote)) {
+            const testExpr = savedSnapshot.baseNote.frequency || savedSnapshot.baseNote.duration;
+            // Check if any expression contains legacy function wrapper patterns
+            if (testExpr && (typeof testExpr !== 'string' || testExpr.includes('newFunc') || testExpr.includes('__evalExpr'))) {
+              console.warn('[RMT] Detected legacy localStorage snapshot format, clearing...');
+              await clearSavedModule();
+              savedSnapshot = null;
+              saved = null;
+            }
+          }
+          if (savedSnapshot && isInputScore(savedSnapshot)) {
+            const workerBootCheck = evaluateScoreInWorker(
+              { mode: 'watchdog', score: savedSnapshot },
+              localWatchdogTimeoutMs(savedSnapshot),
+            );
+            if (workerBootCheck) {
+              const verdict = await workerBootCheck;
+              if (!verdict.ok) {
+                if (verdict.failureKind === 'worker_unavailable') {
+                  console.warn('[RMT] Boot score verifier worker unavailable; continuing session restore on main thread:', verdict.error);
+                } else {
+                  console.warn('[RMT Security] Saved autosave timed out or failed worker preflight:', verdict.error);
+                  if (saved) await keepUnloadable(saved.text);
+                  await clearSavedModule();
+                  savedSnapshot = null;
+                  saved = null;
+                  bootSafeModeNotice = `Recovered from a stalled autosaved piece (${verdict.error}). Open ?safe=1 any time to bypass session restore; your local library is intact.`;
+                }
               }
             }
           }
@@ -983,20 +1038,32 @@ document.addEventListener('DOMContentLoaded', async function() {
       try { sessionStorage.setItem(BOOT_EVAL_SENTINEL_KEY, '1'); } catch {}
     }
     try {
-      myModule = await Module.loadFromJSON(savedSnapshot || 'modules/defaultModule.json');
-      // A session found in localStorage moves to IndexedDB now, edited or not
-      if (savedSnapshot && saved && saved.source === 'localStorage') saveModuleTextNow(saved.text, 'migration');
+      if (deepLinkedScore) {
+        myModule = await Module.loadFromJSON(deepLinkedScore.score);
+        deepLinkedUnmodified = true;
+      } else {
+        myModule = await Module.loadFromJSON(savedSnapshot || 'modules/defaultModule.json');
+        // A session found in localStorage moves to IndexedDB now, edited or not
+        if (savedSnapshot && saved && saved.source === 'localStorage') saveModuleTextNow(saved.text, 'migration');
+      }
     } catch (e) {
-      if (!savedSnapshot || !saved) {
+      if (deepLinkedScore) {
+        console.error('[RMT] Failed to load deep-linked library score, falling back to default:', e);
+        stripScoreLinkParamsFromUrl();
+        bootScoreLinkNotice = { message: `Could not load "${deepLinkedScore.name}".`, type: 'error' };
+        deepLinkedUnmodified = false;
+        myModule = await Module.loadFromJSON('modules/defaultModule.json');
+      } else if (!savedSnapshot || !saved) {
         try { sessionStorage.removeItem(BOOT_EVAL_SENTINEL_KEY); } catch {}
         throw e;
+      } else {
+        // The last session could not be loaded (for instance a module of the old
+        // time model the conversion refuses). Keep it under its own key before
+        // the autosave replaces the snapshot, and start from the default module.
+        const keptIn = await keepUnloadable(saved.text);
+        console.error(`[RMT] The last session could not be loaded and was kept${keptIn ? ' in ' + keptIn : ' nowhere (no storage)'}: ` + (e && (e instanceof Error ? e.message : String(e))));
+        myModule = await Module.loadFromJSON('modules/defaultModule.json');
       }
-      // The last session could not be loaded (for instance a module of the old
-      // time model the conversion refuses). Keep it under its own key before
-      // the autosave replaces the snapshot, and start from the default module.
-      const keptIn = await keepUnloadable(saved.text);
-      console.error(`[RMT] The last session could not be loaded and was kept${keptIn ? ' in ' + keptIn : ' nowhere (no storage)'}: ` + (e && (e instanceof Error ? e.message : String(e))));
-      myModule = await Module.loadFromJSON('modules/defaultModule.json');
     }
     console.log('[RMT] Loaded Module with binary expression system');
     setModule(myModule);
@@ -1010,6 +1077,8 @@ document.addEventListener('DOMContentLoaded', async function() {
     setEvaluatedNotes(evaluatedNotes);
     if (bootSafeModeNotice) {
       setTimeout(() => { try { notify(bootSafeModeNotice!, 'info', 5500); } catch {} }, 250);
+    } else if (bootScoreLinkNotice) {
+      setTimeout(() => { try { notify(bootScoreLinkNotice!.message, bootScoreLinkNotice!.type, 3400); } catch {} }, 220);
     }
     try { eventBus.emit('score:mutated', { reason: 'init' }); } catch {}
     // Ensure a true baseline exists before any first user action (color edit, drag, etc.)
@@ -4949,6 +5018,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       // pre-serialized string when the emitter provided one (Phase 8 dedupe).
       eventBus.on('history:capture', ({ snapshot, snapshotStr }) => {
         if (sandboxState) return;
+        clearDeepLinkState();
         try {
           const s = (typeof snapshotStr === 'string') ? snapshotStr : JSON.stringify(snapshot);
           // Written after the frame that shows the edit (src/store/autosave.js)
@@ -4959,6 +5029,7 @@ function retargetDependentStartAndDurationOnTemporalViolationGL(movedNote: Note)
       });
       eventBus.on('score:mutated', ({ reason }) => {
         if (sandboxState || (reason !== 'mix:panel' && reason !== 'mix')) return;
+        clearDeepLinkState();
         try {
           const text = liveModuleText();
           if (text != null) saveModuleTextNow(text, 'mix');
@@ -5703,10 +5774,10 @@ function captureSnapshot(label = 'Change', tracked: boolean | number[] = false) 
 }
 
 // Persist snapshot on page unload/hide to guarantee persistence without tab switching.
-// Strictly skipped while previewing in read-only Sandbox Preview.
+// Strictly skipped while previewing in read-only Sandbox Preview or viewing an unmodified `?score=` link.
 try {
   const persistOnLeave = (ctx: string) => {
-    if (sandboxState) return;
+    if (sandboxState || deepLinkedUnmodified) return;
     try {
       const text = liveModuleText();
       if (text != null) saveModuleTextNow(text, ctx);
@@ -5973,6 +6044,7 @@ async function loadScoreObjectInternal(
   }
   sandboxState = nextSandboxState;
   sandboxSourceJson = nextSandboxSourceJson;
+  if (!sandbox) clearDeepLinkState();
   applyEffectiveMasterVolume();
   syncUndoRedoButtons();
   try { clearSelection(); } catch {}

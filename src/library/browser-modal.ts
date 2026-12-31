@@ -8,6 +8,8 @@
  * Cloudflare Workers/D1/R2 "Community" hub tab.
  */
 import type { InputScore } from '../model-types.ts';
+import type { LibraryItem } from './manifest.ts';
+import { buildLibraryScoreShareUrl } from './score-link.ts';
 import {
   INTERVAL_CATALOG,
   compileIntervalScore,
@@ -843,6 +845,14 @@ function handleCopyShareLink(cm: HubModuleSummary): void {
   void navigator.clipboard?.writeText(url).then(
     () => getPlayerBridge()?.notify(`Copied share link for "${cm.title}"`, 'success', 2500),
     () => getPlayerBridge()?.notify(`Share URL: ${url}`, 'info', 5000),
+  );
+}
+
+function handleCopyLibraryScoreLink(item: LibraryItem): void {
+  const url = buildLibraryScoreShareUrl(item);
+  void navigator.clipboard?.writeText(url).then(
+    () => getPlayerBridge()?.notify(`Copied link: ${url}`, 'success', 2800),
+    () => getPlayerBridge()?.notify(`Direct URL: ${url}`, 'info', 5000),
   );
 }
 
@@ -1929,6 +1939,7 @@ function renderFooter(): void {
       <button type="button" class="rmt-btn-sec" data-foot="pin">${pinned ? 'Unpin' : '📌 Pin to Bar'}</button>
       ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="star" ${readOnly ? 'disabled title="Stars paused in read-only mode"' : ''}>${starredSlugs.has(card.community.slug) ? '★' : '☆'} ${Number(card.community.starsCount) || 0}</button>` : ''}
       ${card.community ? `<button type="button" class="rmt-btn-sec" data-foot="copy-link">Share /?m= Link</button>` : ''}
+      ${card.kind === 'shipped' && card.shipped ? `<button type="button" class="rmt-btn-sec" data-foot="copy-score-link" title="Copy direct /?score= link to open this piece">Copy Link</button>` : ''}
       ${card.community ? `<button type="button" class="rmt-btn-danger" data-foot="report" ${readOnly ? 'disabled title="Reports paused in read-only mode"' : ''}>Report</button>` : ''}
       ${canOpenFull ? `<button type="button" class="${card.kind === 'community' ? 'rmt-btn-accent' : 'rmt-btn-sec'}" data-foot="open">${card.kind === 'community' ? 'Preview Sandbox' : 'Open Piece'}</button>` : ''}
       ${canDelete ? `<button type="button" class="rmt-btn-danger" data-foot="delete">Delete</button>` : ''}
@@ -2297,6 +2308,8 @@ function bindDrawerClickOnce(el: HTMLElement): void {
         await handleToggleStar(card.community);
       } else if (target.dataset.foot === 'copy-link' && card.community) {
         handleCopyShareLink(card.community);
+      } else if (target.dataset.foot === 'copy-score-link' && card.shipped) {
+        handleCopyLibraryScoreLink(card.shipped);
       } else if (target.dataset.foot === 'report' && card.community) {
         openReportDialog(card.community);
       } else if (target.dataset.foot === 'open') {
