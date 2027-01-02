@@ -1,6 +1,6 @@
 ---
 title: Building a Module Library
-description: How the shipped 86-module library is organised, how to add your own modules with Copy to Modules or uploads, and how to back up the layout.
+description: How the shipped 87-module library is organised, how to add your own modules with Copy to Modules or uploads, and how to back up the layout.
 ---
 
 # Building a Module Library
@@ -10,7 +10,7 @@ editable, and the fastest way to add to it is to select some notes and press one
 
 ## What ships
 
-**86 modules in six sections.**
+**87 modules in six sections.**
 
 | Section | Modules | What's in it |
 |---|---|---|
@@ -19,7 +19,7 @@ editable, and the fastest way to add to it is to select some notes and press one
 | **Progressions** | 8 | ii–V–I, I–IV–V–I, I–vi–IV–V, V7–I, plus four cadences |
 | **Melodies** | 7 | Ode to Joy, Twinkle Twinkle, Frère Jacques, Amazing Grace, Greensleeves, Bach Minuet in G, Scarborough Fair |
 | **Scale Systems** | 6 | 12-TET, 19-TET, 31-TET, Bohlen–Pierce, Tesla, Mixed-Base |
-| **Custom** | 8 | `canon`, `canon base`, `canon melody`, Bach’s Prelude in C (`bwv846`), Silent Night (`silent night`), a nocturne for cello, viola and harp (`nocturne`), `a grain`, and `glass rain kyoto` — and where your own modules land |
+| **Custom** | 9 | `canon`, `canon base`, `canon melody`, Bach’s Prelude in C (`bwv846`), Silent Night (`silent night`), a nocturne for cello, viola and harp (`nocturne`), `a grain`, `glass rain kyoto`, and `Prometheus Odyssey` — and where your own modules land |
 
 ![The Intervals section begins with 1/1, 9/8, 32/27, 81/64 and 4/3 tiles](/img/module-library-icons.png)
 

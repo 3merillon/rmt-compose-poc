@@ -98,4 +98,15 @@ assert.equal(kyotoBounce.instruments.length, 6, 'Expected all 6 instruments from
 assert.ok(kyotoCollectMs < 250, `collectBounceEvents on custom/glass-rain-kyoto.json took ${kyotoCollectMs.toFixed(1)} ms`);
 console.log(`  ✓ custom/glass-rain-kyoto.json collected for bounce in ${kyotoCollectMs.toFixed(1)} ms (${kyotoBounce.instruments.length} instruments)`);
 
+const promJson = JSON.parse(readFileSync(join(root, 'public/modules/custom/prometheus-odyssey.json'), 'utf8'));
+const promMod = await Module.loadFromJSON(promJson);
+promMod.evaluateModule();
+const tProm0 = performance.now();
+const promBounce = collectBounceEvents(promMod);
+const promCollectMs = performance.now() - tProm0;
+assert.equal(promBounce.events.length, 290, 'Expected all 290 sounding notes from custom/prometheus-odyssey.json');
+assert.equal(promBounce.instruments.length, 9, 'Expected all 9 instruments from custom/prometheus-odyssey.json');
+assert.ok(promCollectMs < 250, `collectBounceEvents on custom/prometheus-odyssey.json took ${promCollectMs.toFixed(1)} ms`);
+console.log(`  ✓ custom/prometheus-odyssey.json collected for bounce in ${promCollectMs.toFixed(1)} ms (${promBounce.instruments.length} instruments)`);
+
 console.log('\nAll DSP audio & bounce checks passed.');

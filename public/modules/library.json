@@ -950,6 +950,20 @@
             "just intonation",
             "minor"
           ]
+        },
+        {
+          "file": "custom/prometheus-odyssey.json",
+          "name": "Prometheus Odyssey",
+          "family": "melody",
+          "tags": [
+            "prometheus odyssey",
+            "prometheus",
+            "128 bpm",
+            "studio dsp",
+            "just intonation",
+            "minor",
+            "major"
+          ]
         }
       ]
     }

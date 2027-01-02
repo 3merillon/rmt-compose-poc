@@ -1,11 +1,11 @@
 ---
 title: The Module Library
-description: The 86 shipped modules — intervals, chords, progressions, melodies, scale systems — including their ratios, progression timings, scale periods and canon parts.
+description: The 87 shipped modules — intervals, chords, progressions, melodies, scale systems — including their ratios, progression timings, scale periods and canon parts.
 ---
 
 # The Module Library
 
-Choose from **86 shipped modules**. An interval adds one pitch, a progression adds several chords, and a complete canon adds three voices. For a first comparison, open the module bar, choose **Start**, and drag **Intervals → Perfect 5th** onto a sounding note. The new pitch begins with its target and follows it at 3/2. Choose **End** to hear the interval after the target instead.
+Choose from **87 shipped modules**. An interval adds one pitch, a progression adds several chords, and a complete canon adds three voices. For a first comparison, open the module bar, choose **Start**, and drag **Intervals → Perfect 5th** onto a sounding note. The new pitch begins with its target and follows it at 3/2. Choose **End** to hear the interval after the target instead.
 
 ![The Intervals section begins with 1/1, 9/8, 32/27, 81/64 and 4/3 tiles](/img/module-library-icons.png)
 
@@ -20,7 +20,7 @@ Choose from **86 shipped modules**. An interval adds one pitch, a progression ad
 | **Progressions** | 8 | Four progressions and four cadences, each a chain of chord roots |
 | **Melodies** | 7 | Public-domain tunes |
 | **Scale Systems** | 6 | 12-, 19-, 31-TET, Bohlen–Pierce, Tesla, Mixed-Base |
-| **Custom** | 8 | The canon and its two parts, Bach’s Prelude in C, Silent Night, a nocturne for cello, viola and harp, a grain, and glass rain kyoto. Copied selections also land here. |
+| **Custom** | 9 | The canon and its two parts, Bach’s Prelude in C, Silent Night, a nocturne for cello, viola and harp, a grain, glass rain kyoto, and Prometheus Odyssey. Copied selections also land here. |
 
 Drag a tile from the [module bar](/user-guide/interface/module-bar) onto a note. If the module contains measure bars, the drop brings them in with the notes. Select a bar’s triangle and choose **Keep Dependencies** to remove that bar while preserving the notes and their timing.
 
@@ -207,7 +207,7 @@ Listen for the gap between successive notes narrowing as the pitches climb. And 
 
 **Mixed-Base** is an experiment: 12 notes whose steps mix octave-based, tritave-based and 5-based roots (`2^(1/12)`, `3^(1/13)`, `5^(1/7)`, and some inverses), and whose final note jumps straight back to `base.f`. It goes wandering and comes home.
 
-## Custom — 8 modules
+## Custom — 9 modules
 
 **Custom** includes the eight-bar canon per tonos that opens the app (153 sounding notes), the leading bass `canon base` (70 notes), and the theme `canon melody` (25 notes). The full canon tile carries all three voices. Its eight measure bars follow it into the workspace.
 
@@ -220,6 +220,8 @@ The two complete pieces use sine tones and include their written measures. `bwv8
 `a grain` is a 33-bar, 1,521-note pure-ratio piece at 160 BPM (`base.d = 3/8`) combining Studio DSP instruments (`studio-tz-fm`, `studio-pipe-organ`, `studio-va-lead`, `studio-plucked-wg`) with sampled piano, violin, sine, and sawtooth voices plus an embedded Studio Mixer state. Only the opening anchor reads `base.f`; every modulation and melodic sub-module chains relatively from preceding notes and closes on an exact zero-comma `1/1` return in the final bar.
 
 `glass rain kyoto` is an 18-bar, 426-note 5-limit Just Intonation piece at 108 BPM (`base.d = 5/9`, `base.f = 550/3`) for sampled piano and violin alongside vibraphone, FM electric piano, soft harmonium, and pure sine sub, with an embedded concert-hall Studio Mixer state. A single root note anchors to `base.f`; every chord, common tone, and modulation (`F# minor -> A minor -> F#maj9`) chains relatively and closes with `0.0000` cents comma drift.
+
+`Prometheus Odyssey` is a 28-bar, 290-note pure-ratio piece at 128 BPM (`base.d = 15/32`, `base.f = 264`) combining Studio DSP voices (`studio-va-lead`, `studio-pipe-organ`, `studio-plucked-wg`, `studio-tz-fm`) with sampled piano and violin, reed harmonium, sawtooth bass, and pure sine sub in a cathedral Studio Mixer space. Only the opening `C2` anchor reads `base.f`; every chord modulation chains relatively and culminates in the three-chord descent `{1, 7/9, 5/9, 3/9}` → `{3/5, 4/5, 1, 6/5}` → `C Major (1:2:3:4:5)` at `0.0000` cents comma drift.
 
 ### Direct links to shipped scores
 

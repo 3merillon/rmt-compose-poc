@@ -155,7 +155,7 @@ console.log('\nThe library\n');
   walk(modulesDir);
   // Modules composed under the start-time rule. The rule before would give some of
   // their notes other instruments by design, so F2 checks them instead of F1.
-  const composedForTheRule = new Set(['custom/nocturne.json', 'custom/a-grain.json', 'custom/glass-rain-kyoto.json']);
+  const composedForTheRule = new Set(['custom/nocturne.json', 'custom/a-grain.json', 'custom/glass-rain-kyoto.json', 'custom/prometheus-odyssey.json']);
   let notes = 0, changed = 0, mods = 0, pinned = 0;
   for (const file of files) {
     if (/voices-(20000|100000)/.test(file)) continue;   // generated stress files: the 5000 one stands for them

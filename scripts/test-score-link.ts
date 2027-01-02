@@ -41,6 +41,13 @@ assert.equal(libraryItemFetchPath(kyoto.item), 'modules/custom/glass-rain-kyoto.
 const kyotoName = resolveLibraryScore('glass rain kyoto', rawManifest);
 assert.equal(kyotoName?.item.file, 'custom/glass-rain-kyoto.json');
 
+const prom = resolveLibraryScore('prometheus-odyssey', rawManifest);
+assert.ok(prom, 'Expected prometheus-odyssey to resolve');
+assert.equal(prom.sectionId, 'custom');
+assert.equal(prom.item.file, 'custom/prometheus-odyssey.json');
+assert.equal(prom.slug, 'prometheus-odyssey');
+assert.equal(resolveLibraryScore('Prometheus Odyssey', rawManifest)?.item.file, 'custom/prometheus-odyssey.json');
+
 const grain = resolveLibraryScore('a-grain', rawManifest);
 assert.equal(grain?.item.file, 'custom/a-grain.json');
 assert.equal(resolveLibraryScore('custom/a-grain.json', rawManifest)?.item.file, 'custom/a-grain.json');
